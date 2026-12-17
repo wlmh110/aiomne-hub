@@ -1,0 +1,44 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AIOmne",
+  "version": "0.1.0",
+  "identifier": "dev.aiomne.desktop",
+  "build": {
+    "frontendDist": "../renderer",
+    "beforeBuildCommand": "node scripts/build-agent.cjs"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "AIOmne",
+        "width": 900,
+        "height": 640,
+        "resizable": true,
+        "minWidth": 760,
+        "minHeight": 520
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["msi", "nsis"],
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "resources": {
+      "../agent-dist/agent/": "agent/"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "embedBootstrapper" },
+      "nsis": {
+        "installerHooks": "nsis/hooks.nsh"
+      },
+      "wix": {
+        "fragmentPaths": ["wix/aiomne.wxs"],
+        "componentRefs": ["AIOmneAgentRegistration"]
+      }
+    }
+  }
+}

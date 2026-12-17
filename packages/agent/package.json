@@ -1,0 +1,30 @@
+{
+  "name": "@aiomne/agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "aiomne-agent": "./src/index.ts"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.1",
+    "@aiomne/protocol": "0.1.0",
+    "@homebridge/node-pty-prebuilt-multiarch": "^0.15.0",
+    "fzstd": "^0.1.1",
+    "systeminformation": "^5.33.23",
+    "undici": "^6.29.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.0",
+    "@types/ws": "^8.5.12",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}

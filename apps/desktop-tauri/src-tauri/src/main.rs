@@ -1,0 +1,324 @@
+// AIOmne desktop client — Tauri shell.
+//
+// Loads the same renderer as the Electron shell. The narrow `window.aiomne`
+// bridge (renderer/tauri-bridge.js) funnels every call through these commands,
+// which talk to the local agent's control API on 127.0.0.1 (token file
+// `~/.aiomne/local-token.json`). Nothing is exposed to the network.
+//
+// Tray parity with the Electron client: the window's close button hides the
+// window instead of exiting; the app exits only from the tray menu's "Quit"
+// item (or the renderer's restart action, which restarts in place).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Manager, WindowEvent};
+
+/// Tray icon id (also used in log lines and for debuggability).
+const TRAY_ID: &str = "aiomne-tray";
+/// Label of the window declared in tauri.conf.json.
+const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Append a timestamped line to `%LOCALAPPDATA%\AIOmne\logs\tauri-desktop.log`.
+///
+/// The release binary is a GUI-subsystem executable, so stderr is only visible
+/// when the parent explicitly passes redirected handles (e.g. Start-Process
+/// -RedirectStandardError). The file always records the same lines, which is
+/// what the build/verification scripts read to prove the tray code path ran.
+fn desktop_log(message: &str) {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{stamp}] [aiomne-desktop] {message}");
+    eprintln!("{line}");
+
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|home| std::path::PathBuf::from(home).join("AppData").join("Local"))
+        });
+    if let Some(base) = base {
+        let dir = base.join("AIOmne").join("logs");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("tauri-desktop.log"))
+            {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+}
+
+fn local_api() -> Result<(u16, String), String> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|e| e.to_string())?;
+    let token_path = std::path::Path::new(&home)
+        .join(".aiomne")
+        .join("local-token.json");
+    let raw = std::fs::read_to_string(&token_path).map_err(|_| "not_installed".to_string())?;
+    let cfg: Value = serde_json::from_str(&raw).map_err(|e| format!("bad token file: {e}"))?;
+    let port = cfg.get("port").and_then(|p| p.as_u64()).unwrap_or(8791) as u16;
+    let token = cfg
+        .get("token")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok((port, token))
+}
+
+fn request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String> {
+    let (port, token) = local_api()?;
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|_| "not_running".to_string())?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .ok();
+    let payload = body.unwrap_or("");
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-aiomne-token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(payload.as_bytes()))
+        .map_err(|e| e.to_string())?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    let (head_part, body_part) = raw.split_once("\r\n\r\n").unwrap_or(("", ""));
+    let status = head_part.lines().next().unwrap_or("");
+    if status.contains(" 401") {
+        return Err("unauthorized".to_string());
+    }
+    serde_json::from_str(body_part.trim()).map_err(|e| format!("bad response: {e}"))
+}
+
+/* ----------------------------------------------------------------- commands */
+
+// Tauri runs *synchronous* commands on the main thread. A blocking loopback HTTP
+// read there freezes the window (the renderer polls every 2 s), so every command
+// that does IO is async and runs on the blocking pool.
+#[tauri::command]
+async fn agent_get(path: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || request("GET", &path, None))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn agent_post(path: String, body: Value) -> Result<Value, String> {
+    let body = body.to_string();
+    tauri::async_runtime::spawn_blocking(move || request("POST", &path, Some(&body)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Autostart via the per-user Run key (same effect as Electron's login item).
+///
+/// `reg.exe` is a console program: launching it from a GUI process without
+/// CREATE_NO_WINDOW pops a black console window on the user's desktop. It is
+/// also polled by the renderer, so the result is cached for 30 s.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn reg_command() -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new("reg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+static AUTOSTART_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, bool)>>> =
+    std::sync::OnceLock::new();
+
+fn autostart_enabled() -> bool {
+    let cache = AUTOSTART_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, value)) = *guard {
+            if at.elapsed() < std::time::Duration::from_secs(30) {
+                return value;
+            }
+        }
+    }
+    let enabled = reg_command()
+        .args([
+            "query",
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "/v",
+            "AIOmne",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), enabled));
+    }
+    enabled
+}
+
+fn remember_autostart(value: bool) {
+    let cache = AUTOSTART_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), value));
+    }
+}
+
+#[tauri::command]
+async fn set_autostart(on: bool) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || set_autostart_sync(on))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn set_autostart_sync(on: bool) -> Result<Value, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.to_string_lossy().to_string();
+    if on {
+        let status = reg_command()
+            .args([
+                "add",
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "/v",
+                "AIOmne",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &format!("\"{exe}\""),
+                "/f",
+            ])
+            .status()
+            .map_err(|e| e.to_string())?;
+        remember_autostart(status.success());
+        Ok(serde_json::json!({ "ok": status.success(), "enabled": status.success() }))
+    } else {
+        let status = reg_command()
+            .args([
+                "delete",
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "/v",
+                "AIOmne",
+                "/f",
+            ])
+            .status()
+            .map_err(|e| e.to_string())?;
+        remember_autostart(false);
+        Ok(serde_json::json!({ "ok": true, "enabled": false, "removed": status.success() }))
+    }
+}
+
+#[tauri::command]
+async fn get_autostart() -> Value {
+    let enabled = tauri::async_runtime::spawn_blocking(autostart_enabled)
+        .await
+        .unwrap_or(false);
+    serde_json::json!({ "enabled": enabled, "detail": if enabled { "launch AIOmne when you sign in" } else { "not registered" } })
+}
+
+#[tauri::command]
+fn app_restart(app: tauri::AppHandle) {
+    app.restart();
+}
+
+/* -------------------------------------------------------------------- tray */
+
+/// Show, restore and focus the main window (tray "Open AIOmne", left click).
+fn show_main_window(app: &tauri::AppHandle) {
+    match app.get_webview_window(MAIN_WINDOW_LABEL) {
+        Some(window) => {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            desktop_log("tray: main window shown and focused");
+        }
+        None => desktop_log("tray: main window not found (expected label `main`)"),
+    }
+}
+
+/// Build the notification-area icon and its "Open AIOmne" / "Quit" menu.
+///
+/// Tauri keeps the tray icon alive in the app manager (reference-counted), so
+/// the local handle may be dropped when this setup closure returns.
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItemBuilder::with_id("open", "Open AIOmne").build(app)?;
+    let quit = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
+    let menu = MenuBuilder::new(app).items(&[&open, &quit]).build()?;
+
+    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("AIOmne")
+        .menu(&menu)
+        // Left click opens the window (Electron parity); right click opens the menu.
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main_window(app),
+            "quit" => {
+                desktop_log("tray: 'Quit' selected — exiting AIOmne");
+                app.exit(0);
+            }
+            other => desktop_log(&format!("tray: unhandled menu item '{other}'")),
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let tauri::tray::TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    match app.default_window_icon() {
+        Some(icon) => tray = tray.icon(icon.clone()),
+        None => desktop_log("tray: WARNING no default window icon available"),
+    }
+
+    let _tray = tray.build(app)?;
+    desktop_log("tray: icon created (id=aiomne-tray; menu: Open AIOmne, Quit)");
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            setup_tray(app)?;
+            desktop_log("main window created; close button hides to tray");
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == MAIN_WINDOW_LABEL {
+                    // Same behaviour as the Electron main process: hide to tray,
+                    // never exit on window close. Quit only from the tray menu.
+                    api.prevent_close();
+                    match window.hide() {
+                        Ok(()) => desktop_log(
+                            "main window: close requested -> hidden to tray (process stays alive)",
+                        ),
+                        Err(err) => {
+                            desktop_log(&format!("main window: hide failed: {err}"));
+                        }
+                    }
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            agent_get,
+            agent_post,
+            set_autostart,
+            get_autostart,
+            app_restart
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AIOmne");
+}

@@ -1,0 +1,186 @@
+/**
+ * Shared types for the AIOmne desktop client (main process, preload bridge and
+ * renderer docs).
+ *
+ * These are deliberately local copies of the handful of `@aiomne/protocol`
+ * shapes the desktop client needs. Importing `@aiomne/protocol` from the
+ * Electron main process would drag TypeScript sources into the runtime bundle
+ * (the package's `exports` points at `src/index.ts`), so the desktop app stays
+ * self-contained instead. Keep in sync with `packages/protocol/src/index.ts`
+ * and `docs/PROTOCOL.md` §6 when the local control API changes.
+ */
+
+/** Permission level of the local agent; mirrors `AgentMode` in the protocol. */
+export type AgentMode = 'plan' | 'edit' | 'bypass';
+
+export const AGENT_MODES: readonly AgentMode[] = ['plan', 'edit', 'bypass'] as const;
+
+export function isAgentMode(value: unknown): value is AgentMode {
+  return value === 'plan' || value === 'edit' || value === 'bypass';
+}
+
+/**
+ * `GET /status` of the agent's localhost control API
+ * (`docs/PROTOCOL.md` §6), plus tolerant defaults so a slightly different
+ * agent build cannot crash the UI.
+ */
+export interface AgentStatus {
+  /** Stable machine id reported by the agent. */
+  id: string;
+  name: string;
+  hub: string;
+  room: string;
+  mode: AgentMode;
+  connected: boolean;
+}
+
+/** `GET /config` — the token is masked (write-only) in the response. */
+export interface AgentConfig {
+  hub: string;
+  room: string;
+  name: string;
+  tags: string[];
+  mode: AgentMode;
+  /**
+   * Saved end-to-end encryption secret in plaintext ('' when E2E is disabled).
+   * The hub only relays ciphertext, so every UI that manages this machine needs
+   * this value. Older agent builds do not return it: treat '' as "unknown/off".
+   */
+  e2e: string;
+  /** Whether the agent has an E2E secret stored (`e2e` non-empty). */
+  hasE2e: boolean;
+}
+
+/** `POST /config` body. `token` is only sent when the user typed a new one. */
+export interface ConfigUpdate {
+  hub?: string;
+  room?: string;
+  name?: string;
+  tags?: string[];
+  mode?: AgentMode;
+  token?: string;
+  /** Set the E2E secret; send '' to disable E2E. Minimum 8 chars unless empty. */
+  e2e?: string;
+  /** Ask the agent to mint + persist a fresh 32-byte hex secret in `e2e`. */
+  generateE2e?: boolean;
+}
+
+/** Subset of the protocol `MetricsSample` used by the Overview page. */
+export interface MetricsSample {
+  /** Unix ms. */
+  ts: number;
+  cpu: { usage: number; perCore?: number[] };
+  mem: { total: number; used: number; free?: number; usage: number };
+  swap?: { total: number; used: number };
+  disks?: { mount: string; total: number; used: number; usage: number }[];
+  net?: { rxBps: number; txBps: number };
+  uptimeSec?: number;
+  load?: number[];
+  battery?: { percent: number; charging: boolean } | null;
+  tempC?: number | null;
+}
+
+/** Where the desktop client thinks the local agent is. */
+export type LocalPhase =
+  | 'connecting'
+  | 'connected'
+  | 'not_installed'
+  | 'not_running'
+  | 'unauthorized'
+  | 'error';
+
+export interface AutostartState {
+  /** Whether the OS will launch AIOmne at login. */
+  enabled: boolean;
+  /** False in `electron .` dev mode; packaging is required for a clean entry. */
+  supported: boolean;
+  detail?: string;
+}
+
+export interface LogEntry {
+  /** Unix ms. */
+  ts: number;
+  level: 'info' | 'warn' | 'error';
+  source: 'app' | 'agent';
+  msg: string;
+}
+
+/** Snapshot pushed to the renderer (and rendered in the tray tooltip). */
+export interface LocalState {
+  phase: LocalPhase;
+  /** Local-only "pause reporting" flag set from the tray / settings page. */
+  paused: boolean;
+  tokenFile: string;
+  /** Port from the token file, when it could be read. */
+  port: number | null;
+  /** Human readable reason for a non-connected phase. */
+  error?: string;
+  status: AgentStatus | null;
+  autostart: AutostartState;
+  appVersion: string;
+  electronVersion: string;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+}
+
+export interface ApiError {
+  /** `not_installed` | `not_running` | `unauthorized` | `token_invalid` | `timeout` | `http` | `invalid` | `agent` */
+  kind: string;
+  message: string;
+}
+
+export type ApiResult<T> = ({ ok: true } & T) | { ok: false; error: ApiError };
+
+export interface GetStateResult {
+  ok: true;
+  state: LocalState;
+}
+
+export type GetStatusResult = ApiResult<{ status: AgentStatus | null }>;
+export type GetConfigResult = ApiResult<{ config: AgentConfig | null }>;
+export type SaveConfigResult = ApiResult<{ config: AgentConfig | null; modeApplied: boolean }>;
+export type SetModeResult = ApiResult<{ mode: AgentMode }>;
+export type GetMetricsResult = { ok: true; paused: boolean; at: number; sample: MetricsSample | null } | { ok: false; error: ApiError };
+export interface GetLogsResult {
+  ok: true;
+  logs: LogEntry[];
+}
+export type SetPauseResult = ApiResult<{ paused: boolean }>;
+export type SetAutostartResult = ApiResult<AutostartState>;
+/** Copy a value (e.g. the E2E secret) to the OS clipboard from the main process. */
+export type CopyTextResult = ApiResult<{ bytes: number }>;
+
+/**
+ * The complete, deliberately narrow surface exposed on `window.aiomne` by
+ * `src/preload.ts`. There is no `ipcRenderer`/`require`/Node access in the
+ * renderer.
+ */
+export interface AIOmneApi {
+  getState(): Promise<GetStateResult>;
+  getStatus(): Promise<GetStatusResult>;
+  getConfig(): Promise<GetConfigResult>;
+  saveConfig(cfg: ConfigUpdate): Promise<SaveConfigResult>;
+  setMode(mode: AgentMode): Promise<SetModeResult>;
+  getMetrics(): Promise<GetMetricsResult>;
+  getLogs(): Promise<GetLogsResult>;
+  setPause(paused: boolean): Promise<SetPauseResult>;
+  restart(): Promise<{ ok: true }>;
+  setAutostart(on: boolean): Promise<SetAutostartResult>;
+  getAutostart(): Promise<SetAutostartResult>;
+  /** Write text to the OS clipboard (main process, works while the window is focused). */
+  copyText(text: string): Promise<CopyTextResult>;
+  /** Subscribe to main-process state pushes; returns an unsubscribe function. */
+  onState(cb: (state: LocalState) => void): () => void;
+}
+
+/** Product identity, used for the window/document title and app user model id. */
+export const APP_NAME = 'AIOmne';
+export const APP_ID = 'com.aiomne.desktop';
+export const WINDOW_TITLE = 'AIOmne';
+
+/** Bounded local log ring; the current local API has no log buffer endpoint. */
+export const LOG_RING_SIZE = 100;
+
+/** Fixed default from `docs/PROTOCOL.md` §6; the token file may override it. */
+export const DEFAULT_LOCAL_PORT = 8791;

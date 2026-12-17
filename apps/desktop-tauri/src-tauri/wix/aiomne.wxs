@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AIOmne MSI custom actions: register / remove the per-user scheduled task "AIOmne-Agent".
+
+  Tauri packs bundle.resources ("../agent-dist/agent/" -> "agent/") as normal MSI components:
+  the Directory table has the "agent" directory as a child of INSTALLDIR and every payload
+  file (node.exe, agent.cjs, the PowerShell scripts, node_modules addons) is a File row in a
+  component of that directory - no extra components are needed for the payload files. This
+  fragment adds the two deferred custom actions that run the payload's own registration
+  scripts, so an MSI install behaves like the NSIS installer
+  (src-tauri/nsis/hooks.nsh):
+
+    AIOmneRegisterAgent    after InstallFiles    -> agent\install-agent.ps1
+    AIOmneUnregisterAgent  before RemoveFiles     -> agent\uninstall-agent.ps1
+
+  Both run through WixQuietExec (WixUtilExtension) as deferred, impersonated custom actions
+  with Return="ignore", so a failed task registration is logged but never fails the MSI. The
+  command lines depend on [INSTALLDIR], so a matching immediate SetProperty custom action
+  (same id as the deferred action) fills the deferred custom action data first.
+
+  NOTE: WiX only links a fragment section when something in it is referenced from the main
+  product. AIOmneAgentRegistration anchors this section (it records the task name the MSI
+  registers and is referenced through bundle.windows.wix.componentRefs); without the anchor
+  the custom actions would be compiled but silently dropped by light.exe.
+
+  Wired from tauri.conf.json:
+    bundle.windows.wix.fragmentPaths = ["wix/aiomne.wxs"]
+    bundle.windows.wix.componentRefs = ["AIOmneAgentRegistration"]
+  WixUtilExtension supplies the WixCA binary (DllEntry="WixQuietExec").
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+
+    <!-- Section anchor + registration marker: which per-user task the MSI installs. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="AIOmneAgentRegistration" Guid="8b0d0a35-3a1e-4a4e-a5b2-0c9d5a2d9b11" Win64="yes">
+        <RegistryValue Root="HKLM" Key="Software\aiomne\AIOmne" Name="Agent Task"
+                       Type="string" Value="AIOmne-Agent" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- Install: register the scheduled task for the user running the installer. -->
+    <SetProperty Id="AIOmneRegisterAgent" Sequence="execute" Before="AIOmneRegisterAgent"
+                 Value="&quot;[WINDIR]\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]agent\install-agent.ps1&quot; -Config &quot;[INSTALLDIR]agent\agent-config.json&quot; -InstallDir &quot;[INSTALLDIR]&quot;" />
+    <CustomAction Id="AIOmneRegisterAgent" BinaryKey="WixCA" DllEntry="WixQuietExec"
+                  Execute="deferred" Return="ignore" Impersonate="yes" />
+
+    <!-- Uninstall: remove the scheduled task before the payload files are deleted. -->
+    <SetProperty Id="AIOmneUnregisterAgent" Sequence="execute" Before="AIOmneUnregisterAgent"
+                 Value="&quot;[WINDIR]\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]agent\uninstall-agent.ps1&quot;" />
+    <CustomAction Id="AIOmneUnregisterAgent" BinaryKey="WixCA" DllEntry="WixQuietExec"
+                  Execute="deferred" Return="ignore" Impersonate="yes" />
+
+    <InstallExecuteSequence>
+      <Custom Action="AIOmneRegisterAgent" After="InstallFiles">NOT REMOVE</Custom>
+      <Custom Action="AIOmneUnregisterAgent" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+
+  </Fragment>
+</Wix>

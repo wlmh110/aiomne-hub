@@ -1,0 +1,9 @@
+# Send only the Hub build inputs to the Docker daemon.
+**
+!package.json
+!package-lock.json
+!tsconfig.base.json
+!packages/server/package.json
+!packages/server/src/**/*.ts
+!packages/protocol/package.json
+!packages/protocol/src/**/*.ts

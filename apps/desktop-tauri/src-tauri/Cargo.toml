@@ -1,0 +1,24 @@
+[package]
+name = "aiomne-desktop"
+version = "0.1.0"
+description = "AIOmne desktop client (Tauri shell)"
+edition = "2021"
+rust-version = "1.77"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# NOTE: keep LTO off for this crate. LTO linking (codegen-units=1) repeatedly
+# failed on this build machine with STATUS_IN_PAGE_ERROR (0xc0000006); with
+# codegen-units=16 the binary is ~0.4 MB larger but builds reliably.
+[profile.release]
+codegen-units = 16
+lto = false
+opt-level = "s"
+panic = "abort"
+strip = true

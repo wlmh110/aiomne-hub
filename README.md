@@ -1,0 +1,68 @@
+# AIOmne Server & Device Agent
+
+**交给 AI 部署**　请先读 [AIreadme.md](./AIreadme.md)，按目标选择 Hub、本机客户端或整套部署。文档含配置、验收和回滚步骤。
+
+<p align="center"><img src="branding/icon.png" width="104" alt="AIOmne logo"></p>
+
+[MIT 许可证](./LICENSE) · [English](#english)
+
+这个仓库包含 Hub 服务器和每台电脑上连接 Hub 的客户端。客户端由后台 Agent 和用于管理它的桌面界面组成。浏览器端在独立的 [aiomne-webui](https://github.com/wlmh110/aiomne-webui) 仓库。
+
+```text
+WebUI  ←→  Hub  ←→  本机 Agent  ←→  Codex / Claude / DSH
+                       ↕
+                 本机桌面管理界面
+```
+
+Agent 主动连接 Hub，读取本机的会话和运行状态。发送、排队、审批等操作由设备按本地权限处理。Hub 转发请求和事件，端到端加密密钥由网页和设备持有。
+
+## 快速开始
+
+需要 Node.js 22 或更高版本。在仓库根目录安装依赖并构建。
+
+```sh
+npm ci
+npm run build
+```
+
+在两个终端设置相同的 `AIOMNE_TOKEN`。在第一个终端启动本机 Hub。
+
+```sh
+npm run start:server -- --host 127.0.0.1 --port 8787 --rooms main
+```
+
+在需要管理的机器上设置 `AIOMNE_E2E`。同机试用时，在第二个终端启动只读 Agent。
+
+```sh
+node --import tsx packages/agent/src/index.ts --hub ws://127.0.0.1:8787 --room main --mode plan
+```
+
+WebUI 可以独立发布。若希望由 Hub 同时托管网页，先在 [WebUI 仓库](https://github.com/wlmh110/aiomne-webui) 构建静态文件，然后给 Hub 启动命令添加 `--static ../aiomne-webui/apps/web/dist`。相对路径以本仓库根目录为准。
+
+## 仓库结构
+
+| 目录 | 用途 |
+| --- | --- |
+| `packages/server` | Hub、HTTP API 与 WebSocket 转发 |
+| `packages/agent` | 每台电脑的后台连接程序，集成本地 AI 客户端 |
+| `apps/desktop`、`apps/desktop-tauri` | Electron 与 Tauri 桌面管理界面 |
+| `packages/protocol`、`packages/client` | 与 WebUI 共享的协议和连接 SDK |
+| `packaging/docker` | 独立 Hub 镜像 |
+| `packaging/windows`、`packaging/systemd` | Windows 安装器与 Linux 服务配置 |
+| `packaging/dsh-bridge` | DSH 本机桥接插件 |
+
+[安装与部署](docs/INSTALL.md) · [协议](docs/PROTOCOL.md) · [AI 会话集成](docs/AI-INTEGRATION.md) · [Windows 打包](packaging/windows/README.md)
+
+## English
+
+For AI-assisted deployment, start with [AIreadme.md](./AIreadme.md).
+
+This repository contains the Hub, the outbound agent on each managed machine, the Electron and Tauri desktop control panels, and their packaging tools. The [Web UI](https://github.com/wlmh110/aiomne-webui) is built and published independently. Keep the protocol and SDK in sync across both repositories.
+
+Use Node.js 22 or later and run `npm ci` followed by `npm run build`. Run the Hub and agent in separate terminals as shown above, using the same room token. The end-to-end key is shared between the agent and Web UI. The Hub can optionally serve the external Web UI build through `--static`.
+
+## License
+
+AIOmne is distributed under the [MIT License](./LICENSE). Third-party components retain their own licenses.
+
+Before distributing installers or bundled runtimes, include the applicable license texts and notices for Node.js, Electron or Tauri, and all bundled dependencies.

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AIOmne bridge",
+    "description": "Accepts one loopback request that appends a user message to a live session through this host process, so an external controller can continue a conversation the desktop app owns."
+  }
+}

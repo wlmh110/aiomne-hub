@@ -1,0 +1,9 @@
+{
+  "hub": "ws://127.0.0.1:8787",
+  "room": "main",
+  "token": "",
+  "mode": "plan",
+  "name": "",
+  "e2e": "",
+  "tags": []
+}

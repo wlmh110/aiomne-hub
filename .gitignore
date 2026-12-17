@@ -1,0 +1,57 @@
+node_modules/
+dist/
+.vite/
+*.log
+.DS_Store
+.shots/
+
+# Windows installer artifacts (electron-builder output)
+dist-installer/
+
+# Generated installer build resources (icon.ico/icon.png are recreated by
+# packaging/windows/make-icon.cjs on every build)
+packaging/windows/build-resources/icon.ico
+packaging/windows/build-resources/icon.png
+
+# Staged agent payload for extraResources (recreated by build-installer.ps1)
+packaging/windows/stage/
+
+# Development code-signing material: NEVER commit these
+packaging/windows/dev-signing.pfx
+packaging/windows/dev-signing.password.txt
+packaging/windows/dev-signing.cer
+# Tauri / Rust build output
+apps/desktop-tauri/src-tauri/target/
+# Installer build output and signing material
+apps/desktop/dist-installer/
+packaging/windows/*.pfx
+packaging/windows/*.pfx.txt
+*setup*.exe
+
+apps/desktop-tauri/src-tauri/gen/
+
+# Runtime state and local credentials
+/data/
+/packages/server/data/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+**/e2e-secret.txt
+**/local-token.json
+**/agent-runtime.json
+
+# Local identities, credentials and session data
+.aiomne/
+.npmrc
+**/agent-config.json
+**/token.txt
+**/dsh-bridge.json
+*.p12
+*.p8
+*.jks
+*.keychain
+*.kdbx
+*.sqlite*

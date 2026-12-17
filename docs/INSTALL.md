@@ -1,0 +1,125 @@
+# 安装与部署
+
+`aiomne-hub` 包含 Hub、每台设备上的 Agent、Electron / Tauri 桌面端和安装脚本。
+WebUI 在独立仓库 [aiomne-webui](https://github.com/wlmh110/aiomne-webui)。
+用源码运行时，请安装 Node.js 22 或更高版本，并在各自的仓库根目录执行 `npm ci`。
+下文命令默认在 `aiomne-hub` 根目录执行。
+
+## 本机试用
+
+Windows 上可使用 PowerShell 启动本地 Hub 和只读 Agent。
+
+```powershell
+powershell -File tools\dev.ps1 up
+powershell -File tools\dev.ps1 status
+```
+
+使用 `AIOMNE_TOKEN` 指定开发令牌。未指定时会为当前用户按端口生成并复用开发令牌，保存至 `%LOCALAPPDATA%\AIOmne\dev\<port>\token.txt`。
+另开终端在 `aiomne-webui` 根目录启动 WebUI，连接 `ws://127.0.0.1:8787`，房间为 `main`。
+若已安装 Agent，先确认它连接的 Hub 和房间，避免同一设备重复启动。
+试用完毕后执行 `powershell -File tools\dev.ps1 down`，停止脚本启动的本地服务。
+
+## Hub
+
+### 源码启动
+
+```bash
+npm run start:server -- --host 127.0.0.1 --port 8787
+```
+
+可用 `http://127.0.0.1:8787/api/health` 检查服务。远程连接时，在 Hub 前配置
+支持 WebSocket 升级的 HTTPS 反向代理，转发 `/ws` 和 HTTP 请求。
+浏览器和 Agent 使用同一个 `wss://` 地址，客户端会追加 `/ws`。
+
+Hub 按 `--token`、`AIOMNE_TOKEN`、数据目录中的 `token.txt` 依次查找房间令牌。
+均未设置时会生成随机令牌，保存到文件，仅记录路径。写入失败时检查目录权限或显式配置 `AIOMNE_TOKEN`。默认数据目录是启动目录下的
+`data`，可用 `--data` 或 `AIOMNE_DATA` 更改。请妥善保管令牌、连接码和日志。
+
+### Docker
+
+镜像只提供 Hub。在启动容器的终端中预先设置并导出 `AIOMNE_TOKEN`，
+确保重建容器后 Agent 和 WebUI 仍可使用同一令牌连接。
+
+```bash
+docker build -f packaging/docker/Dockerfile -t aiomne-hub .
+docker run -d --name aiomne-hub -p 127.0.0.1:8787:8787 -e AIOMNE_TOKEN aiomne-hub
+```
+
+### 可选的 WebUI 托管
+
+WebUI 可独立发布，也可由 Hub 托管构建产物。若两仓库在同一父目录，
+先在 `aiomne-webui` 执行 `npm ci` 和 `npm run build -w @aiomne/web`，
+再从 `aiomne-hub` 使用以下命令启动 Hub。
+
+```bash
+npm run start:server -- --host 127.0.0.1 --static ../aiomne-webui/apps/web/dist
+```
+
+使用 Docker 时，可在上面的 `docker run` 命令中、镜像名之前加上
+`-v "$(realpath ../aiomne-webui/apps/web/dist):/web:ro" -e AIOMNE_STATIC=/web`。
+只挂载生成的 `dist` 目录即可。
+
+## 每台设备上的 Agent
+
+Agent 主动连接 Hub，设备无需开放入站端口。先设置与 Hub 一致的
+`AIOMNE_TOKEN`。使用端到端加密时，给 Agent 设置独立的 `AIOMNE_E2E`，
+并在 WebUI 填入相同的 E2E 密钥。该密钥只在 Agent 和 WebUI 使用。
+在 Hub 所在机器上，可这样手动运行只读 Agent。
+
+```bash
+node --import tsx packages/agent/src/index.ts --hub ws://127.0.0.1:8787 --room main --mode plan
+```
+
+在其他机器上将 `--hub` 改为实际的 Hub 地址。命令行参数优先于环境变量，
+环境变量优先于 `~/.aiomne/agent.json`。默认 `plan` 为只读模式，
+需要发送指令时在设备本机调整模式。
+
+### Windows 登录时启动
+
+在目标电脑的 PowerShell 中设置 `AIOMNE_HUB` 和 `AIOMNE_TOKEN`，再执行安装脚本。
+
+```powershell
+.\packaging\windows\install.ps1 -Repo (Get-Location).Path -Hub $env:AIOMNE_HUB -Token $env:AIOMNE_TOKEN -Room main -Mode plan
+```
+
+脚本注册 `AIOmne-Agent` 计划任务。可用 `-E2e` 指定密钥，省略时沿用已有密钥
+或生成新密钥，并写入 `%USERPROFILE%\.aiomne\e2e-secret.txt`。
+卸载计划任务执行 `.\packaging\windows\install.ps1 -Uninstall`，配置和身份信息会保留。
+
+### Linux systemd
+
+将 [服务模板](../packaging/systemd/aiomne-agent.service) 复制到
+`/etc/systemd/system/aiomne-agent.service`。按实际安装位置调整
+`WorkingDirectory`、Node 路径和 `ExecStart`，指定登录用户作为 `User`，
+确保该用户能写入自己的 `~/.aiomne`。若保留 `ProtectHome=read-only`，
+先创建这个目录，并用 `ReadWritePaths` 为其绝对路径开放写权限。
+以管理员身份创建 `/etc/aiomne/agent.env`，权限设为 `0600`。每行一个 `名称=值`，
+填写 `AIOMNE_HUB`、`AIOMNE_TOKEN`、`AIOMNE_E2E` 和 `AIOMNE_ROOM`。
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now aiomne-agent
+systemctl status aiomne-agent
+```
+
+## 桌面端
+
+桌面端通过 `127.0.0.1:8791` 连接本机 Agent。本地控制令牌保存在
+`~/.aiomne/local-token.json`，与房间令牌分开管理。
+
+```bash
+npm run build -w @aiomne/desktop
+npx electron apps/desktop
+```
+
+Windows 安装包见 [打包说明](../packaging/windows/README.md)，
+Tauri 版本见 [Tauri 桌面端说明](../apps/desktop-tauri/README.md)。
+
+## 连接排查
+
+| 现象 | 检查项 |
+|---|---|
+| Hub 健康检查成功，但首页没有 WebUI | 检查独立 WebUI 服务，或确认 Hub 的静态目录包含构建后的 `index.html`。 |
+| WebUI 登录成功但看不到设备 | 确认 Agent 已启动，Hub 地址、令牌和房间与 WebUI 一致。 |
+| Agent 一直重连 | 检查令牌、TLS 证书和反向代理的 WebSocket 支持。 |
+| 看到设备但无法读取会话 | 核对 Agent 和 WebUI 的 E2E 密钥。 |

@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AIOmne</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">F</div>
+          <div class="brand-text">
+            <span class="brand-name">AIOmne</span>
+            <span class="brand-sub">desktop client</span>
+          </div>
+        </div>
+
+        <nav class="tabs" aria-label="Sections">
+          <button type="button" class="tab is-active" data-page="overview">Overview</button>
+          <button type="button" class="tab" data-page="settings">Settings</button>
+          <button type="button" class="tab" data-page="logs">Logs</button>
+        </nav>
+
+        <div class="conn" id="conn-pill" data-phase="connecting" title="Local agent control API (127.0.0.1)">
+          <span class="conn-dot" id="conn-dot"></span>
+          <span class="conn-label" id="conn-label">connecting</span>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- ---------------------------------------------------------- overview -->
+        <section class="page is-active" id="page-overview">
+          <div class="banner" id="overview-banner" hidden>
+            <div class="banner-text">
+              <strong id="banner-title"></strong>
+              <p id="banner-body"></p>
+            </div>
+            <button type="button" class="btn btn--small" id="banner-action" hidden></button>
+          </div>
+
+          <div class="grid">
+            <article class="card">
+              <header class="card-head">
+                <h2>CPU</h2>
+                <span class="card-note" id="cpu-note">waiting for agent</span>
+              </header>
+              <div class="metric-value" id="cpu-value">—</div>
+              <canvas class="spark" id="cpu-spark" width="360" height="64" aria-label="CPU usage sparkline"></canvas>
+            </article>
+
+            <article class="card">
+              <header class="card-head">
+                <h2>Memory</h2>
+                <span class="card-note" id="mem-note">waiting for agent</span>
+              </header>
+              <div class="metric-value" id="mem-value">—</div>
+              <canvas class="spark" id="mem-spark" width="360" height="64" aria-label="Memory usage sparkline"></canvas>
+            </article>
+
+            <article class="card">
+              <header class="card-head">
+                <h2>Agent</h2>
+                <span class="badge" id="mode-badge" data-mode="unknown">unknown</span>
+              </header>
+              <dl class="kv">
+                <div><dt>name</dt><dd id="agent-name">—</dd></div>
+                <div><dt>machine id</dt><dd class="mono" id="agent-id">—</dd></div>
+                <div><dt>uptime</dt><dd id="agent-uptime">—</dd></div>
+                <div><dt>network</dt><dd class="mono" id="agent-net">—</dd></div>
+              </dl>
+            </article>
+
+            <article class="card">
+              <header class="card-head">
+                <h2>Connection</h2>
+                <span class="pill" id="hub-pill" data-state="unknown">unknown</span>
+              </header>
+              <dl class="kv">
+                <div><dt>hub</dt><dd class="mono" id="hub-url">—</dd></div>
+                <div><dt>room</dt><dd id="hub-room">—</dd></div>
+                <div><dt>local api</dt><dd class="mono" id="local-api">—</dd></div>
+                <div><dt>mode</dt><dd id="mode-text">—</dd></div>
+              </dl>
+            </article>
+
+            <article class="card card--wide">
+              <header class="card-head">
+                <h2>Activity</h2>
+                <button type="button" class="link" id="go-logs">view logs →</button>
+              </header>
+              <ul class="activity" id="activity-list">
+                <li class="muted">no events yet</li>
+              </ul>
+            </article>
+          </div>
+        </section>
+
+        <!-- ---------------------------------------------------------- settings -->
+        <section class="page" id="page-settings">
+          <div class="banner" id="settings-banner" hidden>
+            <div class="banner-text">
+              <strong id="settings-banner-title"></strong>
+              <p id="settings-banner-body"></p>
+            </div>
+          </div>
+
+          <div class="panel panel--connect">
+            <header class="panel-head">
+              <h2>Connection code</h2>
+              <p>
+                Paste the one-line code a hub prints to connect this machine:
+                <code>aiomne://host:port?room=…&amp;token=…[&amp;e2e=…]</code>
+                (<code>wss://</code>/<code>ws://</code> URLs with the same query parameters work too). Applying fills the
+                fields below and saves them on the local agent, which then reconnects.
+              </p>
+            </header>
+            <div class="connect-row">
+              <input
+                id="f-connect-code"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="aiomne://hub.example.com:8787?room=main&amp;token=…&amp;e2e=…"
+              />
+              <button type="button" class="btn btn--primary" id="apply-code-btn">Apply</button>
+            </div>
+            <p class="inline-status" id="connect-code-status" role="status" aria-live="polite"></p>
+          </div>
+
+          <div class="panel">
+            <header class="panel-head">
+              <h2>Agent settings</h2>
+              <p>Changes are written with <code>POST /config</code> on the agent's loopback control API and make it reconnect to the hub.</p>
+            </header>
+
+            <form id="settings-form" autocomplete="off" spellcheck="false">
+              <label class="field">
+                <span>Hub URL</span>
+                <input id="f-hub" type="text" placeholder="ws://127.0.0.1:8787" />
+              </label>
+
+              <label class="field">
+                <span>Hub token <em>write-only</em></span>
+                <input id="f-token" type="password" placeholder="•••••••• (leave blank to keep the current token)" />
+              </label>
+
+              <div class="row">
+                <label class="field">
+                  <span>Room</span>
+                  <input id="f-room" type="text" placeholder="main" />
+                </label>
+                <label class="field">
+                  <span>Name</span>
+                  <input id="f-name" type="text" placeholder="this machine" />
+                </label>
+              </div>
+
+              <label class="field">
+                <span>Tags <em>comma separated</em></span>
+                <input id="f-tags" type="text" placeholder="laptop, office" />
+              </label>
+
+              <div class="field field--e2e">
+                <span>E2E secret <em>end-to-end encryption</em></span>
+                <div class="field-row">
+                  <input
+                    id="f-e2e"
+                    type="password"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="64 hex characters — leave empty to disable E2E"
+                  />
+                  <button type="button" class="btn btn--small" id="e2e-show-btn" aria-pressed="false">Show</button>
+                  <button type="button" class="btn btn--small" id="e2e-copy-btn">Copy</button>
+                  <button type="button" class="btn btn--small" id="e2e-generate-btn">Generate</button>
+                </div>
+                <p class="hint">
+                  End-to-end encryption key; the hub only relays ciphertext. Every UI that manages this machine needs this
+                  value.
+                </p>
+                <p class="inline-status" id="e2e-status" role="status" aria-live="polite"></p>
+              </div>
+
+              <fieldset class="field modes-field">
+                <legend>Mode</legend>
+                <div class="modes" id="mode-picker">
+                  <button type="button" class="mode" data-mode="plan">
+                    <strong>plan</strong><span>read-only</span>
+                  </button>
+                  <button type="button" class="mode" data-mode="edit">
+                    <strong>edit</strong><span>write ops allowed</span>
+                  </button>
+                  <button type="button" class="mode" data-mode="bypass">
+                    <strong>bypass</strong><span>unrestricted</span>
+                  </button>
+                </div>
+                <p class="hint">Mode is local-only: remote UIs can read it but never raise it. edit/bypass require confirmation.</p>
+              </fieldset>
+
+              <div class="row toggles">
+                <label class="toggle">
+                  <input type="checkbox" id="f-autostart" />
+                  <span>Launch at login</span>
+                  <small id="autostart-note">reads app.setLoginItemSettings</small>
+                </label>
+                <label class="toggle">
+                  <input type="checkbox" id="f-paused" />
+                  <span>Pause local reporting</span>
+                  <small>stops the dashboard polling loop (client-side only)</small>
+                </label>
+              </div>
+
+              <div class="actions">
+                <button type="submit" class="btn btn--primary" id="save-btn">Save &amp; reconnect</button>
+                <button type="button" class="btn" id="reload-btn">Reload from agent</button>
+                <button type="button" class="btn" id="restart-btn">Restart app</button>
+                <span class="form-status" id="form-status"></span>
+              </div>
+            </form>
+          </div>
+
+          <div class="panel panel--meta">
+            <h3>Client info</h3>
+            <dl class="kv kv--inline">
+              <div><dt>token file</dt><dd class="mono" id="meta-token-file">—</dd></div>
+              <div><dt>local agent</dt><dd class="mono" id="meta-local-api">—</dd></div>
+              <div><dt>app</dt><dd class="mono" id="meta-app">—</dd></div>
+              <div><dt>runtime</dt><dd class="mono" id="meta-runtime">—</dd></div>
+              <div><dt>platform</dt><dd class="mono" id="meta-platform">—</dd></div>
+            </dl>
+          </div>
+        </section>
+
+        <!-- -------------------------------------------------------------- logs -->
+        <section class="page" id="page-logs">
+          <div class="panel panel--logs">
+            <header class="panel-head panel-head--row">
+              <div>
+                <h2>Logs</h2>
+                <p>Last 100 desktop events (local API calls, state transitions, IPC actions). The agent's local API has no log-buffer endpoint yet, so agent-side logs are not shown.</p>
+              </div>
+              <div class="actions-inline">
+                <button type="button" class="btn btn--small" id="logs-refresh">Refresh</button>
+                <button type="button" class="btn btn--small" id="logs-clear">Clear view</button>
+              </div>
+            </header>
+            <pre class="logview" id="log-view"></pre>
+          </div>
+        </section>
+      </main>
+
+      <footer class="statusbar">
+        <span id="status-left">bootstrapping…</span>
+        <span id="status-right"></span>
+      </footer>
+    </div>
+
+    <div class="modal" id="modal" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <h3 id="modal-title">Confirm</h3>
+        <p id="modal-body"></p>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="modal-cancel">Cancel</button>
+          <button type="button" class="btn btn--danger" id="modal-confirm">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+
+    <script src="tauri-bridge.js"></script>
+    <script src="renderer.js"></script>
+  </body>
+</html>

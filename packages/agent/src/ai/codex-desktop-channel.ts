@@ -1,0 +1,260 @@
+// One private local channel per desktop app-server. Only normalized approval
+// state, explicit decisions and preset choices cross it. No transcript or raw RPC.
+import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import type { AiApproveArgs, AiApproveData, AiCodexApprovalMode, AiCodexApprovalSettings, AiPendingApproval } from '@aiomne/protocol';
+import { AgentError } from '../errors.js';
+import type { DesktopApprovalBroker } from './codex-desktop-broker.js';
+import { codexSettingsMatch, codexSettingsOf } from './codex-settings.js';
+
+type Peer = { id: string; key: string; pid: number; home: string };
+type Command = { op: 'list' } | { op: 'decide'; args: AiApproveArgs } |
+  { op: 'settings'; id: string; mode: AiCodexApprovalMode; current: AiCodexApprovalSettings };
+type Snapshot = {
+  items: AiPendingApproval[];
+  threads?: Array<{ id: string; settings: AiCodexApprovalSettings }>;
+  waiting?: string[];
+};
+type Reply = Snapshot & {
+  answer?: AiApproveData;
+  updated?: { id: string; settings: AiCodexApprovalSettings };
+  rejected?: boolean;
+  timeout?: boolean;
+  restricted?: boolean;
+};
+type Connection = Snapshot & { peer: Peer };
+const random = () => randomBytes(32).toString('hex');
+const valid = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
+export const defaultDirectory = () => path.join(os.homedir(), '.aiomne', 'codex-approvals');
+const home = () => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+function endpoint(dir: string, id: string) {
+  // A Unix-domain socket permits the same transport to be exercised in CI.
+  return process.platform === 'win32' ? '\\\\.\\pipe\\aiomne-codex-' + id : path.join(dir, id.slice(0, 24) + '.sock');
+}
+
+function frame(key: string, challenge: string, data: Command | Reply): string {
+  const payload = JSON.stringify(data);
+  const mac = createHmac('sha256', key).update(challenge).update(payload).digest('hex');
+  return mac + payload + '\n';
+}
+
+function unframe(key: string, challenge: string, value: string) {
+  const mac = value.slice(0, 64);
+  const payload = value.slice(64);
+  const expected = createHmac('sha256', key).update(challenge).update(payload).digest();
+  if (!valid(mac) || !timingSafeEqual(expected, Buffer.from(mac, 'hex'))) throw new Error('Invalid local approval peer');
+  return JSON.parse(payload);
+}
+
+// A fresh server challenge binds one request and one reply to this socket.
+// Nothing supplied by the remote UI can select a local address or RPC id.
+export async function listenDesktopApprovals(broker: DesktopApprovalBroker, dir = defaultDirectory()) {
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  const peer: Peer = { id: random(), key: random(), pid: process.pid, home: home() };
+  const file = path.join(dir, peer.id + '.json');
+  const server = net.createServer(socket => {
+    const challenge = random();
+    let buf = '';
+    socket.setEncoding('utf8');
+    socket.setTimeout(3500, () => socket.destroy());
+    socket.on('error', () => socket.destroy());
+    socket.write(challenge + '\n');
+    socket.on('data', function read(chunk) {
+      buf += chunk;
+      if (buf.length > 8192) return socket.destroy();
+      if (!buf.includes('\n')) return;
+      socket.removeListener('data', read);
+      let req: Command;
+      try {
+        req = unframe(peer.key, 'cmd:' + challenge, buf.slice(0, buf.indexOf('\n')));
+      } catch { return socket.destroy(); }
+      const reply = (r: Reply) => {
+        if (!socket.destroyed) socket.end(frame(peer.key, 'reply:' + challenge, r));
+      };
+      const snapshot = (): Snapshot => ({ items: broker.list(), threads: broker.threads(), waiting: broker.waitingIds() });
+      if (req?.op === 'list') return reply(snapshot());
+      if (req?.op === 'settings') {
+        socket.setTimeout(6500);
+        const { id, mode, current } = req;
+        void broker.updateSettings(id, mode, codexSettingsOf(current)).then(
+          settings => reply({ ...snapshot(), updated: { id, settings } }),
+          error => reply({ ...snapshot(), rejected: true, timeout: error instanceof AgentError && error.code === 'TIMEOUT',
+            restricted: error instanceof AgentError && error.code === 'MODE_DENIED' }),
+        );
+        return;
+      }
+      if (req?.op !== 'decide' || req.args?.provider !== 'codex') return socket.destroy();
+      void broker.decide(req.args).then(
+        answer => reply({ ...snapshot(), answer }),
+        () => reply({ ...snapshot(), rejected: true }),
+      );
+    });
+  });
+  server.maxConnections = 12;
+  const close = () => {
+    server.close();
+    try { fs.unlinkSync(file); } catch { /* Already closed or never published. */ }
+  };
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(endpoint(dir, peer.id), () => {
+      server.off('error', reject);
+      server.on('error', close);
+      resolve();
+    });
+  });
+  try {
+    await fs.promises.writeFile(file, JSON.stringify(peer), { flag: 'wx', mode: 0o600 });
+  } catch (error) { server.close(); throw error; }
+  return { close };
+}
+
+function exchange(dir: string, peer: Peer, cmd: Command) {
+  return new Promise<Reply>((resolve, reject) => {
+    const socket = net.connect(endpoint(dir, peer.id));
+    const finish = (reply?: Reply) => {
+      clearTimeout(timer);
+      socket.destroy();
+      if (reply) resolve(reply);
+      else reject(new AgentError('BUSY', '桌面审批连接已变化，请在原窗口核实结果后刷新。'));
+    };
+    const timer = setTimeout(() => finish(), cmd.op === 'list' ? 600 : cmd.op === 'settings' ? 6500 : 3000);
+    let buf = '', challenge = '';
+    socket.setEncoding('utf8');
+    socket.on('error', () => finish());
+    socket.on('end', () => finish());
+    socket.on('data', chunk => {
+      buf += chunk;
+      if (buf.length > 4 * 1024 * 1024) return finish();
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      const line = buf.slice(0, nl);
+      buf = '';
+      if (!challenge) {
+        if (!valid(line)) return finish();
+        challenge = line;
+        socket.write(frame(peer.key, 'cmd:' + challenge, cmd));
+        return;
+      }
+      try {
+        const reply = unframe(peer.key, 'reply:' + challenge, line) as Reply;
+        if (!Array.isArray(reply?.items)) return finish();
+        finish(reply);
+      } catch { finish(); }
+    });
+  });
+}
+
+export class DesktopApprovals {
+  private peers = new Map<string, Connection>();
+  private epoch = 0;
+  private read?: Promise<void>;
+  private at = 0;
+  constructor(private readonly enabled: () => boolean, private readonly dir = defaultDirectory()) {}
+
+  get connected() { return this.enabled() && this.peers.size > 0; }
+  list(id?: string): AiPendingApproval[] {
+    if (!this.connected) return [];
+    return [...this.peers.values()].flatMap(p => p.items.filter(i => !id || i.id === id));
+  }
+
+  waitingIds(): string[] {
+    if (!this.connected) return [];
+    const notices = new Set([...this.peers.values()].flatMap(p => p.waiting ?? []));
+    for (const peer of this.peers.values()) for (const row of peer.items) notices.delete(row.id);
+    return [...notices];
+  }
+
+  hasWaitingApproval(id: string): boolean {
+    return this.connected && [...this.peers.values()].some(p => p.waiting?.includes(id)) && !this.list(id).length;
+  }
+
+  private owners(id: string): Connection[] {
+    return [...this.peers.values()].filter(p => p.threads?.some(row => row.id === id));
+  }
+
+  settings(id: string): AiCodexApprovalSettings | undefined {
+    if (!this.connected) return;
+    const owners = this.owners(id);
+    const row = owners.length === 1 ? owners[0]?.threads?.find(t => t.id === id) : undefined;
+    return row ? { ...row.settings } : undefined;
+  }
+
+  private apply(peer: Peer, { items, threads, waiting }: Snapshot) {
+    // Prevent an older list poll from restoring an answered card or old settings.
+    this.epoch++;
+    this.at = 0;
+    if (this.peers.has(peer.id)) this.peers.set(peer.id, { peer, items, threads, waiting });
+  }
+
+  async updateSettings(id: string, mode: AiCodexApprovalMode, current: AiCodexApprovalSettings):
+    Promise<AiCodexApprovalSettings | undefined> {
+    // Non-Windows agents also use this adapter. The op checks encryption and
+    // write access before choosing between a linked desktop and its own CLI.
+    if (!this.enabled()) return;
+    if (!['manual', 'auto', 'never', 'full'].includes(mode)) throw new AgentError('BAD_REQUEST', '无效的审批模式。');
+    await this.refresh(true);
+    if (!this.enabled()) throw new AgentError('MODE_DENIED', '桌面审批连接已停用。');
+    const owners = this.owners(id);
+    const owner = owners[0];
+    if (!owner) return;
+    if (owners.length !== 1) throw new AgentError('BUSY', '多个桌面连接加载了该会话，暂时不能确定修改目标。');
+    const result = await exchange(this.dir, owner.peer, { op: 'settings', id, mode, current: codexSettingsOf(current) });
+    this.apply(owner.peer, result);
+    if (result.timeout) throw new AgentError('TIMEOUT', '未收到桌面端的审批设置确认，请刷新核实。');
+    if (result.restricted) throw new AgentError('MODE_DENIED', 'Codex 返回了不同的有效权限，请检查当前模型或组织策略。');
+    const observed = result.threads?.find(t => t.id === id)?.settings;
+    if (result.rejected || result.updated?.id !== id || !observed || !codexSettingsMatch(mode, observed) ||
+        !codexSettingsMatch(mode, result.updated.settings)) {
+      throw new AgentError('BUSY', '桌面端未确认新的审批设置，请刷新核实。');
+    }
+    return { ...observed };
+  }
+
+  async refresh(force = false) {
+    if (!this.enabled()) { this.peers.clear(); return; }
+    if (this.read) await this.read;
+    if (!force && Date.now() - this.at < 300) return;
+    const epoch = ++this.epoch;
+    const run = this.scan(epoch);
+    this.read = run;
+    try { await run; } finally { if (run === this.read) this.read = undefined; }
+  }
+
+  private async scan(epoch: number) {
+    const next = new Map<string, Connection>();
+    const names = await fs.promises.readdir(this.dir).catch(() => [] as string[]);
+    await Promise.all(names.filter(n => /^[a-f0-9]{64}\.json$/.test(n)).map(async name => {
+      try {
+        const peer: Peer = JSON.parse(await fs.promises.readFile(path.join(this.dir, name), 'utf8'));
+        if (!valid(peer.id) || !valid(peer.key) || name !== peer.id + '.json' || peer.home !== home() ||
+            !Number.isSafeInteger(peer.pid) || peer.pid < 1) return;
+        process.kill(peer.pid, 0); // Liveness check only, never signal or stop the desktop.
+        const { items, threads, waiting } = await exchange(this.dir, peer, { op: 'list' });
+        next.set(peer.id, { peer, items, threads, waiting });
+      } catch { /* Incomplete discovery or stopped desktop. Never replay an old prompt. */ }
+    }));
+    if (this.epoch !== epoch) return;
+    this.peers = next;
+    this.at = Date.now();
+  }
+
+  async approve(args: AiApproveArgs): Promise<AiApproveData> {
+    if (!this.enabled()) throw new AgentError('MODE_DENIED', '桌面审批需要端到端加密。');
+    await this.refresh(true);
+    const owners = [...this.peers.values()].filter(p => p.items.some(i =>
+      i.id === args.id && i.requestId === args.requestId && i.source === 'desktop'));
+    const owner = owners[0];
+    const expired = () => new AgentError('NOT_FOUND', '桌面审批已处理、已过期或不属于当前会话，请刷新确认。');
+    if (!owner || owners.length !== 1) throw expired();
+    const result = await exchange(this.dir, owner.peer, { op: 'decide', args });
+    this.apply(owner.peer, result);
+    const { answer } = result;
+    if (!answer?.answered || answer.requestId !== args.requestId || answer.id !== args.id ||
+        answer.decision !== args.decision || answer.scope !== (args.scope ?? 'once')) throw expired();
+    return answer;
+  }
+}

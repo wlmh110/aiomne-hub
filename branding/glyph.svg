@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="acc" gradientUnits="userSpaceOnUse" x1="140" y1="160" x2="900" y2="880">
+      <stop offset="0" stop-color="#5B8CFF"/>
+      <stop offset="1" stop-color="#7CE3D2"/>
+    </linearGradient>
+  </defs>
+  <circle cx="512" cy="512" r="248" fill="none" stroke="url(#acc)" stroke-width="120"/>
+</svg>

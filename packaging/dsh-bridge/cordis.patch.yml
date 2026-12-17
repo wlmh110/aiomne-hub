@@ -1,0 +1,6 @@
+# AIOmne bridge: one loopback route the AIOmne agent can call to put a user
+# message into a live session. The host process owns the session, so its agent
+# delivers the prompt itself (no second writer, no agent-preset mismatch).
+- insert:
+    - id: aiomne-bridge
+      name: '@local/aiomne-bridge'
