@@ -25,6 +25,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AiEvent } from '@aiomne/protocol';
+import { AgentError } from '../errors.js';
 
 /* ------------------------------------------------------------- live seqs */
 
@@ -496,10 +497,15 @@ export class AiControlPlane {
     const run = this.get(provider, id);
     if (!run) return { interrupted: false, pendingDropped: 0 };
     const pendingDropped = run.pending.length;
-    run.pending = [];
     run.interrupted = true;
     killProcessTree(run.child);
     await Promise.race([run.exited, delay(this.interruptWaitMs)]);
+    // A signal or an error event does not prove the child has stopped.
+    if (run.exitCode === undefined) {
+      run.interrupted = false;
+      throw new AgentError('TIMEOUT', '尚未确认命令行任务退出，请检查当前任务并重试中断。', true);
+    }
+    run.pending = [];
     return {
       interrupted: true,
       ...(run.pid !== undefined ? { pid: run.pid } : {}),

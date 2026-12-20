@@ -29,7 +29,7 @@
 
 ## 2. 准备源码
 
-首次安装可在同一父目录执行以下命令，已有检出时跳过克隆。Node.js 22 或更高版本，保留开发依赖，源码启动需要 `tsx`。PowerShell 若限制 `npm.ps1`，使用 `npm.cmd`。
+首次安装可在同一父目录执行以下命令，已有检出时跳过克隆。Hub 需要 Node.js 22 或更高版本，同时构建 WebUI 时请使用 22.13 或更高版本。保留开发依赖，源码启动需要 `tsx`。PowerShell 若限制 `npm.ps1`，使用 `npm.cmd`。
 
 ```sh
 git clone https://github.com/wlmh110/aiomne-hub.git
@@ -55,7 +55,7 @@ npm run build
 npm run start:server -- --host 127.0.0.1 --port 8787 --rooms main --static ../aiomne-webui/apps/web/dist
 ```
 
-默认数据目录是启动目录下的 `data`。使用文件保存令牌时必须持久化该目录，可通过 `--data` 或 `AIOMNE_DATA` 指定。当前 Hub 用内存保存事件回放，重启后要重新核对实时状态。
+默认数据目录是启动目录下的 `data`，可通过 `--data` 或 `AIOMNE_DATA` 指定。使用文件令牌或[一次性配对和会话分享](docs/SHARING.md)时，请持久化这个目录，保持它与静态网站目录分离。仅允许一个 Hub 实例写入 `links-v1.json`。当前 Hub 用内存保存事件回放，重启后要重新核对实时状态。
 
 ### Docker 运行
 
@@ -97,6 +97,10 @@ node --import tsx packages/agent/src/index.ts --hub ws://127.0.0.1:8787 --room m
 ```
 
 连接地址、令牌、房间、权限模式和 E2E 密钥按命令行、环境变量、`~/.aiomne/agent.json` 的顺序取值。临时传参不保证重启后仍生效。`plan` 用于只读验收，发送指令、编辑文件等操作需取得设备所有者授权后启用 `edit`。不要用放宽权限解决连接问题。
+
+**macOS 菜单栏**　用已登录桌面的普通用户启动新版源码客户端，右上角会出现圆环图标。原有脚本仍在运行旧版时，可以单独运行 `sh packaging/macos/AIOmne.command` 安装[菜单栏登录项](packaging/macos/README.md)。它复用本机连接，无需修改原脚本或重新配对。
+
+**Windows 桌面版**　安装桌面版后，登录时会自动显示托盘图标。左键打开管理窗口，关闭窗口后保留图标。仅安装以下后台任务的电脑需要另外安装桌面版才能显示托盘。已有桌面版可用 `AIOmne.exe --tray` 单独打开托盘。
 
 **Windows 登录自启**　在已有目录确认没有同名任务后，用 PowerShell 执行。脚本会写入配置并立即启动 `AIOmne-Agent`。使用 `-DryRun` 可以预览操作。密钥保存在当前用户的 `~/.aiomne/e2e-secret.txt`，避免把它复制到日志或聊天中。
 

@@ -11,6 +11,7 @@
     "start": "node build.cjs && node scripts/start.cjs",
     "start:only": "node scripts/start.cjs",
     "mock-agent": "node scripts/mock-agent.cjs",
+    "test:tray": "node build.cjs && node --experimental-vm-modules --test scripts/tray.test.cjs",
     "dist": "powershell -NoProfile -ExecutionPolicy Bypass -File ../../packaging/windows/build-installer.ps1",
     "dist:sign": "powershell -NoProfile -ExecutionPolicy Bypass -File ../../packaging/windows/build-installer.ps1 -Sign",
     "typecheck": "tsc -p tsconfig.json --noEmit"

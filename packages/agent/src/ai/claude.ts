@@ -70,7 +70,9 @@ interface ClaudeState {
   rawOffsets: Map<number, number>;
   toolNames: Map<string, { name: string; task: boolean }>;
   createdAt: number;
-  updatedAt: number;
+  activityAt: number;
+  heartbeatAt: number;
+  lastTurnEndedAt?: number;
   cwd: string;
   model?: string;
   version?: string;
@@ -96,7 +98,6 @@ interface ClaudeFileRef {
   file: string;
   id: string;
   createdAt: number;
-  updatedAt: number;
 }
 
 /** `e--Project-x` ->?`e:\Project\x` (claude's lossy directory encoding). */
@@ -200,9 +201,8 @@ export class ClaudeAdapter implements AiProviderAdapter {
       const id = path.basename(file).replace(/\.jsonl$/, '');
       if (seen.has(id)) continue;
       seen.add(id);
-      refs.push({ file, id, createdAt: st.birthtimeMs || st.mtimeMs, updatedAt: st.mtimeMs });
+      refs.push({ file, id, createdAt: st.birthtimeMs || 0 });
     }
-    refs.sort((a, b) => b.updatedAt - a.updatedAt);
     this.discoverCache = { at: Date.now(), files: refs };
     return refs;
   }
@@ -240,7 +240,8 @@ export class ClaudeAdapter implements AiProviderAdapter {
         rawOffsets: new Map(),
         toolNames: new Map(),
         createdAt: ref.createdAt,
-        updatedAt: ref.updatedAt,
+        activityAt: 0,
+        heartbeatAt: 0,
         cwd: '',
         turns: 0,
         lastTurnStatus: 'unknown',
@@ -275,6 +276,8 @@ export class ClaudeAdapter implements AiProviderAdapter {
         state.firstUserText = state.customTitle = state.aiTitle = undefined;
         state.sidechain = undefined;
         state.lastTurnStatus = 'unknown';
+        state.lastTurnEndedAt = undefined;
+        state.lastTimestamp = state.activityAt = state.heartbeatAt = 0;
         state.queueEnqueued = 0;
         state.queueDequeued = 0;
         state.stats = { turns: 0, steps: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
@@ -287,9 +290,6 @@ export class ClaudeAdapter implements AiProviderAdapter {
       }
       if (!read.more) break;
     }
-    // Use the timestamp of the bytes actually read, even if the writer has
-    // appended another message since readNew() took its snapshot.
-    if (state.tail.lastMtimeMs) state.updatedAt = state.tail.lastMtimeMs;
   }
 
   /* ---------------------------------------------------------- classification */
@@ -318,8 +318,8 @@ export class ClaudeAdapter implements AiProviderAdapter {
     if ((type === 'user' || type === 'assistant') && state.sidechain === undefined) {
       state.sidechain = obj.isSidechain === true;
     }
-    const timestamp = str(obj.timestamp);
-    const time = timeOf(timestamp) || state.lastTimestamp;
+    const timestamp = timeOf(obj.timestamp);
+    const time = timestamp || state.lastTimestamp;
     if (time) state.lastTimestamp = time;
     if (!state.cwd) {
       const cwd = str(obj.cwd);
@@ -344,9 +344,18 @@ export class ClaudeAdapter implements AiProviderAdapter {
         return ev;
       }
       case 'assistant':
-        return this.classifyAssistant(state, ev, obj);
-      case 'user':
-        return this.classifyUser(state, ev, obj, markRaw);
+      case 'user': {
+        const message = type === 'assistant'
+          ? this.classifyAssistant(state, ev, obj)
+          : this.classifyUser(state, ev, obj, markRaw);
+        if (message.kind === 'message.system' || (type === 'user' && message.kind === 'raw')) return message;
+        // The display time may be inherited from an unrelated metadata record.
+        // Use only the message's own timestamp for ordering and completion.
+        state.activityAt = Math.max(state.activityAt, timestamp);
+        state.heartbeatAt = timestamp || state.tail.lastMtimeMs;
+        state.lastTurnEndedAt = state.lastTurnStatus === 'unknown' ? undefined : timestamp || undefined;
+        return message;
+      }
       case 'system': {
         const message = asRecord(obj.message);
         ev.kind = 'message.system';
@@ -595,9 +604,8 @@ export class ClaudeAdapter implements AiProviderAdapter {
   }
 
   private summaryOf(state: ClaudeState): AiSessionSummary {
-    const updatedAt = state.updatedAt;
-    // File activity is a fallback only while the read-only transcript lacks a result.
-    const open = state.lastTurnStatus === 'unknown' && Date.now() - updatedAt < 90_000;
+    const updatedAt = state.activityAt || state.createdAt;
+    const open = state.lastTurnStatus === 'unknown' && Date.now() - state.heartbeatAt < 90_000;
     const status = open ? 'active' : sessionStatus(false, updatedAt, state.doneMarked);
     return {
       id: state.id,
@@ -611,6 +619,7 @@ export class ClaudeAdapter implements AiProviderAdapter {
       model: state.model,
       status,
       lastTurnStatus: state.lastTurnStatus,
+      lastTurnEndedAt: state.lastTurnEndedAt,
       turns: state.turns,
       events: state.events.length,
       queued: Math.max(0, state.queueEnqueued - state.queueDequeued),
@@ -628,7 +637,7 @@ export class ClaudeAdapter implements AiProviderAdapter {
   async listSessions(): Promise<AiSessionSummary[]> {
     const states = await this.allStates();
     const summaries = states.map((s) => this.summaryOf(s));
-    summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+    summaries.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
     return summaries;
   }
 

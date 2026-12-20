@@ -56,10 +56,53 @@ if (-not $Config) { $Config = Join-Path $agentDir 'agent-config.json' }
 $installedConfig = Join-Path $agentDir 'agent-config.json'
 
 if (-not $InstallDir) {
-    # <InstallDir>\resources\agent -> <InstallDir>
-    $installParent = Split-Path $agentDir -Parent
-    if ($installParent) { $installParent = Split-Path $installParent -Parent }
-    if ($installParent) { $InstallDir = $installParent } else { $InstallDir = $agentDir }
+    # Tauri: <install>\agent. Electron: <install>\resources\agent.
+    $InstallDir = Split-Path $agentDir -Parent
+    if ((Split-Path $InstallDir -Leaf) -eq 'resources') {
+        $InstallDir = Split-Path $InstallDir -Parent
+    }
+}
+
+function Register-AIOmneTray([string]$Root, [switch]$DryRun) {
+    $names = @('aiomne-desktop.exe', 'AIOmne.exe')
+    if (Test-Path -LiteralPath (Join-Path $Root 'resources\app.asar') -PathType Leaf) {
+        $names = @('AIOmne.exe')
+    }
+    $desktop = $null
+    foreach ($name in $names) {
+        $candidate = Join-Path $Root $name
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $desktop = [IO.Path]::GetFullPath($candidate)
+            break
+        }
+    }
+    if (-not $desktop) { return }
+    $command = '"{0}" --tray' -f $desktop
+    if ($DryRun) {
+        Write-Step "DRY-RUN tray login: $command"
+        return
+    }
+
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $appKey = 'HKCU:\Software\AIOmne'
+    $previous = (Get-ItemProperty -LiteralPath $appKey -Name TrayLoginPath -ErrorAction SilentlyContinue).TrayLoginPath
+    $current = (Get-ItemProperty -LiteralPath $runKey -Name AIOmne -ErrorAction SilentlyContinue).AIOmne
+    # The app's autostart switch removes its Run entry. Respect that choice
+    # on upgrades, and leave Windows' separate StartupApproved settings alone.
+    if (-not $current -and $previous -eq $desktop) {
+        Write-Step 'tray:     keeping sign-in disabled'
+        return
+    }
+    if ($current -and $current -notin @($command, ('"{0}"' -f $desktop), $desktop)) {
+        Write-Step 'tray:     leaving another installation or custom command untouched'
+        return
+    }
+    foreach ($key in @($runKey, $appKey)) {
+        if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+    }
+    New-ItemProperty -LiteralPath $runKey -Name AIOmne -PropertyType String -Value $command -Force | Out-Null
+    New-ItemProperty -LiteralPath $appKey -Name TrayLoginPath -PropertyType String -Value $desktop -Force | Out-Null
+    Write-Step 'tray:     desktop icon registered for sign-in'
 }
 
 function Read-AgentConfig([string]$Path) {
@@ -239,6 +282,7 @@ $arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionP
 
 Write-Step "task:     $TaskName (at logon, current user, hidden)"
 if ($DryRun) {
+    Register-AIOmneTray -Root $InstallDir -DryRun
     Write-Step 'DRY-RUN: not touching Task Scheduler.'
     Write-Step "DRY-RUN action: `"$powershellExe`" $arguments"
     return
@@ -286,6 +330,8 @@ else {
     Write-Step "edit $installedConfig (or reinstall with --config=<path>), then run:"
     Write-Step "  Start-ScheduledTask -TaskName $TaskName"
 }
+Register-AIOmneTray -Root $InstallDir
+
 # ---------------------------------------------------------------- DSH bridge
 # Best-effort: when this machine runs the DSH desktop app, install the AIOmne
 # bridge bundle so the web UI can continue sessions the app owns. Machines

@@ -188,7 +188,7 @@ if (cfg.showConnection) {
 }
 
 function startHub(config: Config): void {
-  const hub = new Hub({ token: config.token, allowedRooms: config.allowedRooms, log });
+  const hub = new Hub({ linkFile: path.join(config.dataDir, "links-v1.json"), token: config.token, allowedRooms: config.allowedRooms, log });
 
   if (config.store === 'sqlite' && !STORE_SQLITE_SUPPORTED) {
     log('--store sqlite is not implemented yet — using in-memory ring buffers (no persistence)');

@@ -16,6 +16,8 @@ WebUI  ←→  Hub  ←→  本机 Agent  ←→  Codex / Claude / DSH
 
 Agent 主动连接 Hub，读取本机的会话和运行状态。发送、排队、审批等操作由设备按本地权限处理。Hub 转发请求和事件，端到端加密密钥由网页和设备持有。
 
+在 WebUI 中可以为自己的浏览器生成一次性配对链接，也可以限时分享单个会话。部署时需给 Hub 配置可写的持久化数据目录。详见[配对、分享与撤销](docs/SHARING.md)。
+
 ## 快速开始
 
 需要 Node.js 22 或更高版本。在仓库根目录安装依赖并构建。
@@ -49,6 +51,7 @@ WebUI 可以独立发布。若希望由 Hub 同时托管网页，先在 [WebUI �
 | `packages/protocol`、`packages/client` | 与 WebUI 共享的协议和连接 SDK |
 | `packaging/docker` | 独立 Hub 镜像 |
 | `packaging/windows`、`packaging/systemd` | Windows 安装器与 Linux 服务配置 |
+| [`packaging/macos`](packaging/macos/README.md) | Mac 本机连接工具和菜单栏图标 |
 | `packaging/dsh-bridge` | DSH 本机桥接插件 |
 
 [安装与部署](docs/INSTALL.md) · [协议](docs/PROTOCOL.md) · [AI 会话集成](docs/AI-INTEGRATION.md) · [Windows 打包](packaging/windows/README.md)

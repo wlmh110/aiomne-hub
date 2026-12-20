@@ -1,5 +1,5 @@
 // One private local channel per desktop app-server. Only normalized approval
-// state, explicit decisions and preset choices cross it. No transcript or raw RPC.
+// state, explicit decisions, preset choices and turn identifiers cross it. No transcript or raw RPC.
 import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -7,20 +7,22 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AiApproveArgs, AiApproveData, AiCodexApprovalMode, AiCodexApprovalSettings, AiPendingApproval } from '@aiomne/protocol';
 import { AgentError } from '../errors.js';
-import type { DesktopApprovalBroker } from './codex-desktop-broker.js';
+import type { DesktopApprovalBroker, DesktopTurnEnd } from './codex-desktop-broker.js';
 import { codexSettingsMatch, codexSettingsOf } from './codex-settings.js';
 
 type Peer = { id: string; key: string; pid: number; home: string };
 type Command = { op: 'list' } | { op: 'decide'; args: AiApproveArgs } |
+  { op: 'interrupt'; id: string; turnId: string } |
   { op: 'settings'; id: string; mode: AiCodexApprovalMode; current: AiCodexApprovalSettings };
 type Snapshot = {
   items: AiPendingApproval[];
-  threads?: Array<{ id: string; settings: AiCodexApprovalSettings }>;
+  threads?: Array<{ id: string; settings: AiCodexApprovalSettings; activeTurnId?: string }>;
   waiting?: string[];
 };
 type Reply = Snapshot & {
   answer?: AiApproveData;
   updated?: { id: string; settings: AiCodexApprovalSettings };
+  stopped?: { id: string; turnId: string; outcome: DesktopTurnEnd | 'notActive' };
   rejected?: boolean;
   timeout?: boolean;
   restricted?: boolean;
@@ -76,6 +78,15 @@ export async function listenDesktopApprovals(broker: DesktopApprovalBroker, dir 
       };
       const snapshot = (): Snapshot => ({ items: broker.list(), threads: broker.threads(), waiting: broker.waitingIds() });
       if (req?.op === 'list') return reply(snapshot());
+      if (req?.op === 'interrupt') {
+        socket.setTimeout(6500);
+        const { id, turnId } = req;
+        void broker.interrupt(id, turnId).then(
+          outcome => reply({ ...snapshot(), stopped: { id, turnId, outcome } }),
+          error => reply({ ...snapshot(), rejected: true, timeout: error instanceof AgentError && error.code === 'TIMEOUT' }),
+        );
+        return;
+      }
       if (req?.op === 'settings') {
         socket.setTimeout(6500);
         const { id, mode, current } = req;
@@ -119,9 +130,10 @@ function exchange(dir: string, peer: Peer, cmd: Command) {
       clearTimeout(timer);
       socket.destroy();
       if (reply) resolve(reply);
-      else reject(new AgentError('BUSY', '桌面审批连接已变化，请在原窗口核实结果后刷新。'));
+      else reject(new AgentError('BUSY', cmd.op === 'interrupt'
+        ? '中断未得到确认，请在原客户端确认或停止任务。' : '桌面审批连接已变化，请在原窗口核实结果后刷新。'));
     };
-    const timer = setTimeout(() => finish(), cmd.op === 'list' ? 600 : cmd.op === 'settings' ? 6500 : 3000);
+    const timer = setTimeout(() => finish(), cmd.op === 'list' ? 600 : cmd.op === 'decide' ? 3000 : 6500);
     let buf = '', challenge = '';
     socket.setEncoding('utf8');
     socket.on('error', () => finish());
@@ -181,6 +193,29 @@ export class DesktopApprovals {
     const owners = this.owners(id);
     const row = owners.length === 1 ? owners[0]?.threads?.find(t => t.id === id) : undefined;
     return row ? { ...row.settings } : undefined;
+  }
+
+  activeTurnId(id: string): string | undefined {
+    if (!this.connected) return;
+    const owners = this.owners(id);
+    if (owners.length === 1) return owners[0]?.threads?.find(t => t.id === id)?.activeTurnId;
+  }
+
+  async interrupt(id: string, expectedTurnId: string): Promise<DesktopTurnEnd | 'notActive'> {
+    if (!this.enabled() || !expectedTurnId) return 'notActive';
+    await this.refresh(true);
+    // Never send a turn ID read from disk to an unverified connection.
+    if (this.activeTurnId(id) !== expectedTurnId) return 'notActive';
+    const owner = this.owners(id)[0]!;
+    const result = await exchange(this.dir, owner.peer, { op: 'interrupt', id, turnId: expectedTurnId });
+    this.apply(owner.peer, result);
+    if (result.timeout) throw new AgentError('TIMEOUT', '尚未收到桌面端的回合结束确认，请在原客户端确认或停止任务。');
+    const stopped = result.stopped;
+    if (result.rejected || stopped?.id !== id || stopped.turnId !== expectedTurnId ||
+        !['interrupted', 'completed', 'failed', 'notActive'].includes(stopped.outcome)) {
+      throw new AgentError('BUSY', '中断未得到确认，请在原客户端确认或停止任务。');
+    }
+    return stopped.outcome;
   }
 
   private apply(peer: Peer, { items, threads, waiting }: Snapshot) {

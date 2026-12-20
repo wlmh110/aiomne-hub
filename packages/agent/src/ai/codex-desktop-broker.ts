@@ -1,5 +1,5 @@
 // One broker per Codex desktop connection. A Web decision answers an original
-// server request. A settings change has a distinct, narrowly scoped client RPC.
+// server request. Settings and interrupts use distinct, narrowly scoped client RPCs.
 import { randomUUID } from 'node:crypto';
 import type { AiApproveArgs, AiApproveData, AiCodexApprovalMode, AiCodexApprovalSettings, AiPendingApproval } from '@aiomne/protocol';
 import { AgentError } from '../errors.js';
@@ -10,8 +10,18 @@ import { asRecord, str } from './util.js';
 type WireId = string | number;
 type Frame = Record<string, unknown>;
 type WriteReply = (response: { id: WireId; result: Frame }) => Promise<void>;
-type WriteSettings = (request: { id: string; method: 'thread/settings/update'; params: Frame }) => Promise<void>;
+type WriteControl = (request: { id: string; method: 'thread/settings/update' | 'turn/interrupt'; params: Frame }) => Promise<void>;
 const settingsPrefix = 'aiomne-settings:';
+const interruptPrefix = 'aiomne-interrupt:';
+
+export type DesktopTurnEnd = 'interrupted' | 'completed' | 'failed';
+interface Interrupt {
+  turnId: string;
+  rpc: string;
+  acknowledged: boolean;
+  observed?: DesktopTurnEnd;
+  finish: (error?: AgentError) => void;
+}
 
 interface Update {
   mode: AiCodexApprovalMode;
@@ -82,15 +92,20 @@ export class DesktopApprovalBroker {
   private readonly waiting = new Set<string>();
   private readonly desktopRequests = new Map<WireId, { method: string; thread?: string }>();
   private readonly updates = new Map<string, Update>();
+  private readonly activeTurns = new Map<string, string>();
+  private readonly interrupts = new Map<string, Interrupt>();
   // Keep outstanding private IDs after a timeout. A late reply still belongs
   // to the bridge and must never be mistaken for a desktop response.
   private readonly ownRequests = new Map<string, string>();
 
-  constructor(private readonly write: WriteReply, private readonly writeSettings?: WriteSettings,
+  constructor(private readonly write: WriteReply, private readonly writeControl?: WriteControl,
     private readonly timeoutMs = 5_000) {}
 
   threads() {
-    return [...this.loaded].map(([id, settings]) => ({ id, settings: { ...settings } }));
+    return [...this.loaded].map(([id, settings]) => {
+      const activeTurnId = this.activeTurns.get(id);
+      return { id, settings: { ...settings }, ...(activeTurnId ? { activeTurnId } : {}) };
+    });
   }
 
   waitingIds(): string[] {
@@ -108,7 +123,7 @@ export class DesktopApprovalBroker {
   }
 
   mayContainPrivateResponse(line: Buffer): boolean {
-    if (!this.ownRequests.size || !line.includes(settingsPrefix)) return false;
+    if (!this.ownRequests.size || (!line.includes(settingsPrefix) && !line.includes(interruptPrefix))) return false;
     for (const id of this.ownRequests.keys()) if (line.includes('"' + id + '"')) return true;
     return false;
   }
@@ -120,6 +135,9 @@ export class DesktopApprovalBroker {
 
   private detach(id: string): void {
     this.loaded.delete(id);
+    this.activeTurns.delete(id);
+    const interrupt = this.interrupts.get(id);
+    if (interrupt && !interrupt.observed) interrupt.finish(new AgentError('BUSY', '桌面端已释放会话，请在原客户端确认是否已停止。'));
     this.waiting.delete(id);
     // A settings notification already in flight is not a new subscription.
     this.released.add(id);
@@ -134,6 +152,7 @@ export class DesktopApprovalBroker {
     if (status.type === 'notLoaded' || status.type === 'systemError') return this.detach(id);
     if (status.type !== 'idle' && status.type !== 'active') return;
     this.attach(id);
+    if (status.type === 'idle') this.activeTurns.delete(id);
     if (status.type === 'active' && Array.isArray(status.activeFlags) && status.activeFlags.includes('waitingOnApproval')) {
       this.waiting.add(id);
     } else this.waiting.delete(id);
@@ -148,7 +167,7 @@ export class DesktopApprovalBroker {
 
   async updateSettings(id: string, mode: AiCodexApprovalMode, current: AiCodexApprovalSettings): Promise<AiCodexApprovalSettings> {
     const existing = this.loaded.get(id);
-    const send = this.writeSettings;
+    const send = this.writeControl;
     if (!existing || !send) throw new AgentError('NOT_FOUND', '该会话未在当前桌面连接加载。');
     if (!['manual', 'auto', 'never', 'full'].includes(mode)) throw new AgentError('BAD_REQUEST', '无效的审批模式。');
     if (this.updates.has(id) || this.ownRequests.size >= 128 ||
@@ -178,6 +197,38 @@ export class DesktopApprovalBroker {
     });
   }
 
+  /** The desktop must have observed this exact turn on its own connection.
+   * The empty RPC reply alone never proves that a turn has stopped. */
+  async interrupt(id: string, turnId: string): Promise<DesktopTurnEnd | 'notActive'> {
+    const send = this.writeControl;
+    if (!send || !threadId(id) || !threadId(turnId) || this.activeTurns.get(id) !== turnId ||
+        !this.loaded.has(id)) return 'notActive';
+    if (this.interrupts.has(id) || this.ownRequests.size >= 128) {
+      throw new AgentError('BUSY', '正在等待桌面端确认中断，请稍后刷新。');
+    }
+    const rpc = interruptPrefix + randomUUID();
+    return new Promise<DesktopTurnEnd>((resolve, reject) => {
+      const pending: Interrupt = {
+        rpc, turnId, acknowledged: false,
+        finish: error => {
+          if (this.interrupts.get(id) !== pending) return;
+          if (!error && !(pending.acknowledged && pending.observed)) return;
+          clearTimeout(timer);
+          this.interrupts.delete(id);
+          if (error) reject(error);
+          else resolve(pending.observed!);
+        },
+      };
+      const timer = setTimeout(() => pending.finish(new AgentError('TIMEOUT',
+        '尚未收到桌面端的回合结束确认，请在原客户端确认或停止任务。')), this.timeoutMs);
+      this.interrupts.set(id, pending);
+      this.ownRequests.set(rpc, id);
+      const failed = () => pending.finish(new AgentError('BUSY', '中断未送达，请在原客户端停止任务。'));
+      try { void send({ id: rpc, method: 'turn/interrupt', params: { threadId: id, turnId } }).catch(failed); }
+      catch { failed(); }
+    });
+  }
+
   /** Only hide replies to an exact private ID. Start and resume responses
    * supply settings only after matching a desktop request on this connection. */
   private response(message: Frame): boolean {
@@ -186,6 +237,16 @@ export class DesktopApprovalBroker {
     const thread = typeof key === 'string' ? this.ownRequests.get(key) : undefined;
     if (thread && typeof key === 'string') {
       this.ownRequests.delete(key);
+      const interrupt = this.interrupts.get(thread);
+      if (interrupt?.rpc === key) {
+        if ('error' in message || !asRecord(message.result)) {
+          interrupt.finish(new AgentError('BUSY', '桌面端未接受中断，请在原客户端停止任务。'));
+        } else {
+          interrupt.acknowledged = true;
+          interrupt.finish();
+        }
+        return false;
+      }
       const update = this.updates.get(thread);
       if (update?.rpc === key) {
         if ('error' in message || !asRecord(message.result)) update.finish(new AgentError('BUSY', 'Codex 未接受设置变更。'));
@@ -270,15 +331,31 @@ export class DesktopApprovalBroker {
     }
     if (method === 'turn/started') {
       this.attach(thread);
+      const turnId = asRecord(params.turn)?.id ?? params.turnId;
+      if (threadId(turnId) && (params.turnId == null || params.turnId === turnId)) this.activeTurns.set(thread, turnId);
+      else this.activeTurns.delete(thread);
       this.waiting.delete(thread);
       return;
     }
     if (method !== 'thread/closed' && method !== 'turn/completed') return;
     const turn = asRecord(params.turn);
     if (method === 'turn/completed' && turn?.status === 'inProgress') return;
-    if (method === 'thread/closed') this.detach(thread);
-    else this.waiting.delete(thread);
     const turnId = method === 'turn/completed' ? str(turn?.id) ?? str(params.turnId) : undefined;
+    if (method === 'thread/closed') this.detach(thread);
+    else {
+      const interrupt = this.interrupts.get(thread);
+      const status = turn?.status;
+      if (interrupt && turnId === interrupt.turnId && (params.turnId == null || params.turnId === turnId) &&
+          (status === 'interrupted' || status === 'completed' || status === 'failed')) {
+        interrupt.observed = status;
+        interrupt.finish();
+      }
+      // A late terminal notification must leave a replacement turn alone.
+      if (!turnId || !this.activeTurns.has(thread) || this.activeTurns.get(thread) === turnId) {
+        this.activeTurns.delete(thread);
+        this.waiting.delete(thread);
+      }
+    }
     for (const [key, row] of this.nativeOnly) {
       if (row.id === thread && (!turnId || !row.turnId || row.turnId === turnId)) this.nativeOnly.delete(key);
     }
@@ -301,7 +378,10 @@ export class DesktopApprovalBroker {
         const collision = this.ownRequests.get(id);
         if (collision) {
           this.ownRequests.delete(id);
-          this.updates.get(collision)?.finish(new AgentError('BUSY', '桌面请求冲突，请刷新核实设置。'));
+          const interrupt = this.interrupts.get(collision);
+          if (interrupt?.rpc === id) interrupt.finish(new AgentError('BUSY', '桌面请求冲突，请在原客户端确认或停止任务。'));
+          const update = this.updates.get(collision);
+          if (update?.rpc === id) update.finish(new AgentError('BUSY', '桌面请求冲突，请刷新核实设置。'));
         }
       }
       if (method === 'thread/unsubscribe' && threadId(thread)) this.detach(thread);
@@ -363,6 +443,10 @@ export class DesktopApprovalBroker {
     this.nativeOnly.clear();
     this.receipts.clear();
     for (const update of this.updates.values()) update.finish(new AgentError('BUSY', '桌面连接已断开。'));
+    for (const interrupt of this.interrupts.values()) {
+      interrupt.finish(new AgentError('BUSY', '桌面连接已断开，请在原客户端确认或停止任务。'));
+    }
+    this.activeTurns.clear();
     this.waiting.clear();
     this.loaded.clear();
     this.released.clear();

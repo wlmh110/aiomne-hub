@@ -378,7 +378,10 @@
     if (saveBtn) saveBtn.disabled = !status || state.phase !== 'connected' || saving;
 
     var autoBox = $('f-autostart');
-    if (autoBox && document.activeElement !== autoBox) autoBox.checked = Boolean(state.autostart && state.autostart.enabled);
+    if (autoBox) {
+      if (document.activeElement !== autoBox) autoBox.checked = Boolean(state.autostart && state.autostart.enabled);
+      autoBox.disabled = !state.autostart || !state.autostart.supported;
+    }
     var autoNote = $('autostart-note');
     if (autoNote) {
       autoNote.textContent = state.autostart && state.autostart.detail ? state.autostart.detail : 'launch AIOmne when you sign in';

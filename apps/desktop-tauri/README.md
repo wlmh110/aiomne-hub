@@ -61,13 +61,15 @@ remains the minimal toolchain-check wrapper around `tauri build`.
 
 ## Tray + window behaviour (Electron parity)
 
-- A notification-area icon is created with the app icon and a menu:
-  **Open AIOmne** (show + focus the window) and **Quit** (exit).
-  Left click shows the window; right click opens the menu.
+- Windows desktop installations register `--tray` for the current user's sign-in.
+  A manual launch opens the management window even when the icon is already running.
+  A second background launch leaves the existing window alone.
+- Left click opens the window. Right click shows **打开 AIOmne** and
+  **退出托盘（保留后台连接）**. The latter exits the UI and leaves the Agent online.
+  Pin the icon from the Windows taskbar overflow menu if Windows hides it.
 - The window close button only **hides** the window (`WindowEvent::CloseRequested`
   -> `api.prevent_close()` + `window.hide()`). The process keeps running in the
-  tray; it exits only from the tray's **Quit** item (or `app_restart`, which
-  restarts in place).
+  tray. If the icon cannot be created, the window opens normally and can be closed.
 - Startup/tray/close events are appended to
   `%LOCALAPPDATA%\AIOmne\logs\tauri-desktop.log` and also printed to stderr
   (the release binary is a GUI-subsystem executable, so stderr is only visible

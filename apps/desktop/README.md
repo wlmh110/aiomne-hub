@@ -32,7 +32,8 @@ is open or not.
 Build output (`dist/`, git-ignored):
 
 ```
-dist/main.js  dist/preload.js  dist/shared.js  dist/agentClient.js  dist/tray.png
+dist/main.js  dist/preload.js  dist/shared.js  dist/agentClient.js
+dist/tray.png  dist/trayTemplate.png  dist/trayTemplate@2x.png
 dist/renderer/{index.html,renderer.js,style.css}
 ```
 
@@ -51,6 +52,7 @@ or as an npm workspace:
 ```powershell
 npm run build -w @aiomne/desktop
 npm start -w @aiomne/desktop
+npm run start:only -w @aiomne/desktop -- --tray
 ```
 
 > This host exports `ELECTRON_RUN_AS_NODE=1` globally, which makes `electron` run
@@ -86,11 +88,18 @@ token-file path and startup hint; the shell still opens and logs are available.
   (+ `paused`), **Pause reporting** (checkbox), **Quit**.
 - Closing the window hides it to the tray (the app stays alive; verified by
   hiding and re-showing the window); **Quit** is the only exit from the tray.
-- A second launch exits immediately; the running instance is focused instead
-  (single-instance lock).
-- Autostart: `app.setLoginItemSettings({ openAtLogin })` toggled from Settings.
-  In unpacked/dev mode it registers `electron.exe` + the app path; a packaged
-  build (electron-builder) gets a clean login item.
+- A manual launch opens the main window, including when another instance is already running.
+  Pass `--tray` to launch in the background and leave any existing instance undisturbed.
+  When tray creation fails the app opens a window so it remains reachable.
+- Click the tray icon on Windows to show the window. On macOS click the ring
+  in the menu bar and choose **Open AIOmne**. The macOS icon follows the system appearance.
+- Enabling autostart in Settings registers a background launch on Windows and
+  in a packaged macOS app. A macOS source Agent provides a lightweight
+  [menu bar helper](../../packaging/macos/README.md). To use the full Electron
+  client instead, start that Agent with `AIOMNE_TRAY=0` and run
+  `electron /path/to/apps/desktop --tray` in the logged-in user's graphical session.
+- Run `npm run test:tray -w @aiomne/desktop` for isolated startup and menu tests
+  with simulated Electron APIs.
 
 ## Packaging hooks
 

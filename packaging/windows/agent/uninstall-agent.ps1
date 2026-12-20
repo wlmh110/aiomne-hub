@@ -34,10 +34,39 @@ function Write-Step([string]$Message) {
 $agentDir = $PSScriptRoot
 $agentBundle = Join-Path $agentDir 'agent.cjs'
 
+function Unregister-AIOmneTray([string]$Root) {
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $appKey = 'HKCU:\Software\AIOmne'
+    $current = (Get-ItemProperty -LiteralPath $runKey -Name AIOmne -ErrorAction SilentlyContinue).AIOmne
+    $previous = (Get-ItemProperty -LiteralPath $appKey -Name TrayLoginPath -ErrorAction SilentlyContinue).TrayLoginPath
+    # The MSI may already have removed the executable. Match the exact command
+    # for this location, never a similarly named install or a custom command.
+    foreach ($name in @('aiomne-desktop.exe', 'AIOmne.exe')) {
+        $desktop = [IO.Path]::GetFullPath((Join-Path $Root $name))
+        if ($current -in @(('"{0}" --tray' -f $desktop), ('"{0}"' -f $desktop), $desktop)) {
+            Remove-ItemProperty -LiteralPath $runKey -Name AIOmne -ErrorAction Stop
+            Write-Step 'removed desktop tray sign-in entry'
+        }
+        if ($previous -eq $desktop) {
+            Remove-ItemProperty -LiteralPath $appKey -Name TrayLoginPath -ErrorAction Stop
+        }
+    }
+}
+
 if ($DryRun) {
     Write-Step "DRY-RUN: would unregister scheduled task '$TaskName' and stop its agent process."
+    Write-Step 'DRY-RUN: would remove a desktop tray sign-in entry belonging to this installation.'
     if ($PurgeData) { Write-Step 'DRY-RUN: would delete %USERPROFILE%\.aiomne' }
     return
+}
+
+try {
+    $installDir = Split-Path $agentDir -Parent
+    if ((Split-Path $installDir -Leaf) -eq 'resources') { $installDir = Split-Path $installDir -Parent }
+    Unregister-AIOmneTray -Root $installDir
+}
+catch {
+    Write-Step "WARNING: could not remove desktop tray sign-in entry: $($_.Exception.Message)"
 }
 
 # 1) Scheduled task.

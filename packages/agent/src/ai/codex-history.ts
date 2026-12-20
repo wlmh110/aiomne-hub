@@ -35,6 +35,7 @@ export interface LocalThread {
   settings?: AiCodexApprovalSettings;
   open?: boolean;
   lastTurnStatus?: AiLastTurnStatus;
+  lastTurnStartedAt?: number;
   lastTurnEndedAt?: number;
   desktopUnread?: boolean;
 }
@@ -188,8 +189,8 @@ export function readLocalThreads(home: string): Map<string, LocalThread> {
         }
       }
     } catch { /* The turn table can still be available without projection counts. */ }
-    const hasEnd = db.prepare('PRAGMA table_info(thread_turns)').all().some(c => c.name === 'completed_at');
-    const fields = 'thread_id, status' + (hasEnd ? ', completed_at' : '');
+    const columns = new Set(db.prepare('PRAGMA table_info(thread_turns)').all().map(c => c.name));
+    const fields = ['thread_id', 'status', 'started_at', 'completed_at'].filter(name => columns.has(name)).join(', ');
     for (const r of db.prepare('SELECT ' + fields + ' FROM thread_turns ORDER BY thread_id, rollout_ordinal').all()) {
       const row = threads.get(String(r.thread_id));
       if (!row) continue;
@@ -197,6 +198,7 @@ export function readLocalThreads(home: string): Map<string, LocalThread> {
       row.open = r.status === 'inProgress';
       // Ordered by rollout ordinal, so the last row is authoritative even for failures.
       row.lastTurnStatus = codexTurnStatus(r.status);
+      row.lastTurnStartedAt = timeOf(r.started_at) || undefined;
       row.lastTurnEndedAt = row.open ? undefined : timeOf(r.completed_at) || undefined;
     }
   });
@@ -297,6 +299,7 @@ export class CodexTurnTail {
       if (cursor.status && cursor.ordinal >= row.events) {
         row.lastTurnStatus = cursor.status;
         row.open = cursor.status === 'inProgress';
+        row.lastTurnStartedAt = row.open ? cursor.time : undefined;
         row.lastTurnEndedAt = row.open ? undefined : cursor.time;
         // Only the original start timestamp can prove fresh activity here.
         // Copying or compressing a stale file must not resurrect its old turn.

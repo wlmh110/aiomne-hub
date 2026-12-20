@@ -249,11 +249,18 @@ interface CodexState {
   openTurn: boolean;
   lastTurnStatus: AiLastTurnStatus;
   lastTurnEndedAt?: number;
+  lastMessageAt?: number;
   openTurnId?: string;
   usageSource: 'record' | 'count' | null;
   stats: AiSessionStats;
   spawns: Map<string, CodexSpawn>;
   ledgerSeen: boolean;
+}
+
+// A rollout can be touched or recompressed without any conversation activity.
+// Keep mtime for heartbeats, but don't promote a settled transcript on a read.
+function transcriptActivityAt(state: CodexState): number {
+  return state.openTurn ? state.updatedAt : state.lastTurnEndedAt ?? state.lastMessageAt ?? state.updatedAt;
 }
 
 interface CodexFileRef {
@@ -349,6 +356,15 @@ export class CodexAdapter implements AiProviderAdapter {
   private handoffTimer?: ReturnType<typeof setTimeout>;
   /** Active turn id per session (from `turn/start` responses + `turn/started`). */
   private activeTurns = new Map<string, string>();
+  // Only live spawn notifications from this exact runtime establish ownership.
+  // A fork, a history row or an arbitrary sibling is never a cancellation target.
+  private readonly spawned = new Map<string, { parent: string; parentTurn: string; childTurn?: string }>();
+  // Register before the RPC: notification and response can arrive in either order.
+  private readonly stopping = new Map<string, {
+    turnId: string;
+    done?: 'interrupted' | 'completed' | 'failed';
+    notify: () => void;
+  }>();
   /** Terminal notifications seen while each thread's turn/start request is pending. */
   private endedDuringStart = new Map<string, Set<string>>();
   /** FIFO for turns already running in this agent. */
@@ -631,6 +647,9 @@ export class CodexAdapter implements AiProviderAdapter {
 
   private appendLine(state: CodexState, raw: unknown, text: string, line: number, offset: number): void {
     const event = this.classify(state, raw, state.baseLines + line, offset, text);
+    if (event.time && (event.kind === 'message.user' || event.kind === 'message.assistant')) {
+      state.lastMessageAt = event.time;
+    }
     // A continuation can contain a prompt before its first turn marker.
     if (event.kind === 'message.user' && !state.openTurn) {
       state.lastTurnStatus = 'unknown';
@@ -686,6 +705,7 @@ export class CodexAdapter implements AiProviderAdapter {
         state.openTurn = false;
         state.lastTurnStatus = 'unknown';
         state.lastTurnEndedAt = undefined;
+        state.lastMessageAt = undefined;
         state.usageSource = null;
         state.stats = { turns: 0, steps: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
         state.spawns.clear();
@@ -1266,7 +1286,7 @@ export class CodexAdapter implements AiProviderAdapter {
       title,
       cwd: state.cwd,
       createdAt: state.createdAt,
-      updatedAt: state.updatedAt,
+      updatedAt: liveRun ? state.updatedAt : transcriptActivityAt(state),
       model: state.model,
       status,
       lastTurnStatus: liveRun ? 'inProgress' : state.lastTurnStatus,
@@ -1305,6 +1325,11 @@ export class CodexAdapter implements AiProviderAdapter {
     // for sidebar order. Only an open turn can use that activity as a heartbeat.
     const activityAt = row.open ? Math.max(row.activityAt, updatedAt) : updatedAt;
     const active = this.activeTurns.has(row.id) || aiControl.get(PROVIDER, row.id);
+    const lastTurnEndedAt = active || row.open ? undefined : row.lastTurnEndedAt ??
+      (row.lastTurnStatus === undefined || parsed?.lastTurnStatus === row.lastTurnStatus ? parsed?.lastTurnEndedAt : undefined);
+    // Desktop reads and settings changes can advance recency_at. For a settled
+    // turn prefer its own time, without treating a start time as proof of completion.
+    const settledAt = lastTurnEndedAt ?? (!active && row.open === false ? row.lastTurnStartedAt : undefined);
     const fallback = row.title ? firstLine(row.title) : undefined;
     return {
       ...parsed,
@@ -1314,12 +1339,11 @@ export class CodexAdapter implements AiProviderAdapter {
       cwd: row.cwd ?? parsed?.cwd ?? '',
       model: row.model ?? parsed?.model,
       createdAt: row.createdAt || parsed?.createdAt || 0,
-      updatedAt,
+      updatedAt: settledAt ?? updatedAt,
       status: active ? 'active' : row.open === undefined && parsed ? parsed.status :
         sessionStatus(row.open ?? false, activityAt, row.lastTurnStatus === 'completed'),
       lastTurnStatus: active ? 'inProgress' : row.lastTurnStatus ?? parsed?.lastTurnStatus ?? 'unknown',
-      lastTurnEndedAt: active || row.open ? undefined : row.lastTurnEndedAt ??
-        (row.lastTurnStatus === undefined || parsed?.lastTurnStatus === row.lastTurnStatus ? parsed?.lastTurnEndedAt : undefined),
+      lastTurnEndedAt,
       desktopUnread: row.desktopUnread,
       turns: parsed?.turns ?? row.turns ?? 0,
       events: parsed?.events ?? row.events ?? 0,
@@ -1390,7 +1414,9 @@ export class CodexAdapter implements AiProviderAdapter {
       const summary: AiSessionSummary = { ...hit.summary, title: names.get(ref.id) ?? hit.summary.title };
       if (summary.origin !== 'headless') summary.origin = this.hasCatalog ? 'unlisted' : undefined;
       const live = this.activeTurns.has(ref.id) || aiControl.get(PROVIDER, ref.id);
-      summary.status = live ? 'active' : sessionStatus(hit.openTurn ?? false, summary.updatedAt, hit.summary.lastTurnStatus === 'completed');
+      summary.status = live ? 'active' : sessionStatus(hit.openTurn ?? false, hit.mtimeMs, hit.summary.lastTurnStatus === 'completed');
+      // Older cache entries may still carry mtime instead of the turn end.
+      summary.updatedAt = live || hit.openTurn ? hit.mtimeMs : hit.summary.lastTurnEndedAt ?? hit.summary.updatedAt;
       summary.lastTurnStatus = live ? 'inProgress' : hit.summary.lastTurnStatus ?? (hit.openTurn ? 'inProgress' : 'unknown');
       if (live) summary.lastTurnEndedAt = undefined;
       summaries.push(ref.catalog ? this.catalogSummary(ref.catalog, names.get(ref.id), summary) : summary);
@@ -1403,8 +1429,10 @@ export class CodexAdapter implements AiProviderAdapter {
           state.titleFromIndex = names.get(state.id);
           const summary = this.summaryOf(state);
           summaries.push(ref.catalog ? this.catalogSummary(ref.catalog, state.titleFromIndex, summary) : summary);
-          cache.set(ref.id, st.size, st.mtimeMs, { ...summary, lastTurnStatus: state.lastTurnStatus, lastTurnEndedAt: state.lastTurnEndedAt },
-            { openTurn: state.openTurn, doneMarked: state.lastTurnStatus === 'completed' });
+          cache.set(ref.id, st.size, st.mtimeMs, {
+            ...summary, updatedAt: transcriptActivityAt(state),
+            lastTurnStatus: state.lastTurnStatus, lastTurnEndedAt: state.lastTurnEndedAt,
+          }, { openTurn: state.openTurn, doneMarked: state.lastTurnStatus === 'completed' });
         } catch (error) {
           if (!ref.file.endsWith('.zst')) throw error;
           // One incomplete archive must not hide other sessions.
@@ -1432,7 +1460,8 @@ export class CodexAdapter implements AiProviderAdapter {
       const row = this.approvalOnlySummary(id);
       if (row) summaries.push(row);
     }
-    summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+    // Second-resolution end times can tie. Don't inherit the native recency order.
+    summaries.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
     const queueCounts = readQueueCounts(CODEX_HOME);
     return summaries.map((summary) => this.withQueue(summary, queueCounts ? queueCounts.get(summary.id) ?? 0 : undefined));
   }
@@ -1570,7 +1599,7 @@ export class CodexAdapter implements AiProviderAdapter {
     const summary = this.withQueue(ref.catalog ? this.catalogSummary(ref.catalog, state.titleFromIndex, parsed) : parsed);
     const owned = this.activeTurns.get(id);
     if (owned || summary.status === 'active') {
-      summary.activeTurnId = owned ?? (state.openTurn ? state.openTurnId : undefined);
+      summary.activeTurnId = owned ?? desktopApprovals.activeTurnId(id) ?? (state.openTurn ? state.openTurnId : undefined);
       if (owned) summary.steerTarget = 'agent';
       else if (aiControl.get(PROVIDER, id)) summary.steerTarget = 'cli';
       else if (!this.appServerResumed.has(id) && !this.pendingApprovals(id).some(a => a.source === 'agent')) summary.steerTarget = 'desktop';
@@ -2003,6 +2032,7 @@ export class CodexAdapter implements AiProviderAdapter {
     clearTimeout(this.handoffTimer);
     this.handoffTimer = undefined;
     this.interruptedWriters.clear();
+    this.spawned.clear();
     for (const timer of this.writerTimers.values()) clearTimeout(timer);
     this.writerTimers.clear();
     this.releasingWriters.clear();
@@ -2279,12 +2309,12 @@ export class CodexAdapter implements AiProviderAdapter {
   }
 
   /** The live turn id for a session (tracked locally, else queried from the server). */
-  private async resolveActiveTurn(appServer: CodexAppServer, id: string): Promise<string | undefined> {
+  private async resolveActiveTurn(appServer: CodexAppServer, id: string, loaded = false): Promise<string | undefined> {
     const tracked = this.activeTurns.get(id);
     if (tracked) return tracked;
     // A history query can see a desktop-owned turn. It never grants control
     // of that turn and must not keep our unrelated writers alive.
-    if (this.appServer !== appServer || !this.appServerResumed.has(id) ||
+    if (this.appServer !== appServer || (!loaded && !this.appServerResumed.has(id)) ||
         this.appServerResumedGeneration !== appServer.generation || this.releasingWriters.has(id)) return;
     try {
       const response = await appServer.request<Record<string, unknown>>(
@@ -2292,7 +2322,7 @@ export class CodexAdapter implements AiProviderAdapter {
         { threadId: id, limit: 5, sortDirection: 'desc', itemsView: 'notLoaded' },
         15_000,
       );
-      if (this.appServer !== appServer || !this.appServerResumed.has(id) ||
+      if (this.appServer !== appServer || (!loaded && !this.appServerResumed.has(id)) ||
           this.appServerResumedGeneration !== appServer.generation) return;
       const turn = asRecord(asArray(response?.data)[0]);
       return this.activeTurns.get(id) ?? (turn?.status === 'inProgress' ? str(turn.id) : undefined);
@@ -3384,7 +3414,20 @@ export class CodexAdapter implements AiProviderAdapter {
           this.waitingApproval.add(threadId);
         } else this.waitingApproval.delete(threadId);
       }
+      if (method === 'item/completed' && threadId) {
+        const item = asRecord(params.item);
+        const parentTurn = str(params.turnId);
+        if (item?.type === 'collabAgentToolCall' && item.tool === 'spawnAgent' && parentTurn &&
+            this.activeTurns.get(threadId) === parentTurn) {
+          for (const child of asArray(item.receiverThreadIds)) {
+            if (typeof child === 'string' && child && child !== threadId) {
+              this.spawned.set(child, { parent: threadId, parentTurn, childTurn: this.activeTurns.get(child) });
+            }
+          }
+        }
+      }
       if (method === 'thread/closed' && threadId) {
+        this.spawned.delete(threadId);
         this.cancelWriterTimer(threadId);
         this.waitingApproval.delete(threadId);
         this.clearRuntimeSettings(threadId);
@@ -3398,6 +3441,9 @@ export class CodexAdapter implements AiProviderAdapter {
       } else if (method === 'turn/started') {
         const turnId = str(asRecord(params.turn)?.id) ?? str(params.turnId);
         if (threadId && turnId) {
+          const spawn = this.spawned.get(threadId);
+          if (spawn && !spawn.childTurn) spawn.childTurn = turnId;
+          else if (spawn && spawn.childTurn !== turnId) this.spawned.delete(threadId);
           this.interruptedWriters.delete(threadId);
           this.cancelWriterTimer(threadId);
           this.activeTurns.set(threadId, turnId);
@@ -3406,6 +3452,12 @@ export class CodexAdapter implements AiProviderAdapter {
         const status = str(asRecord(params.turn)?.status);
         if (threadId && status !== 'inProgress') {
           const turnId = str(asRecord(params.turn)?.id) ?? str(params.turnId);
+          if (turnId && this.spawned.get(threadId)?.childTurn === turnId) this.spawned.delete(threadId);
+          const stop = this.stopping.get(threadId);
+          if (stop && stop.turnId === turnId && (status === 'interrupted' || status === 'completed' || status === 'failed')) {
+            stop.done = status;
+            stop.notify();
+          }
           if (turnId) this.endedDuringStart.get(threadId)?.add(turnId);
           else this.endedDuringStart.delete(threadId);
           this.closeApprovals(threadId, turnId);
@@ -4055,77 +4107,141 @@ export class CodexAdapter implements AiProviderAdapter {
     };
   }
 
-  /**
-   * `ai.interrupt`: `turn/interrupt` on the app-server channel when a live turn
-   * is known (the server then closes it with a `turn/completed` notification),
-   * with the phase-2 taskkill of an active `exec resume` child as the fallback
-   * for CLI-driven runs.
-   */
-  async interrupt(args: AiInterruptArgs): Promise<AiInterruptData> {
-    const id = this.validateSessionId(args.id, 'ai.interrupt');
-    const appServer = this.appServerReady() ? this.appServer : await this.ensureAppServer();
-    if (appServer) {
-      const owned = this.appServerResumed.has(id) || this.activeTurns.has(id) || this.releasingWriters.has(id);
-      const turnId = await this.resolveActiveTurn(appServer, id);
-      if (turnId) {
-        try {
-          const dropped = this.queuedTurns.get(id)?.length ?? 0;
-          await this.callAppServer<Record<string, unknown>>(appServer, 'turn/interrupt', { threadId: id, turnId }, 'ai.interrupt');
-          this.closeApprovals(id, turnId);
-          this.closeInputs(id, turnId);
-          if (!this.activeTurns.has(id) || this.activeTurns.get(id) === turnId) {
-            this.activeTurns.delete(id);
-            this.waitingApproval.delete(id);
-            this.queuedTurns.delete(id);
-            this.discoverCache = null;
-          }
-          this.scheduleAppServerRetire();
-          const writerStatus = await this.interruptHandoff(appServer, id, true);
-          this.logControl('info', `ai.interrupt -> turn/interrupt (thread ${id}, turn ${turnId})`);
-          return {
-            provider: PROVIDER,
-            id,
-            interrupted: true,
-            active: true,
-            writerStatus,
-            ...(appServer.pid !== undefined ? { pid: appServer.pid } : {}),
-            ...(dropped ? { queuedDropped: dropped } : {}),
-            via: `${VIA_APP_SERVER} turn/interrupt`,
-          };
-        } catch (error) {
-          const mapped = this.mapAppServerError(error, 'ai.interrupt');
-          if (mapped.code !== 'NOT_FOUND' && !aiControl.get(PROVIDER, id)) throw mapped;
-          if (mapped.code === 'NOT_FOUND' && this.appServer === appServer && this.activeTurns.get(id) === turnId) {
-            // The turn ended before the RPC arrived. The idle check below
-            // still protects a replacement turn and outstanding requests.
-            this.activeTurns.delete(id);
-            this.waitingApproval.delete(id);
-            this.discoverCache = null;
-          }
+  /** Codex acknowledges delivery before the task has stopped. Wait for the
+   * requested turn's terminal event, or confirm its outcome from the runtime
+   * if a notification was lost. Never resume a thread to inspect it. */
+  private async stopOwnedTurn(server: CodexAppServer, id: string, turnId: string): Promise<AiInterruptData> {
+    if (this.stopping.has(id)) throw new AgentError('BUSY', '已在等待 Codex 确认中断，请稍候。', true);
+    const generation = server.generation;
+    const current = () => this.appServer === server && server.generation === generation && server.ready;
+    const dropped = this.queuedTurns.get(id)?.length ?? 0;
+    let notify!: () => void;
+    const terminal = new Promise<void>(resolve => { notify = resolve; });
+    const stop: { turnId: string; done?: 'interrupted' | 'completed' | 'failed'; notify: () => void } = { turnId, notify };
+    this.stopping.set(id, stop);
+    try {
+      this.lastControlAt = Date.now();
+      const request = server.request('turn/interrupt', { threadId: id, turnId }, 5000);
+      try {
+        await Promise.race([request, terminal]);
+      } catch (error) {
+        const mapped = this.mapAppServerError(error, 'ai.interrupt');
+        // The target can finish while the request is in transit.
+        if (!stop.done && mapped.code !== 'NOT_FOUND' && mapped.code !== 'TIMEOUT') throw mapped;
+      }
+      const deadline = Date.now() + 8000;
+      for (let wait = 150; !stop.done && current() && Date.now() < deadline; wait = Math.min(wait * 2, 1200)) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([terminal, new Promise<void>(resolve => { timer = setTimeout(resolve, wait); })]);
+        clearTimeout(timer);
+        if (stop.done || !current()) break;
+        const result = await server.request<{ data?: Array<{ id: string; status: string }> }>(
+          'thread/turns/list', { threadId: id, limit: 5, sortDirection: 'desc', itemsView: 'notLoaded' }, 1500,
+        ).catch(() => undefined);
+        if (stop.done || !current()) break;
+        const turn = result?.data?.find(item => item.id === turnId);
+        if (turn && (turn.status === 'interrupted' || turn.status === 'completed' || turn.status === 'failed')) {
+          // Use the same scoped cleanup as the live event. A newer turn may
+          // already be running, in which case the handler leaves it untouched.
+          if (this.activeTurns.get(id) === turnId) {
+            this.handleAppServerNotification('turn/completed', { threadId: id, turn });
+          } else stop.done = turn.status;
         }
       }
-      if (!aiControl.get(PROVIDER, id)) {
-        const writerStatus = await this.interruptHandoff(appServer, id, owned);
-        return { provider: PROVIDER, id, interrupted: false, active: false, writerStatus, via: VIA_APP_SERVER };
+      if (!stop.done) {
+        this.logControl('warn', 'ai.interrupt: turn termination unconfirmed');
+        throw new AgentError('TIMEOUT', '未确认 Codex 已停止，任务可能仍在执行。请查看最新状态后重试中断。', true);
       }
+      const interrupted = stop.done === 'interrupted';
+      const writerStatus = current() ? await this.interruptHandoff(server, id, true) : 'pending';
+      this.logControl('info', 'ai.interrupt: ' + stop.done + ', writer=' + writerStatus);
+      return {
+        provider: PROVIDER, id, interrupted, active: true, outcome: stop.done, writerStatus,
+        ...(server.pid !== undefined ? { pid: server.pid } : {}),
+        ...(interrupted && dropped ? { queuedDropped: dropped } : {}),
+        via: VIA_APP_SERVER + ' turn/interrupt',
+      };
+    } finally {
+      this.stopping.delete(id);
+      if (current()) this.scheduleAppServerRetire();
     }
-    if (this.cli() === null) {
-      if (appServer) {
-        return { provider: PROVIDER, id, interrupted: false, active: false, via: `${VIA_APP_SERVER} (no active turn)` };
+  }
+
+  async interrupt(args: AiInterruptArgs): Promise<AiInterruptData> {
+    const id = this.validateSessionId(args.id, 'ai.interrupt');
+    const expected = args.expectedTurnId;
+    const changed = () => new AgentError('BUSY', '当前回合已变更，未中断新任务。请刷新会话后重试。', true);
+    // Select a running CLI before starting an unrelated app-server. Never
+    // fall through from a failed app-server RPC to killing a later CLI run.
+    if (aiControl.get(PROVIDER, id)) {
+      if (expected) throw changed();
+      const result = await aiControl.interrupt(PROVIDER, id);
+      return {
+        provider: PROVIDER, id, interrupted: result.interrupted, active: result.interrupted,
+        outcome: result.interrupted ? 'interrupted' : 'notActive',
+        pid: result.pid, via: result.via, exitCode: result.exitCode,
+        ...(result.pendingDropped ? { queuedDropped: result.pendingDropped } : {}),
+      };
+    }
+    const atClick = expected ?? this.activeTurns.get(id);
+    const server = this.appServerReady() ? this.appServer : await this.ensureAppServer();
+    if (server) {
+      const generation = server.generation;
+      // A native queue can start a turn before turn/started is observed.
+      // loaded/list is specific to this helper, unlike shared history.
+      const loaded = !this.activeTurns.has(id) && !this.appServerResumed.has(id) &&
+        (await this.loadedThreadIds(server))?.has(id) === true;
+      const turnId = await this.resolveActiveTurn(server, id, loaded);
+      const latest = this.activeTurns.get(id);
+      if (server !== this.appServer || generation !== server.generation || (latest && latest !== turnId)) throw changed();
+      if (turnId) {
+        if (atClick && atClick !== turnId) throw changed();
+        if (!args.includeSubagents) return this.stopOwnedTurn(server, id, turnId);
+        const descendants = new Map([[id, turnId]]);
+        for (const [parent, parentTurn] of descendants) {
+          for (const [child, spawn] of this.spawned) {
+            if (spawn.parent === parent && spawn.parentTurn === parentTurn && spawn.childTurn &&
+                this.activeTurns.get(child) === spawn.childTurn && !descendants.has(child)) {
+              descendants.set(child, spawn.childTurn);
+            }
+          }
+        }
+        const result = await this.stopOwnedTurn(server, id, turnId);
+        if (!result.interrupted || descendants.size === 1) return result;
+        descendants.delete(id);
+        const stopped = await Promise.allSettled([...descendants].map(async ([child, childTurn]) => {
+          if (server !== this.appServer || generation !== server.generation) throw changed();
+          if (this.activeTurns.get(child) !== childTurn) return false;
+          return (await this.stopOwnedTurn(server, child, childTurn)).interrupted;
+        }));
+        return { ...result,
+          subagentsStopped: stopped.filter(s => s.status === 'fulfilled' && s.value).length,
+          subagentsUnconfirmed: stopped.filter(s => s.status === 'rejected').length };
       }
-      throw new AgentError('UNSUPPORTED', this.appServerUnavailableMessage('ai.interrupt'));
+      if (this.sending.has(id) || this.endedDuringStart.has(id)) {
+        throw new AgentError('BUSY', 'Codex 正在启动任务，请在出现运行状态后重试中断。', true);
+      }
+      const owned = loaded || this.appServerResumed.has(id) || this.releasingWriters.has(id);
+      if (!owned) {
+        const state = this.states.get(id);
+        const target = atClick ?? desktopApprovals.activeTurnId(id) ?? (state?.openTurn ? state.openTurnId : undefined);
+        if (target) {
+          const outcome = await desktopApprovals.interrupt(id, target);
+          if (outcome !== 'notActive') {
+            this.discoverCache = null;
+            return { provider: PROVIDER, id, interrupted: outcome === 'interrupted', active: true, outcome, via: 'Codex desktop' };
+          }
+          throw new AgentError('UNSUPPORTED', '网页未控制此回合。若已由 Codex 桌面端接手，请在原客户端停止，或先连接桌面联动。');
+        }
+        if (this.pendingWrites.has(id) || this.nativeQueues.has(id)) {
+          throw new AgentError('BUSY', '消息已交给 Codex 队列。未发出的消息可在队列中取消，已开始的任务请在执行它的客户端停止。');
+        }
+      }
+      const writerStatus = await this.interruptHandoff(server, id, owned);
+      return { provider: PROVIDER, id, interrupted: false, active: false, outcome: 'notActive', writerStatus, via: VIA_APP_SERVER };
     }
-    const result = await aiControl.interrupt(PROVIDER, id);
-    return {
-      provider: PROVIDER,
-      id,
-      interrupted: result.interrupted,
-      active: result.interrupted,
-      ...(result.pid !== undefined ? { pid: result.pid } : {}),
-      ...(result.via ? { via: result.via } : {}),
-      ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
-      ...(result.pendingDropped ? { queuedDropped: result.pendingDropped } : {}),
-    };
+    if (this.cli() === null) throw new AgentError('UNSUPPORTED', this.appServerUnavailableMessage('ai.interrupt'));
+    return { provider: PROVIDER, id, interrupted: false, active: false, outcome: 'notActive' };
   }
 
   /* ------------------------------------------------------------------ tail */

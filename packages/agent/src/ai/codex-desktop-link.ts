@@ -53,7 +53,10 @@ async function launch(): Promise<State> {
     "$pkg=Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1",
     "if(!$pkg){Write-Output 'missing';exit 0}",
     "$desktop=Join-Path $pkg.InstallLocation 'app\\Codex.exe'",
-    "$running=Get-CimInstance Win32_Process -Filter \"Name='Codex.exe'\" | Where-Object { $_.ExecutablePath -match '\\\\app\\\\Codex\\.exe$' }",
+    // Current Store builds start ChatGPT.exe from the package's app directory.
+    // Only consider that package, never unrelated ChatGPT installations.
+    "$main=Join-Path $pkg.InstallLocation 'app\\ChatGPT.exe'",
+    "$running=Get-CimInstance Win32_Process -Filter \"Name='Codex.exe' OR Name='ChatGPT.exe'\" | Where-Object { $_.ExecutablePath -eq $desktop -or $_.ExecutablePath -eq $main }",
     "if($running){Write-Output 'running'}else{Write-Output $desktop}",
   ].join('; ');
   const { stdout } = await promisify(execFile)(ps, ['-NoProfile', '-NonInteractive', '-Command', script],

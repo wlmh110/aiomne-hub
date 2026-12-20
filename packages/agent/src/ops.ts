@@ -673,7 +673,8 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
     case 'ai.interrupt': {
       const provider = reqString(args, 'provider', 64);
       const id = reqString(args, 'id', 512);
-      return aiRegistry.interrupt({ provider, id });
+      const expectedTurnId = args.expectedTurnId == null ? undefined : reqString(args, 'expectedTurnId', 512);
+      return aiRegistry.interrupt({ provider, id, expectedTurnId, includeSubagents: args.includeSubagents === true });
     }
 
     /* -------------------------------------------------------------------- pty */

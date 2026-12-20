@@ -430,7 +430,8 @@ interface DshState {
   lineNo: number;
   mtimeMs: number;
   size: number;
-  updatedAt: number;
+  activityAt: number;
+  lastTurnEndedAt?: number;
   title?: string;
   model?: DshModel;
   modelChangedSeq?: number;
@@ -462,9 +463,12 @@ interface DesktopIndex {
 interface DshFileRef {
   file: string;
   header: DshHeader;
-  updatedAt: number;
+  mtimeMs: number;
   size: number;
 }
+
+// Earlier versions sorted by file mtime, which also changes on desktop housekeeping.
+const summaryKey = (ref: DshFileRef) => 'v4:' + ref.header.id;
 
 interface ProjCache {
   size: number;
@@ -880,7 +884,7 @@ export class DshAdapter implements AiProviderAdapter {
     return {
       id,
       cwd: str(rec.cwd) ?? '',
-      createdAt: numOr(rec.createdAt) ?? 0,
+      createdAt: timeOf(rec.createdAt) || timeOf(rec.time),
       origin: str(rec.origin),
       parentSession: str(rec.parentSession),
       delegationDepth: numOr(rec.delegationDepth) ?? 0,
@@ -912,16 +916,19 @@ export class DshAdapter implements AiProviderAdapter {
         header = cached.header;
       } else {
         header = await this.headerOf(file);
-        if (header) this.headerCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, header });
+        if (header) {
+          if (!header.createdAt) header.createdAt = st.birthtimeMs || 0;
+          this.headerCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, header });
+        }
       }
-      if (header) return { file, header, updatedAt: st.mtimeMs, size: st.size };
+      if (header) return { file, header, mtimeMs: st.mtimeMs, size: st.size };
     });
     for (const ref of candidates) {
       if (!ref || seen.has(ref.header.id)) continue;
       seen.add(ref.header.id);
       refs.push(ref);
     }
-    refs.sort((a, b) => b.updatedAt - a.updatedAt);
+    refs.sort((a, b) => b.mtimeMs - a.mtimeMs);
     this.discoverCache = { at: Date.now(), refs };
     return refs;
   }
@@ -976,7 +983,7 @@ export class DshAdapter implements AiProviderAdapter {
         lineNo: 0,
         mtimeMs: -1,
         size: -1,
-        updatedAt: ref.updatedAt,
+        activityAt: 0,
         cwd: ref.header.cwd,
         turns: 0,
         steps: 0,
@@ -1039,7 +1046,6 @@ export class DshAdapter implements AiProviderAdapter {
   private async parse(state: DshState): Promise<void> {
     const st = await statOrNull(state.file);
     if (!st) return;
-    state.updatedAt = st.mtimeMs;
     if (state.size === st.size && Math.round(state.mtimeMs) === Math.round(st.mtimeMs)) return;
     let buf: Buffer;
     try {
@@ -1108,7 +1114,16 @@ export class DshAdapter implements AiProviderAdapter {
       });
       return;
     }
-    state.events.push(this.classify(state, obj, lineNo));
+    const event = this.classify(state, obj, lineNo);
+    state.events.push(event);
+    // Opening a session may append settings, workspace snapshots or injected
+    // context. Only actual conversation and turn activity advance its position.
+    switch (event.kind) {
+      case 'message.user': case 'message.assistant': case 'reasoning':
+      case 'turn.start': case 'turn.end': case 'step.start': case 'step.end':
+      case 'tool.call': case 'tool.result': case 'tool.error':
+        state.activityAt = Math.max(state.activityAt, event.time);
+    }
   }
 
   private resetState(state: DshState): void {
@@ -1128,6 +1143,8 @@ export class DshAdapter implements AiProviderAdapter {
     state.usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
     state.openTurn = false;
     state.lastTurnStatus = 'unknown';
+    state.lastTurnEndedAt = undefined;
+    state.activityAt = 0;
     state.doneMarked = false;
     state.firstUserText = undefined;
     state.catalogNodes.clear();
@@ -1225,6 +1242,7 @@ export class DshAdapter implements AiProviderAdapter {
         state.turns += 1;
         state.openTurn = true;
         state.lastTurnStatus = 'inProgress';
+        state.lastTurnEndedAt = undefined;
         // A resumed session must not stay "done" because it ended once before.
         state.doneMarked = false;
         ev.control = compactControl({ turn: ev.turn });
@@ -1234,6 +1252,8 @@ export class DshAdapter implements AiProviderAdapter {
         ev.kind = 'turn.end';
         ev.turn = numOr(data.turn);
         state.openTurn = false;
+        ev.time ||= timeOf(data.endedAt) || timeOf(data.completedAt);
+        state.lastTurnEndedAt = ev.time || undefined;
         const reason = asRecord(data.reason);
         switch (reason?.kind) {
           case 'completed': state.lastTurnStatus = 'completed'; break;
@@ -1276,7 +1296,10 @@ export class DshAdapter implements AiProviderAdapter {
       case 'user/message': {
         const message = userEvent(ev, data);
         message.turn = numOr(data.turn) ?? (state.turns || 1);
-        if (message.kind === 'message.user' && !state.openTurn) state.lastTurnStatus = 'unknown';
+        if (message.kind === 'message.user' && !state.openTurn) {
+          state.lastTurnStatus = 'unknown';
+          state.lastTurnEndedAt = undefined;
+        }
         if (message.kind === 'message.user' && !state.firstUserText && message.text) {
           state.firstUserText = cleanText(message.text) || undefined;
         }
@@ -1550,7 +1573,8 @@ export class DshAdapter implements AiProviderAdapter {
     // A headless/ACP run this agent is carrying is live even if the transcript
     // has no open turn marker yet (or already recorded an end for an older turn).
     const liveRun = this.acpRuns.has(state.id) || Boolean(aiControl.get(PROVIDER, state.id));
-    const status = liveRun ? 'active' : sessionStatus(openTurn, state.updatedAt, state.doneMarked);
+    const updatedAt = state.activityAt || state.header.createdAt;
+    const status = liveRun ? 'active' : sessionStatus(openTurn, openTurn ? state.mtimeMs : updatedAt, state.doneMarked);
     const title =
       state.title?.trim() ||
       (state.firstUserText ? firstLine(state.firstUserText) : undefined) ||
@@ -1565,10 +1589,11 @@ export class DshAdapter implements AiProviderAdapter {
       title,
       cwd: state.cwd,
       createdAt: state.header.createdAt,
-      updatedAt: state.updatedAt,
+      updatedAt,
       model: state.model?.model,
       status,
       lastTurnStatus: liveRun ? 'inProgress' : state.lastTurnStatus,
+      lastTurnEndedAt: liveRun ? undefined : state.lastTurnEndedAt,
       turns: state.turns,
       events: state.events.length,
       queued: this.queueItems(state).length,
@@ -1624,30 +1649,32 @@ export class DshAdapter implements AiProviderAdapter {
     }
     // Older summaries could use injected context as the title or retain a
     // stale origin. Only cache transcript facts, then overlay the current index.
-    const key = (ref: DshFileRef) => 'v3:' + ref.header.id;
     const summaries = await mapLimit(refs, 4, async (ref) => {
       const id = ref.header.id;
       const projection = proj.get(id);
-      const hit = cache.get(key(ref), ref.size, ref.updatedAt);
+      const hit = cache.get(summaryKey(ref), ref.size, ref.mtimeMs);
       let summary: AiSessionSummary;
       // A persisted summary has no model event sequence. Only a conflicting
       // pending selection needs to consult its transcript on a cold start.
       if (hit && (!projection?.pendingModel || projection.pendingModel.model === hit.summary.model || this.states.has(id))) {
         const live = this.acpRuns.has(id) || Boolean(aiControl.get(PROVIDER, id));
-        const status = live ? 'active' : sessionStatus(hit.openTurn ?? false, hit.summary.updatedAt, hit.doneMarked ?? false);
+        const status = live ? 'active' : sessionStatus(hit.openTurn ?? false,
+          hit.openTurn ? ref.mtimeMs : hit.summary.updatedAt, hit.doneMarked ?? false);
         const result = hit.summary.lastTurnStatus ?? (hit.openTurn ? 'inProgress' : 'unknown');
-        summary = { ...hit.summary, status, lastTurnStatus: live ? 'inProgress' : result };
+        summary = { ...hit.summary, status, lastTurnStatus: live ? 'inProgress' : result,
+          lastTurnEndedAt: live ? undefined : hit.summary.lastTurnEndedAt };
       } else {
         const state = this.stateFor(ref);
         await this.ensureParsed(state);
         summary = this.summaryOf(state);
-        cache.set(key(ref), ref.size, ref.updatedAt, { ...summary, lastTurnStatus: state.lastTurnStatus },
+        cache.set(summaryKey(ref), state.size, state.mtimeMs,
+          { ...summary, lastTurnStatus: state.lastTurnStatus, lastTurnEndedAt: state.lastTurnEndedAt },
           { openTurn: state.openTurn, doneMarked: state.doneMarked });
       }
       return this.withDesktopMetadata(summary, ref, index, projection, children.get(id) ?? 0);
     });
-    cache.prune(new Set(refs.map(key)));
-    return summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+    cache.prune(new Set(refs.map(summaryKey)));
+    return summaries.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
   }
 
   async modelUsage(ids: readonly string[]): Promise<LocalSessionUsage[]> {
@@ -1682,11 +1709,13 @@ export class DshAdapter implements AiProviderAdapter {
     const cache = proj.get(state.id);
     const children = refs.filter((candidate) => candidate.header.parentSession === id);
     const facts = this.summaryOf(state);
-    // Upgrade an older cache on a detail read without slowing down the index.
-    const key = 'v3:' + id;
+    // A detail read can see new bytes before the next discovery scan. Do not
+    // let a subsequent list return an older result for the same session.
+    const key = summaryKey(ref);
     const existing = summaries.get(key, state.size, state.mtimeMs);
-    if (existing && !existing.summary.lastTurnStatus) {
-      summaries.set(key, state.size, state.mtimeMs, { ...facts, lastTurnStatus: state.lastTurnStatus },
+    if (!existing?.summary.lastTurnStatus && state.size >= 0) {
+      summaries.set(key, state.size, state.mtimeMs,
+        { ...facts, lastTurnStatus: state.lastTurnStatus, lastTurnEndedAt: state.lastTurnEndedAt },
         { openTurn: state.openTurn, doneMarked: state.doneMarked });
     }
     const summary = this.withDesktopMetadata(facts, ref, index, cache, children.length);
@@ -1759,9 +1788,9 @@ export class DshAdapter implements AiProviderAdapter {
         sessionId: id,
         provider: 'local-file',
         model: displayModel(child, cache),
-        status: child ? sessionStatus(child.openTurn, child.updatedAt, child.doneMarked) : existing?.status ?? 'unknown',
+        status: child ? sessionStatus(child.openTurn, child.openTurn ? child.mtimeMs : child.activityAt || createdAt, child.doneMarked) : existing?.status ?? 'unknown',
         startedAt: existing?.startedAt ?? createdAt,
-        endedAt: ref.updatedAt,
+        endedAt: child ? child.lastTurnEndedAt : existing?.endedAt,
         events: child?.events.length,
         control: compactControl({ ...existing?.control, agentPreset: ref.header.agentPreset, title }),
       });

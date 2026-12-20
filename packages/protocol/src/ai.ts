@@ -861,13 +861,21 @@ export interface AiQueueData {
 export interface AiInterruptArgs {
   provider: AiProviderId;
   id: string;
+  /** Also stop live subagent turns spawned by the selected turn. */
+  includeSubagents?: boolean;
+  /** Do not stop a successor turn when the displayed snapshot is stale. */
+  expectedTurnId?: string;
 }
 
 export interface AiInterruptData {
   provider: AiProviderId;
   id: string;
-  /** True when a AIOmne-driven run was active and has been cancelled. */
+  /** New Codex adapters only set this after observing cancellation. */
   interrupted: boolean;
+  subagentsStopped?: number;
+  subagentsUnconfirmed?: number;
+  /** Missing on legacy agents which may only acknowledge the request. */
+  outcome?: 'interrupted' | 'completed' | 'failed' | 'notActive';
   /** Whether the provider had an active run for the session at all. */
   active: boolean;
   /** OS pid of the killed provider process, when it was known. */

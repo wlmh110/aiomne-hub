@@ -92,7 +92,7 @@ export type LocalPhase =
 export interface AutostartState {
   /** Whether the OS will launch AIOmne at login. */
   enabled: boolean;
-  /** False in `electron .` dev mode; packaging is required for a clean entry. */
+  /** Registering the bare Electron.app on macOS would omit the project path. */
   supported: boolean;
   detail?: string;
 }

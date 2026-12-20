@@ -32,7 +32,7 @@ if (typeof electronPath !== 'string') {
 const env = { ...process.env };
 delete env.ELECTRON_RUN_AS_NODE;
 
-const child = spawn(electronPath, [appDir], { stdio: 'inherit', env, windowsHide: false });
+const child = spawn(electronPath, [appDir, ...process.argv.slice(2)], { stdio: 'inherit', env, windowsHide: false });
 child.on('error', (err) => {
   console.error(`[start] Failed to launch Electron: ${err.message}`);
   process.exit(1);

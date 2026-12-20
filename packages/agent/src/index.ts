@@ -23,11 +23,13 @@ import { AgentError, toFleetError } from './errors.js';
 import { DEFAULT_HUB, isAgentMode, loadStoredConfig, resolveIdentity, saveStoredConfig } from './config.js';
 import { LogBus } from './logbus.js';
 import { MetricsSampler } from './metrics.js';
+import { startMacMenu } from './tray.js';
 import { PtyManager } from './pty.js';
 import { FsWatcher } from './watcher.js';
 import { SubscriptionManager } from './subscriptions.js';
 import { handleOp } from './ops.js';
 import { aiRegistry } from './ai/index.js';
+import { SessionShares } from './ai/session-share.js';
 import { decodePayload, encodePayload, initE2e, e2eEnabled } from './e2e.js';
 import { codexSpeechAvailable } from './ai/transcribe.js';
 import { canConnectCodexDesktop } from './ai/codex-desktop-link.js';
@@ -217,6 +219,8 @@ function sendToHub(frame: ServerFrame): void {
 }
 
 const subscriptions = new SubscriptionManager(sendToHub, { metrics, logs, ptys, watchers, ai: aiRegistry });
+const sessionShares = new SessionShares(aiRegistry);
+let updatingEncryption = false;
 
 /** In-flight cmds by protocol id, so hub `cancel` frames can abort them. */
 const inflight = new Map<string, AbortController>();
@@ -246,6 +250,8 @@ async function connect(): Promise<void> {
   else delete caps['ai.codexApprovalSettings'];
   if (dictation) caps['ai.codexDictation'] = 1;
   else delete caps['ai.codexDictation'];
+  if (e2eEnabled()) caps['ai.sessionShare'] = 1;
+  else delete caps['ai.sessionShare'];
   let sock: WebSocket;
   try {
     sock = new WebSocket(hubUrl());
@@ -372,8 +378,37 @@ async function onMessage(sock: WebSocket, raw: WebSocket.RawData): Promise<void>
   }
 }
 
+// Guest requests never enter the regular operation dispatcher. Their results
+// are already encrypted for the guest and must not be sealed with the room key.
+async function executeShareCmd(sock: WebSocket, cmd: CmdFrame, op: 'share.read' | 'share.send'): Promise<void> {
+  const controller = new AbortController();
+  const initialMode = mode;
+  const isCurrent = () => !controller.signal.aborted && !shuttingDown && !updatingEncryption &&
+    initialMode === mode && sock === ws && sock.readyState === WebSocket.OPEN;
+  inflight.set(cmd.id, controller);
+  try {
+    if (cmd.to !== cfg.id) throw new AgentError('MODE_DENIED', '分享的目标不可用。');
+    const data = await sessionShares.execute(op, cmd.args, { agentId: cfg.id, mode: initialMode, isCurrent });
+    if (isCurrent()) {
+      sock.send(JSON.stringify({ type: 'result', id: cmd.id, ok: true, data } satisfies ResultFrame));
+      if (op === 'share.send') logs.push('info', 'op share.send ok');
+    }
+  } catch (error) {
+    // Adapter / decryption errors may contain paths, credentials or private session data.
+    const err: FleetError = error instanceof AgentError && error.code === 'BUSY'
+      ? { code: 'BUSY', message: '会话正在运行，请稍后再试。', retriable: true }
+      : { code: 'MODE_DENIED', message: '暂时无法访问该会话，请检查分享权限和有效期。', retriable: false };
+    if (isCurrent()) {
+      sock.send(JSON.stringify({ type: 'result', id: cmd.id, ok: false, error: err.message, err } satisfies ResultFrame));
+    }
+  } finally {
+    if (inflight.get(cmd.id) === controller) inflight.delete(cmd.id);
+  }
+}
+
 async function executeCmd(sock: WebSocket, cmd: CmdFrame): Promise<void> {
   const op = String(cmd.op || '');
+  if (op === 'share.read' || op === 'share.send') return executeShareCmd(sock, cmd, op);
   const started = Date.now();
   try {
     cmd = { ...cmd, args: await decodePayload(cmd.args) };
@@ -466,7 +501,12 @@ const localRuntime: LocalApiRuntime = {
     }
     if (patch.e2e !== undefined) {
       cfg.e2e = patch.e2e || undefined;
-      await initE2e(cfg.e2e);
+      updatingEncryption = true;
+      try {
+        await initE2e(cfg.e2e);
+      } finally {
+        updatingEncryption = false;
+      }
       if (cfg.e2e) caps.e2e = 1;
       else delete caps.e2e;
       console.log(`[agent] end-to-end encryption ${cfg.e2e ? 'enabled' : 'disabled'} (local control API)`);
@@ -495,6 +535,7 @@ function startLocalControlApi(): void {
   startLocalApi(localRuntime, { port: LOCAL_API_PORT })
     .then((handle) => {
       localApi = handle;
+      startMacMenu();
       console.log(`[agent] local control API on http://${handle.host}:${handle.port} (token file ${handle.tokenFile})`);
     })
     .catch((e: unknown) => {

@@ -12,6 +12,7 @@
     "windows": [
       {
         "title": "AIOmne",
+        "visible": false,
         "width": 900,
         "height": 640,
         "resizable": true,

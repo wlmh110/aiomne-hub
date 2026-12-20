@@ -66,7 +66,7 @@ function pngChunk(type, data) {
  * Draw the tray glyph: the AIOmne ring (gradient O on a dark rounded tile).
  * RGBA, filter type 0 per scanline, zlib-compressed (level 9).
  */
-function makeTrayPng(size) {
+function makeTrayPng(size, template = false) {
   const px = Buffer.alloc(size * size * 4, 0); // transparent
   const cx = size / 2;
   const ringR = 0.2422 * size;
@@ -83,6 +83,15 @@ function makeTrayPng(size) {
     for (let x = 0; x < size; x++) {
       const pxx = x + 0.5;
       const pyy = y + 0.5;
+      const i = (y * size + x) * 4;
+      if (template) {
+        // The menu bar icon is a transparent ring. A rounded tile would
+        // turn into a solid square when macOS applies its template tint.
+        const distance = Math.hypot(pxx - cx, pyy - cx);
+        const edge = Math.abs(distance - size * 11 / 32) - size * 3 / 32;
+        px[i + 3] = Math.round(255 * clamp01(0.5 - edge));
+        continue;
+      }
       // full-bleed rounded square with 1px antialias
       const qx = Math.abs(pxx - cx) - (cx - corner);
       const qy = Math.abs(pyy - cx) - (cx - corner);
@@ -104,7 +113,6 @@ function makeTrayPng(size) {
         g = col[1] + (g - col[1]) * (1 - ringA);
         b = col[2] + (b - col[2]) * (1 - ringA);
       }
-      const i = (y * size + x) * 4;
       px[i] = Math.round(r);
       px[i + 1] = Math.round(g);
       px[i + 2] = Math.round(b);
@@ -126,6 +134,9 @@ function makeTrayPng(size) {
 function writeTrayIcon() {
   const png = makeTrayPng(16);
   fs.writeFileSync(trayPngPath, png);
+  // Keep these adjacent and named exactly so nativeImage loads both scales.
+  fs.writeFileSync(path.join(distDir, 'trayTemplate.png'), makeTrayPng(16, true));
+  fs.writeFileSync(path.join(distDir, 'trayTemplate@2x.png'), makeTrayPng(32, true));
   console.log(`[build] tray icon      -> ${path.relative(repoRoot, trayPngPath)} (16x16 PNG, ${png.length} bytes)`);
 }
 
@@ -192,7 +203,8 @@ function resolveElectronBuilder() {
 }
 
 function verifyDist() {
-  const required = ['main.js', 'preload.js', 'agentClient.js', 'shared.js', 'tray.png', 'renderer/index.html', 'renderer/renderer.js', 'renderer/style.css'];
+  const required = ['main.js', 'preload.js', 'agentClient.js', 'shared.js', 'tray.png',
+    'trayTemplate.png', 'trayTemplate@2x.png', 'renderer/index.html', 'renderer/renderer.js', 'renderer/style.css'];
   const missing = required.filter((rel) => !fs.existsSync(path.join(distDir, rel)));
   if (missing.length > 0) {
     console.error(`[build] dist is incomplete, missing: ${missing.join(', ')}`);

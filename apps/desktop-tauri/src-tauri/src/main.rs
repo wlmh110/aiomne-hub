@@ -194,7 +194,7 @@ fn set_autostart_sync(on: bool) -> Result<Value, String> {
                 "/t",
                 "REG_SZ",
                 "/d",
-                &format!("\"{exe}\""),
+                &format!("\"{exe}\" --tray"),
                 "/f",
             ])
             .status()
@@ -250,15 +250,15 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// Tauri keeps the tray icon alive in the app manager (reference-counted), so
 /// the local handle may be dropped when this setup closure returns.
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let open = MenuItemBuilder::with_id("open", "Open AIOmne").build(app)?;
-    let quit = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
+    let open = MenuItemBuilder::with_id("open", "打开 AIOmne").build(app)?;
+    let quit = MenuItemBuilder::with_id("quit", "退出托盘（保留后台连接）").build(app)?;
     let menu = MenuBuilder::new(app).items(&[&open, &quit]).build()?;
 
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("AIOmne")
         .menu(&menu)
         // Left click opens the window (Electron parity); right click opens the menu.
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main_window(app),
             "quit" => {
@@ -274,7 +274,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                if !cfg!(target_os = "macos") {
+                    show_main_window(tray.app_handle());
+                }
             }
         });
 
@@ -290,14 +292,26 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg == "--tray") {
+                show_main_window(app);
+            }
+        }))
         .setup(|app| {
-            setup_tray(app)?;
-            desktop_log("main window created; close button hides to tray");
+            let quiet = std::env::args_os().any(|arg| arg == "--tray");
+            if let Err(err) = setup_tray(app) {
+                desktop_log(&format!("tray: creation failed: {err}"));
+                show_main_window(app.handle());
+            } else if !quiet {
+                show_main_window(app.handle());
+            } else {
+                desktop_log("login: started in the notification area");
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == MAIN_WINDOW_LABEL {
+                if window.label() == MAIN_WINDOW_LABEL && window.app_handle().tray_by_id(TRAY_ID).is_some() {
                     // Same behaviour as the Electron main process: hide to tray,
                     // never exit on window close. Quit only from the tray menu.
                     api.prevent_close();
