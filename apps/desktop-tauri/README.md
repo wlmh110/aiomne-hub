@@ -61,6 +61,20 @@ remains the minimal toolchain-check wrapper around `tauri build`.
 
 ## Tray + window behaviour (Electron parity)
 
+After connecting, use **Settings → Connection code → Copy current code**. The Windows
+app requests the code through the authenticated local API and writes it directly
+to the clipboard. It requests exclusion from Windows clipboard history and cloud
+sync. Other clipboard managers may still retain it. The code contains reusable
+credentials. See the [client instructions](../desktop/README.md#copy-the-current-connection-code).
+
+The window and tray follow the Windows display language. Use **Settings → Language**
+to select English, 简体中文 or 繁體中文, or restore the system setting. The preference
+is stored independently of the Agent in `~/.aiomne/language.txt`.
+
+Tauri embeds the shared renderer scripts, styles and translation catalogue directly
+from `apps/desktop/src/renderer`. Its own HTML loads the Tauri bridge before the
+renderer and uses the CSP configured in `tauri.conf.json`.
+
 - Windows desktop installations register `--tray` for the current user's sign-in.
   A manual launch opens the management window even when the icon is already running.
   A second background launch leaves the existing window alone.

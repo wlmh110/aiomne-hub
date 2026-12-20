@@ -4,28 +4,32 @@ set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 unset CDPATH
 umask 077
-fail() { printf 'AIOmne: %s\n' "$*" >&2; exit 1; }
+source_dir=$(cd -P "$(dirname "$0")" && pwd)
+message() { printf '%s\n' "$1"; } # English fallback for a partial download.
+if [ -f "$source_dir/language.sh" ] && [ ! -L "$source_dir/language.sh" ]; then . "$source_dir/language.sh"; fi
+fail() { printf 'AIOmne: %s\n' "$(message "$@")" >&2; exit 1; }
+usage() { fail 'Usage: AIOmne.command [--remove]' '用法：AIOmne.command [--remove]' '用法：AIOmne.command [--remove]'; }
 
-[ "$(uname -s)" = Darwin ] || fail '此安装程序仅适用于 macOS。'
+[ "$(uname -s)" = Darwin ] || fail 'This installer requires macOS.' '此安装程序仅适用于 macOS。' '此安裝程式僅適用於 macOS。'
 uid=$(id -u)
-[ "$uid" != 0 ] || fail '请用登录桌面的普通用户运行，不要使用 sudo。'
-[ "$#" -le 1 ] || fail '用法：AIOmne.command [--remove]'
-case "${1-}" in ''|--remove) ;; *) fail '用法：AIOmne.command [--remove]' ;; esac
-case "${HOME-}" in /*) ;; *) fail '找不到当前用户的主目录。' ;; esac
+[ "$uid" != 0 ] || fail 'Run as the signed-in user without sudo.' '请用登录桌面的普通用户运行，不要使用 sudo。' '請以登入桌面的使用者執行，勿使用 sudo。'
+[ "$#" -le 1 ] || usage
+case "${1-}" in ''|--remove) ;; *) usage ;; esac
+case "${HOME-}" in /*) ;; *) fail 'Home folder not found.' '找不到当前用户的主目录。' '找不到目前使用者的個人專屬檔案夾。' ;; esac
 domain="gui/$uid"
 label=dev.aiomne.menubar
 service="$domain/$label"
-launchctl print "$domain" >/dev/null 2>&1 || fail '请先登录 Mac 图形桌面。'
+launchctl print "$domain" >/dev/null 2>&1 || fail 'Sign in to the Mac desktop first.' '请先登录 Mac 图形桌面。' '請先登入 Mac 桌面。'
 
 dir="$HOME/Library/Application Support/AIOmne"
 agents="$HOME/Library/LaunchAgents"
 script="$dir/menu.js"
 plist="$agents/$label.plist"
 for file in "$dir" "$agents" "$script" "$plist"; do
-  [ ! -L "$file" ] || fail "拒绝修改符号链接 $file"
+  [ ! -L "$file" ] || fail "Cannot modify symbolic link $file" "拒绝修改符号链接 $file" "拒絕修改符號連結 $file"
 done
 for file in "$script" "$plist"; do
-  [ ! -e "$file" ] || [ -f "$file" ] || fail "目标不是普通文件 $file"
+  [ ! -e "$file" ] || [ -f "$file" ] || fail "Expected a regular file at $file" "目标不是普通文件 $file" "目標不是一般檔案 $file"
 done
 
 # A matching name alone never gives us ownership of a file or running job.
@@ -37,31 +41,30 @@ if [ -f "$plist" ]; then
     [ "$(field ProgramArguments.2)" = JavaScript ] &&
     [ "$(field ProgramArguments.3)" = "$script" ] &&
     signature=$(field EnvironmentVariables.AIOMNE_MENUBAR_CKSUM) ||
-    fail "同名登录项并非此程序安装，已保留 $plist"
+    fail "An unrelated login item was left intact at $plist" "同名登录项并非此程序安装，已保留 $plist" "同名登入項目並非此程式安裝，已保留 $plist"
   if [ -f "$script" ]; then
-    [ "$signature" = "$(cksum < "$script")" ] || fail "菜单脚本已被修改，已保留 $script"
+    [ "$signature" = "$(cksum < "$script")" ] || fail "Preserved the modified menu script at $script" "菜单脚本已被修改，已保留 $script" "選單指令稿已修改，已保留 $script"
   fi
 elif [ -f "$script" ]; then
-  fail "存在其他同名文件，已保留 $script"
+  fail "Preserved an existing file at $script" "存在其他同名文件，已保留 $script" "已有同名檔案，已保留 $script"
 fi
 loaded=no
 if job=$(launchctl print "$service" 2>/dev/null); then
   job_path=$(printf '%s\n' "$job" | sed -n '/^[[:space:]]*path = /{s/^[[:space:]]*path = //;p;q;}')
-  [ -f "$plist" ] && [ "$job_path" = "$plist" ] || fail "另一个登录项正在使用 $label，未做修改。"
+  [ -f "$plist" ] && [ "$job_path" = "$plist" ] || fail "Another login item uses $label. No changes made." "另一个登录项正在使用 $label，未做修改。" "另一個登入項目正在使用 $label，未做修改。"
   loaded=yes
 fi
 
 if [ "${1-}" = --remove ]; then
   if [ "$loaded" = yes ]; then launchctl bootout "$service"; fi
   rm -f "$script" "$plist"
-  printf '%s\n' '已移除 AIOmne 菜单栏和登录项，原后台连接程序保持不变。'
+  message 'Removed the AIOmne menu and login item. The agent is unchanged.' '已移除 AIOmne 菜单栏和登录项，原后台连接程序保持不变。' '已移除 AIOmne 選單列和登入項目，原背景連線程式保持不變。'
   exit 0
 fi
 
-source_dir=$(cd -P "$(dirname "$0")" && pwd)
 source_js="$source_dir/menu.js"
 [ -s "$source_js" ] && [ ! -L "$source_js" ] && [ -f "$source_js" ] ||
-  fail '请完整解压下载包，确保 menu.js 与 AIOmne.command 位于同一目录。'
+  fail 'Extract the entire archive and keep menu.js beside AIOmne.command.' '请完整解压下载包，确保 menu.js 与 AIOmne.command 位于同一目录。' '請完整解壓縮，將 menu.js 與 AIOmne.command 放在相同檔案夾。'
 mkdir -p "$dir" "$agents"
 stage=$(mktemp -d "$dir/.menubar.XXXXXXXX")
 rollback=no
@@ -100,10 +103,10 @@ if [ "$loaded" = yes ]; then launchctl bootout "$service"; fi
 rollback=yes
 mv "$stage/menu.js" "$script"
 mv "$new" "$plist"
-launchctl bootstrap "$domain" "$plist" || fail '菜单栏启动失败，将撤销本次安装。'
+launchctl bootstrap "$domain" "$plist" || fail 'Could not start the menu. Undoing installation.' '菜单栏启动失败，将撤销本次安装。' '選單列啟動失敗，正在還原安裝。'
 # bootstrap only confirms that launchd accepted the job. Catch early failures.
 sleep 2
 launchctl print "$service" 2>/dev/null | grep -Eq '^[[:space:]]*pid = [0-9]+' ||
-  { launchctl bootout "$service" 2>/dev/null || true; fail '菜单栏进程未能保持运行，将撤销本次安装。'; }
+  { launchctl bootout "$service" 2>/dev/null || true; fail 'The menu exited early. Undoing installation.' '菜单栏进程未能保持运行，将撤销本次安装。' '選單列程式提前結束，正在還原安裝。'; }
 rollback=no
-printf '%s\n' '已安装 AIOmne 菜单栏，登录时会自动显示。未更改后台连接程序。'
+message 'Installed the AIOmne menu. It will appear at sign-in. The agent is unchanged.' '已安装 AIOmne 菜单栏，登录时会自动显示。未更改后台连接程序。' '已安裝 AIOmne 選單列，登入時會自動顯示。未變更背景連線程式。'

@@ -10,10 +10,13 @@
 // item (or the renderer's restart action, which restarts in place).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod connection_code;
+mod language;
+
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, WindowEvent};
 
@@ -97,6 +100,14 @@ fn request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String
     if status.contains(" 401") {
         return Err("unauthorized".to_string());
     }
+    if path == "/connection-code" {
+        match status.split_whitespace().nth(1) {
+            Some("200") => {}
+            Some("404") => return Err("unsupported".into()),
+            Some("409") => return Err("offline".into()),
+            _ => return Err("unavailable".into()),
+        }
+    }
     serde_json::from_str(body_part.trim()).map_err(|e| format!("bad response: {e}"))
 }
 
@@ -107,6 +118,9 @@ fn request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String
 // that does IO is async and runs on the blocking pool.
 #[tauri::command]
 async fn agent_get(path: String) -> Result<Value, String> {
+    if !matches!(path.as_str(), "/status" | "/config" | "/metrics") {
+        return Err("unsupported".into());
+    }
     tauri::async_runtime::spawn_blocking(move || request("GET", &path, None))
         .await
         .map_err(|e| e.to_string())?
@@ -114,10 +128,30 @@ async fn agent_get(path: String) -> Result<Value, String> {
 
 #[tauri::command]
 async fn agent_post(path: String, body: Value) -> Result<Value, String> {
+    if !matches!(path.as_str(), "/config" | "/mode") {
+        return Err("unsupported".into());
+    }
     let body = body.to_string();
     tauri::async_runtime::spawn_blocking(move || request("POST", &path, Some(&body)))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn copy_connection_code(window: tauri::WebviewWindow) -> Value {
+    #[cfg(windows)]
+    if window.label() == MAIN_WINDOW_LABEL {
+        let handle = window.hwnd().ok().map(|hwnd| hwnd.0 as isize);
+        if let Some(owner) = handle {
+            return tauri::async_runtime::spawn_blocking(move || {
+                connection_code::copy_response(request("POST", "/connection-code", Some("{}")),
+                    |code| connection_code::write(owner, code))
+            })
+            .await
+            .unwrap_or_else(|_| serde_json::json!({"ok":false,"error":{"kind":"unavailable"}}));
+        }
+    }
+    serde_json::json!({"ok":false,"error":{"kind":"unsupported"}})
 }
 
 /// Autostart via the per-user Run key (same effect as Electron's login item).
@@ -230,6 +264,52 @@ fn app_restart(app: tauri::AppHandle) {
     app.restart();
 }
 
+struct TrayLabels {
+    open: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
+    locale: std::sync::Mutex<&'static str>,
+}
+
+fn apply_language(app: &tauri::AppHandle, preference: String, system_tag: Option<String>) -> Value {
+    let locale = language::resolve(&preference, system_tag.as_deref());
+    if let Some(labels) = app.try_state::<TrayLabels>() {
+        if let Ok(mut current) = labels.locale.lock() {
+            if *current != locale {
+                let (open, quit) = language::menu(locale);
+                if labels.open.set_text(open).is_ok() && labels.quit.set_text(quit).is_ok() {
+                    *current = locale;
+                }
+            }
+        }
+    }
+    serde_json::json!({ "preference": preference, "locale": locale })
+}
+
+#[tauri::command]
+async fn get_language(app: tauri::AppHandle, system_tag: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let preference = language::read(language::preference_path().as_deref());
+        apply_language(&app, preference, system_tag)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_language(
+    app: tauri::AppHandle,
+    preference: String,
+    system_tag: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = language::preference_path().ok_or("language_save_failed")?;
+        language::write(&file, &preference)?;
+        Ok(apply_language(&app, preference, system_tag))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /* -------------------------------------------------------------------- tray */
 
 /// Show, restore and focus the main window (tray "Open AIOmne", left click).
@@ -250,8 +330,11 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// Tauri keeps the tray icon alive in the app manager (reference-counted), so
 /// the local handle may be dropped when this setup closure returns.
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let open = MenuItemBuilder::with_id("open", "打开 AIOmne").build(app)?;
-    let quit = MenuItemBuilder::with_id("quit", "退出托盘（保留后台连接）").build(app)?;
+    let preference = language::read(language::preference_path().as_deref());
+    let locale = language::resolve(&preference, None);
+    let (open_text, quit_text) = language::menu(locale);
+    let open = MenuItemBuilder::with_id("open", open_text).build(app)?;
+    let quit = MenuItemBuilder::with_id("quit", quit_text).build(app)?;
     let menu = MenuBuilder::new(app).items(&[&open, &quit]).build()?;
 
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
@@ -286,7 +369,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     }
 
     let _tray = tray.build(app)?;
-    desktop_log("tray: icon created (id=aiomne-tray; menu: Open AIOmne, Quit)");
+    app.manage(TrayLabels { open, quit, locale: std::sync::Mutex::new(locale) });
+    desktop_log(&format!("tray: icon created (id=aiomne-tray; language={locale})"));
     Ok(())
 }
 
@@ -329,6 +413,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             agent_get,
             agent_post,
+            copy_connection_code,
+            get_language,
+            set_language,
             set_autostart,
             get_autostart,
             app_restart

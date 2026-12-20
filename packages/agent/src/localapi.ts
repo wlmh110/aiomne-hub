@@ -2,11 +2,12 @@
 //
 //   GET  /status   → { ok, version, id, name, mode, hub, room, connected, peers, caps }
 //   GET  /config   → { ok, config: { id, hub, token: masked, hasToken, room, name, tags, mode } }
+//   POST /connection-code → { ok, code } (native desktop only, after Hub hello_ok)
 //   POST /config   → { ok, config, reconnecting:true }   (hub, token, room, name, tags, mode)
 //   POST /mode     → { ok, mode }
 //   GET  /metrics  → { ok, metrics: MetricsSample }
 //   errors         → { ok:false, error, code? }
-// The hub token is write-only here: it is never returned by GET /config.
+// Configuration reads only expose the token mask. Credential export is separate.
 //
 // Binds 127.0.0.1 only and requires `x-aiomne-token`, the per-machine token in
 // ~/.aiomne/local-token.json (created 0600 on first start). The GUI is just a
@@ -76,6 +77,8 @@ export interface LocalConfigPatch {
 export interface LocalApiRuntime {
   status(): LocalStatus;
   config(): LocalConfig;
+  /** Return null until the current connection is authenticated. */
+  connectionCode(): string | null;
   /** Persist to ~/.aiomne/agent.json and reconnect to the (new) hub. */
   applyConfig(patch: LocalConfigPatch): Promise<LocalConfig>;
   setMode(mode: AgentMode): Promise<void>;
@@ -136,12 +139,11 @@ function headerValue(req: http.IncomingMessage, name: string): string {
   return Array.isArray(raw) ? raw[0] || '' : raw || '';
 }
 
-function setCommonHeaders(res: http.ServerResponse): void {
+function setCorsHeaders(res: http.ServerResponse): void {
   res.setHeader('access-control-allow-origin', '*');
   res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
   res.setHeader('access-control-allow-headers', 'content-type, x-aiomne-token');
   res.setHeader('access-control-max-age', '600');
-  res.setHeader('cache-control', 'no-store');
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -219,7 +221,7 @@ function validatePatch(body: Record<string, unknown>): LocalConfigPatch {
     patch.tags = [...new Set((body.tags as string[]).map((t) => t.trim()).filter(Boolean))].slice(0, 32);
   }
   if (body.mode !== undefined) patch.mode = validateMode(body.mode);
-  const e2e = optionalString(body, 'e2e', 512);
+  const e2e = body.e2e === '' ? '' : optionalString(body, 'e2e', 512);
   if (e2e !== undefined) {
     const trimmed = e2e.trim();
     if (trimmed && trimmed.length < 8) {
@@ -231,18 +233,43 @@ function validatePatch(body: Record<string, unknown>): LocalConfigPatch {
 }
 
 async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, runtime: LocalApiRuntime, token: string): Promise<void> {
-  setCommonHeaders(res);
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    res.end();
-    return;
+  res.setHeader('cache-control', 'no-store');
+  const url = new URL(req.url || '/', `http://${LOCAL_API_HOST}`);
+  const exporting = url.pathname === '/connection-code';
+  if (exporting) {
+    // The local desktop uses native IPC. Never grant a web origin access to
+    // the reusable credentials, including opaque origins and preflights.
+    if (req.headers.origin !== undefined) {
+      sendJson(res, 403, { ok: false, code: 'LOCAL_ONLY', error: 'Native desktop only' });
+      return;
+    }
+  } else {
+    setCorsHeaders(res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
   }
   if (!tokenMatches(headerValue(req, 'x-aiomne-token'), token)) {
     sendJson(res, 401, { ok: false, error: 'unauthorized: missing or wrong x-aiomne-token' });
     return;
   }
-  const url = new URL(req.url || '/', `http://${LOCAL_API_HOST}`);
-
+  if (exporting && req.method === 'POST') {
+    let code: string | null;
+    try {
+      code = runtime.connectionCode();
+    } catch {
+      sendJson(res, 422, { ok: false, code: 'INVALID_CONNECTION', error: 'Cannot export these connection settings' });
+      return;
+    }
+    if (!code) {
+      sendJson(res, 409, { ok: false, code: 'NOT_CONNECTED', error: 'Hub not connected' });
+      return;
+    }
+    sendJson(res, 200, { ok: true, code });
+    return;
+  }
   if (req.method === 'GET' && url.pathname === '/status') {
     sendJson(res, 200, { ok: true, ...runtime.status() });
     return;

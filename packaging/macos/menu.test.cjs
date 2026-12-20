@@ -1,15 +1,29 @@
 // Portable checks for the script-only deployment. No real login items or tokens.
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
 const ts = require('typescript');
 
-function startMenu(args = []) {
-  const state = { parent: 42, actions: {}, requests: [], opened: [], button: {}, items: [] };
+function startMenu(args = [], system = 'zh-CN', preference) {
+  const state = { parent: 42, actions: {}, requests: [], opened: [], button: {}, items: [], system, preference, writes: [],
+    alerts: [], clipboard: 'unchanged' };
   const app = { setActivationPolicy: p => assert.equal(p, 1), terminate() { state.quit = true; } };
-  const menu = { addItem: entry => state.items.push(entry) };
+  function makeMenu(title) {
+    const items = title === 'AIOmne' ? state.items : [];
+    return { title, items, addItem: entry => items.push(entry) };
+  }
+  const wrap = text => ({
+    dataUsingEncoding: () => text,
+    writeToFileAtomicallyEncodingError(file, atomic) {
+      state.writes.push({ file, atomic, text });
+      if (state.readOnly) return false;
+      state.preference = text;
+      return true;
+    },
+  });
   const context = vm.createContext({
     ObjC: {
       import() {}, unwrap: value => value, bindFunction() {},
@@ -17,34 +31,260 @@ function startMenu(args = []) {
         for (const [key, action] of Object.entries(methods)) state.actions[key] = action.implementation;
       },
     },
-    $: {
+    $: Object.assign(wrap, {
       NSHomeDirectory: () => '/test', getppid: () => state.parent,
+      NSLocale: { get preferredLanguages() { return { firstObject: state.system }; } },
       NSApplication: { sharedApplication: app }, AIOMenuActions: { alloc: { init: {} } },
       NSStatusBar: { systemStatusBar: { statusItemWithLength: () => state } },
       NSImage: { imageWithSystemSymbolNameAccessibilityDescription: () => ({ isValid: true }) },
-      NSMenu: { alloc: { initWithTitle: () => menu } },
+      NSAlert: { alloc: { get init() {
+        return { addButtonWithTitle() {}, get runModal() { state.alerts.push(this.informativeText); } };
+      } } },
+      NSPasteboardTypeString: 'public.utf8-plain-text',
+      NSPasteboard: { generalPasteboard: {
+        get clearContents() { state.clipboard = ''; },
+        setStringForType(value, type) {
+          if (state.blocked || type !== 'public.utf8-plain-text') return false;
+          state.clipboard = value;
+          return true;
+        },
+      } },
+      NSMenu: { alloc: { initWithTitle: makeMenu } },
       NSMenuItem: { alloc: { initWithTitleActionKeyEquivalent: (title, action) => ({ title, action }) } },
-      NSFileManager: { defaultManager: { fileExistsAtPath: () => state.installed } },
+      NSFileManager: { defaultManager: {
+        fileExistsAtPath: () => state.installed,
+        createDirectoryAtPathWithIntermediateDirectoriesAttributesError: dir => dir === '/test/.aiomne',
+      } },
       NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count: state.packaged ? 1 : 0 }) },
       NSString: {
-        stringWithContentsOfFileEncodingError: () => JSON.stringify(state.config),
+        stringWithContentsOfFileEncodingError: file => file === '/test/.aiomne/language.txt' ? state.preference : JSON.stringify(state.config),
         alloc: { initWithDataEncoding: data => data },
       },
       NSURL: { URLWithString: value => value },
-      NSMutableURLRequest: { requestWithURLCachePolicyTimeoutInterval: url => ({
-        url, setValueForHTTPHeaderField(value, key) { this[key] = value; },
-      }) },
-      NSURLConnection: { sendSynchronousRequestReturningResponseError(req) { state.requests.push(req); return JSON.stringify(state.status); } },
+      NSFileHandle: { fileHandleWithNullDevice: {} },
+      NSPipe: { get pipe() {
+        const pipe = { fileHandleForReading: {}, fileHandleForWriting: { writeData(header) { pipe.header = header; } } };
+        return pipe;
+      } },
+      NSTask: { alloc: { get init() { return {
+        terminationStatus: 0,
+        get launch() {
+          const args = this.arguments, url = args.at(-1);
+          const req = { exe: this.launchPath, args, url };
+          state.requests.push(req);
+          this.standardInput.fileHandleForWriting.writeData = header => { req.header = header; };
+          const copy = url.endsWith('/connection-code');
+          const status = copy ? state.exportStatus || 200 : 200;
+          this.standardOutput.fileHandleForReading.readDataToEndOfFile =
+            JSON.stringify(copy ? state.reply : state.status) + '\n' + status;
+        },
+      }; } } },
       NSWorkspace: { sharedWorkspace: { openURL: url => state.opened.push(url) } },
       NSTimer: { scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats: () => ({}) },
-    },
+    }),
   });
   vm.runInContext(readFileSync(path.join(__dirname, 'menu.js'), 'utf8'), context);
   context.run(args);
   state.refresh = state.actions['update:'];
   state.open = state.actions['openConsole:'];
+  state.copy = state.actions['copyConnectionCode:'];
+  state.copyItem = state.items.find(item => item?.action === 'copyConnectionCode:');
+  state.language = state.items.find(item => item?.submenu);
+  state.choose = tag => state.actions['chooseLanguage:'](state.language.submenu.items[tag]);
   return state;
 }
+
+test('the first macOS display language wins over the region, with English fallback', () => {
+  for (const [tag, label] of [['zh', '语言'], ['zh-Hans-HK', '语言'], ['zh_SG', '语言'],
+    ['zh-Hant', '語言'], ['zh-HK', '語言'], ['zh_MO', '語言'], ['zh-TW', '語言'],
+    ['en-GB', 'Language'], ['fr-CA', 'Language'], [null, 'Language']]) {
+    const ui = startMenu([], tag, 'invalid');
+    assert.equal(ui.language.title, label, tag);
+    assert.equal(ui.language.submenu.items[0].state, 1);
+    assert.deepEqual(ui.writes, []);
+  }
+});
+
+test('language is editable while offline and shared changes apply on refresh', () => {
+  const ui = startMenu([], 'zh-Hant-HK');
+  const choices = ui.language.submenu.items;
+  assert.deepEqual(choices.map(item => item.title), ['跟隨系統', '简体中文', '繁體中文', 'English']);
+  ui.choose(3);
+  assert.deepEqual(ui.writes, [{ file: '/test/.aiomne/language.txt', atomic: true, text: 'en\n' }]);
+  assert.equal(ui.language.title, 'Language');
+  assert.deepEqual(choices.map(item => item.state), [0, 0, 0, 1]);
+  assert.match(ui.button.toolTip, /Waiting/);
+  assert.ok(ui.items.some(item => item?.title === 'Open WebUI' && item.enabled === false));
+  ui.system = 'zh-CN';
+  ui.refresh();
+  assert.equal(ui.language.title, 'Language');
+  const later = startMenu([], 'zh-TW', ui.preference);
+  assert.equal(later.language.title, 'Language');
+  ui.choose(0);
+  assert.equal(ui.language.title, '语言');
+  assert.equal(ui.preference, 'system\n');
+  ui.system = 'zh-Hant';
+  ui.refresh();
+  assert.equal(ui.language.title, '語言');
+  ui.preference = 'zh-CN\r\n';
+  ui.refresh();
+  assert.equal(ui.language.title, '语言');
+  assert.deepEqual(choices.map(item => item.state), [0, 1, 0, 0]);
+  assert.equal(ui.requests.length, 0);
+});
+
+test('switching language preserves client data and shows failed saves without changing the checkmark', () => {
+  const ui = startMenu([], 'en-US');
+  ui.config = { token: 'b'.repeat(64), port: 8791 };
+  ui.status = { ok: true, connected: true, name: 'Studio', mode: 'plan' };
+  ui.refresh();
+  ui.readOnly = true;
+  ui.choose(2);
+  const warning = ui.items.find(item => /Could not save/.test(item?.title));
+  assert.equal(warning.hidden, false);
+  assert.equal(ui.language.submenu.items[0].state, 1);
+  ui.readOnly = false;
+  ui.choose(2);
+  assert.equal(warning.hidden, true);
+  assert.match(ui.button.toolTip, /已連線/);
+  assert.ok(ui.items.some(item => item?.title === 'Studio · 唯讀'));
+  ui.choose(1);
+  assert.ok(ui.items.some(item => item?.title === 'Studio · 只读'));
+  assert.equal(ui.requests.length, 1);
+});
+
+test('the connection helper localizes invalid input without echoing it', () => {
+  const input = 'not-a-connection-code';
+  for (const [language, pattern] of [['en', /Paste the complete/], ['zh-CN', /连接码/], ['zh-TW', /連線碼/]]) {
+    const result = spawnSync(process.execPath, [path.join(__dirname, 'connect.mjs'), language], {
+      input, encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, pattern);
+    assert.ok(!result.stderr.includes(input) && !result.stdout);
+  }
+});
+
+test('only an explicit click exports to the pasteboard while connected', () => {
+  const ui = startMenu();
+  assert.equal(ui.copyItem.enabled, false);
+  ui.copy();
+  assert.equal(ui.requests.length, 0);
+  ui.config = { token: 'e'.repeat(64), port: 8791 };
+  ui.status = { ok: true, connected: false };
+  ui.refresh();
+  ui.copy();
+  assert.equal(ui.requests.length, 1);
+  ui.status.connected = true;
+  ui.refresh();
+  ui.choose(3);
+  assert.ok(ui.requests.every(req => req.url.endsWith('/status')));
+  assert.equal(ui.copyItem.enabled, true);
+  assert.equal(ui.copyItem.title, 'Copy current connection code');
+  ui.reply = { ok: true, code: 'aiomne://example.org/@prefix?room=main&token=demo&e2e=demo%26key' };
+  ui.copy();
+  const req = ui.requests.at(-1);
+  assert.equal(req.exe, '/usr/bin/curl');
+  assert.equal(req.url, 'http://127.0.0.1:8791/connection-code');
+  assert.equal(req.args[0], '-q');
+  for (const [flag, value] of [['--header', '@-'], ['--max-redirs', '0'], ['--noproxy', '*'], ['--data', '{}']]) {
+    assert.equal(req.args[req.args.indexOf(flag) + 1], value);
+  }
+  assert.equal(req.header, 'x-aiomne-token: ' + ui.config.token + '\n');
+  assert.equal(ui.clipboard, ui.reply.code);
+  assert.equal(ui.button.title, '✓');
+  assert.match(ui.button.toolTip, /copied/);
+  for (const secret of [ui.config.token, 'demo']) {
+    assert.ok(!JSON.stringify([req.args, ui.items, ui.alerts, ui.button, ui.opened]).includes(secret));
+  }
+  ui.actions['clearCopy:']();
+  assert.equal(ui.button.image.template, true);
+  assert.equal(ui.copyItem.title, 'Copy current connection code');
+  ui.status.connected = false;
+  ui.refresh();
+  assert.equal(ui.copyItem.enabled, false);
+});
+
+test('unsupported versions, redirects, offline state and bad replies cannot overwrite the clipboard', () => {
+  const ui = startMenu();
+  ui.config = { token: 'f'.repeat(64), port: 8791 };
+  ui.status = { ok: true, connected: true };
+  ui.refresh();
+  ui.reply = { ok: true, code: 'ws://localhost:8787?room=r&token=private' };
+  for (const [language, pattern] of [[1, /更新/], [2, /更新/], [3, /Update/]]) {
+    ui.choose(language);
+    ui.exportStatus = 404;
+    ui.copy();
+    assert.match(ui.alerts.at(-1), pattern);
+  }
+  for (const status of [302, 403, 409, 422, 500]) {
+    ui.exportStatus = status;
+    ui.copy();
+    assert.match(ui.alerts.at(-1), /Could not copy/);
+  }
+  ui.exportStatus = 200;
+  ui.reply.code = 'aiomne://example.org?room=main';
+  ui.copy();
+  assert.equal(ui.clipboard, 'unchanged');
+  assert.ok(!JSON.stringify(ui.alerts).includes('private'));
+  ui.reply.code = 'ws://localhost:8787?room=r&token=private';
+  ui.blocked = true;
+  ui.copy();
+  assert.match(ui.alerts.at(-1), /Could not copy/);
+});
+
+// Run connect.mjs in a VM with local-only fixtures, never the real home or Agent.
+async function connect(input, accept = false) {
+  const result = { prompts: [], requests: [], output: [] };
+  const source = readFileSync(path.join(__dirname, 'connect.mjs'), 'utf8').replace(/^import .*$/gm, '');
+  const stop = {};
+  const process = { argv: ['', '', 'en'], exit(code) { result.code = code; throw stop; } };
+  const sandbox = {
+    URL, AbortSignal, process, wait: async () => {}, homedir: () => '/test', join: path.posix.join,
+    readFileSync: target => target === 0 ? input : JSON.stringify({ port: 8791, token: 'test' }),
+    console: { log: msg => result.output.push(msg), error: msg => result.output.push(msg) },
+    spawnSync(exe, args) { result.prompts.push([exe, ...args]); return { status: accept ? 0 : 1 }; },
+    fetch: async (url, options) => {
+      result.requests.push({ url, options });
+      if (options.body) result.patch = JSON.parse(options.body);
+      return { ok: true, json: async () => ({ ok: true, connected: true, id: 'mac', ...result.patch }) };
+    },
+    stop,
+  };
+  await vm.runInNewContext('(async () => {' + source.replace('} catch {', '} catch (e) { if (e === stop) return;') + '})()', sandbox);
+  return { ...result, code: result.code ?? process.exitCode };
+}
+
+test('connection helper preserves prefixes, IPv6, escaped fields and plain ws with confirmation', async () => {
+  for (const [address, hub, prompts] of [
+    ['aiomne://example.org/hub/', 'wss://example.org/hub', 0],
+    ['wss://[::1]:9000/a%20b', 'wss://[::1]:9000/a%20b', 0],
+    ['ws://localhost:8787', 'ws://localhost:8787', 1],
+  ]) {
+    const result = await connect(address + '?room=one%20two&token=private%2B&e2e=demo%26key', true);
+    assert.equal(result.code, 0);
+    assert.equal(result.prompts.length, prompts);
+    assert.deepEqual(result.patch, { hub, room: 'one two', token: 'private+', e2e: 'demo&key' });
+    assert.ok(result.requests.every(req => req.url.startsWith('http://127.0.0.1:8791/') && req.options.redirect === 'error'));
+    assert.doesNotMatch(JSON.stringify([result.output, result.prompts]), /private|demo/);
+  }
+});
+
+test('connection helper requires confirmation before clearing a saved E2E key', async () => {
+  const raw = 'aiomne://example.org?room=main&token=private';
+  const cancelled = await connect(raw);
+  assert.equal(cancelled.prompts.length, 1);
+  assert.match(JSON.stringify(cancelled.prompts), /disables end-to-end encryption/);
+  assert.equal(cancelled.patch, undefined);
+  const allowed = await connect(raw, true);
+  assert.equal(allowed.patch.e2e, '');
+  for (const bad of [raw + '&e2e=short', raw + '&token=duplicate', raw + '#fragment', raw.replace('example.org', 'user@example.org')]) {
+    const result = await connect(bad, true);
+    assert.equal(result.code, 1);
+    assert.equal(result.requests.length, 0);
+    assert.doesNotMatch(JSON.stringify(result.output), /private/);
+  }
+});
 
 test('menu survives a missing Agent, recovers, and opens only the public origin', () => {
   const ui = startMenu();
@@ -56,7 +296,7 @@ test('menu survives a missing Agent, recovers, and opens only the public origin'
   ui.status = { ok: true, name: 'Mac', mode: 'edit', connected: true, hub: 'wss://example.org:9000/path?secret=abc#key' };
   ui.refresh();
   assert.equal(ui.requests[0].url, 'http://127.0.0.1:8791/status');
-  assert.equal(ui.requests[0]['x-aiomne-token'], ui.config.token);
+  assert.equal(ui.requests[0].header, 'x-aiomne-token: ' + ui.config.token + '\n');
   assert.match(ui.button.toolTip, /已连接/);
   assert.ok(ui.items.some(item => item?.title === 'Mac · 编辑'));
   ui.open();

@@ -37,7 +37,14 @@ const electron = require('electron') as ElectronBridge;
 
 const invoke = (channel: string, ...args: unknown[]): Promise<unknown> => electron.ipcRenderer.invoke(channel, ...args);
 
+// The two isolated JS worlds share the same DOM. Signal a change without
+// exposing Electron events or accepting arbitrary IPC channels in the page.
+declare const window: { dispatchEvent(event: Event): void };
+electron.ipcRenderer.on('aiomne:languageChanged', () => window.dispatchEvent(new Event('languagechange')));
+
 const bridge: Record<string, unknown> = {
+  getLanguage: (): Promise<unknown> => invoke('aiomne:getLanguage'),
+  setLanguage: (preference: string): Promise<unknown> => invoke('aiomne:setLanguage', preference),
   /** Full state snapshot: phase, paused, autostart, status, versions. */
   getState: (): Promise<unknown> => invoke('aiomne:getState'),
   /** GET /status of the local agent control API. */
@@ -61,6 +68,7 @@ const bridge: Record<string, unknown> = {
   getAutostart: (): Promise<unknown> => invoke('aiomne:getAutostart'),
   /** Copy text (e.g. the E2E secret) to the OS clipboard from the main process. */
   copyText: (text: string): Promise<unknown> => invoke('aiomne:copyText', text),
+  copyConnectionCode: (): Promise<unknown> => invoke('aiomne:copyConnectionCode'),
   /** Subscribe to main-process state pushes; returns an unsubscribe function. */
   onState: (cb: (state: unknown) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, payload: unknown): void => {

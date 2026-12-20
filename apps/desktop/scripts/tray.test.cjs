@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const { test } = require('node:test');
 const { pathToFileURL } = require('node:url');
@@ -12,10 +13,19 @@ const dist = path.resolve(__dirname, '../dist');
 const main = path.join(dist, 'main.js');
 const noop = () => {};
 
-async function start(platform, { args = [], login = false, packaged = false, lock = true, failTray = false } = {}) {
-  const windows = [], trays = [], handlers = {};
+const agentDir = path.join('/test-home', '.aiomne');
+const preferencePath = path.join(agentDir, 'language.txt');
+
+async function start(platform, {
+  args = [], login = false, packaged = false, lock = true, failTray = false,
+  locale = 'en-US', files = new Map(), readOnly = false,
+  clipboard = {}, getConnectionCode, connected = true,
+} = {}) {
+  const windows = [], trays = [], handlers = {}, sent = [];
+  let tick;
   const app = Object.assign(new EventEmitter(), {
     isPackaged: packaged, getVersion: () => 'test', getAppPath: () => '/desktop',
+    locale, getPreferredSystemLanguages() { return [this.locale]; }, getLocale: () => 'en',
     whenReady: async () => {}, quit() { this.quitCalled = true; },
     requestSingleInstanceLock(data) { this.lockData = data; return lock; },
     getLoginItemSettings(opts) { this.loginRead = opts; return { wasOpenedAtLogin: login, openAtLogin: login }; },
@@ -34,7 +44,7 @@ async function start(platform, { args = [], login = false, packaged = false, loc
       trays.push(this);
     }
     setContextMenu(menu) { this.menu = menu; }
-    setToolTip(text) { this.tooltip = text; }
+    setToolTip(text) { this.tooltip = text; this.tooltipWrites = (this.tooltipWrites || 0) + 1; }
     isDestroyed() { return !!this.destroyed; }
     destroy() { this.destroyed = true; }
   }
@@ -42,7 +52,7 @@ async function start(platform, { args = [], login = false, packaged = false, loc
     constructor() {
       super();
       this.webContents = Object.assign(new EventEmitter(), {
-        setWindowOpenHandler: noop, send: noop, isDestroyed: () => false,
+        setWindowOpenHandler: noop, send: event => sent.push(event), isDestroyed: () => false,
       });
       this.focuses = 0;
       windows.push(this);
@@ -56,7 +66,7 @@ async function start(platform, { args = [], login = false, packaged = false, loc
   }
   const imports = {
     electron: {
-      app, Tray, BrowserWindow, shell: {}, clipboard: {},
+      app, Tray, BrowserWindow, shell: {}, clipboard,
       ipcMain: { handle: (name, callback) => { handlers[name] = callback; } },
       Menu: { setApplicationMenu: noop, buildFromTemplate: items => items },
       nativeImage: { createFromPath: file => ({
@@ -65,17 +75,33 @@ async function start(platform, { args = [], login = false, packaged = false, loc
     },
     './agentClient.js': {
       AgentClient: class {
-        async getStatus() { return { name: 'test', connected: true }; }
+        tokenFile = path.join(agentDir, 'local-token.json');
+        async getStatus() { return { name: 'test', connected }; }
+        getConnectionCode = getConnectionCode;
         async readToken() { return { port: 1 }; }
       },
       LocalAgentError: Error, phaseFromError: () => 'offline', toApiError: e => ({ message: e.message }),
     },
     './shared.js': { APP_ID: 'test', WINDOW_TITLE: 'test', LOG_RING_SIZE: 10, isAgentMode: () => false },
-    'node:fs': { existsSync: fs.existsSync }, 'node:path': path, 'node:url': require('node:url'),
+    'node:fs': {
+      existsSync: fs.existsSync,
+      readFileSync(file) {
+        if (!files.has(file)) throw Error('missing file');
+        return files.get(file);
+      },
+      mkdirSync(dir) { assert.equal(dir, agentDir); },
+      writeFileSync(file, text) {
+        if (readOnly) throw Error('read-only preference');
+        files.set(file, text);
+      },
+      renameSync(from, to) { files.set(to, files.get(from)); files.delete(from); },
+      rmSync(file) { files.delete(file); },
+    },
+    'node:path': path, 'node:url': require('node:url'),
   };
   const context = vm.createContext({
-    Buffer, console, setTimeout: noop, clearTimeout: noop,
-    process: Object.assign(new EventEmitter(), { platform, versions: {}, argv: ['electron', ...args], execPath: 'electron' }),
+    Buffer, console, setTimeout: callback => { tick = callback; }, clearTimeout: noop,
+    process: Object.assign(new EventEmitter(), { platform, versions: {}, pid: 42, argv: ['electron', ...args], execPath: 'electron' }),
   });
   const mod = new vm.SourceTextModule(fs.readFileSync(main, 'utf8'), {
     context, initializeImportMeta(meta) { meta.url = pathToFileURL(main).href; },
@@ -85,8 +111,187 @@ async function start(platform, { args = [], login = false, packaged = false, loc
   }, { context }));
   await mod.evaluate();
   await new Promise(setImmediate);
-  return { app, windows, trays, handlers };
+  return { app, windows, trays, handlers, sent, poll: async () => { tick(); await new Promise(setImmediate); } };
 }
+
+test('connection code only reaches the main-process clipboard after an explicit request', async () => {
+  const code = 'aiomne://example.org/base?room=test&token=fixture';
+  const copied = [];
+  let requests = 0, rejectStatus;
+  const clipboard = { writeText: text => copied.push(text) };
+  const getConnectionCode = async () => {
+    requests++;
+    if (rejectStatus) throw Object.assign(new Error(code), { status: rejectStatus });
+    return code;
+  };
+  const { handlers } = await start('win32', { getConnectionCode, clipboard });
+  const copy = handlers['aiomne:copyConnectionCode'];
+  assert.equal(requests, 0);
+  const logs = JSON.stringify(handlers['aiomne:getLogs']());
+  assert.deepEqual({ ...await copy(null, 'ignore draft') }, { ok: true });
+  assert.deepEqual(copied, [code]);
+  clipboard.writeText = () => { throw Error(code); };
+  assert.equal((await copy()).error.kind, 'clipboard');
+  for (const [status, expected] of [[404, 'unsupported'], [409, 'offline'], [422, 'unavailable']]) {
+    rejectStatus = status;
+    const result = await copy();
+    assert.equal(result.error.kind, expected);
+    assert.ok(!JSON.stringify(result).includes(code));
+  }
+  assert.equal(JSON.stringify(handlers['aiomne:getLogs']()), logs);
+  handlers['aiomne:setPause'](null, true);
+  assert.equal((await copy()).error.kind, 'offline');
+  const offline = await start('darwin', { connected: false, getConnectionCode, clipboard });
+  assert.equal((await offline.handlers['aiomne:copyConnectionCode']()).error.kind, 'offline');
+  assert.equal(requests, 5);
+});
+
+test('connection export uses an authenticated loopback POST and redacts error responses', async t => {
+  const { AgentClient } = await import(pathToFileURL(path.join(dist, 'agentClient.js')).href);
+  let status = 200;
+  const code = 'ws://[::1]:8787/prefix?room=sample&token=fixture';
+  const server = http.createServer(async (req, res) => {
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/connection-code');
+    assert.equal(req.headers['x-aiomne-token'], 'local-fixture');
+    assert.equal(req.headers.origin, undefined);
+    let payload = '';
+    for await (const chunk of req) payload += chunk;
+    assert.equal(payload, '{}');
+    res.writeHead(status).end(JSON.stringify(status === 200 ? { ok: true, code } : { ok: false, error: code }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const client = new AgentClient();
+  client.readToken = async () => ({ port: server.address().port, token: 'local-fixture' });
+  assert.equal(await client.getConnectionCode(), code);
+  status = 409;
+  await assert.rejects(client.getConnectionCode(), err => err.status === 409 && !err.message.includes('fixture'));
+});
+
+test('renderer exports the active connection without submitting drafts and imports URL prefixes safely', async () => {
+  const fields = {
+    'copy-code-btn': {}, 'copy-code-status': { dataset: {} }, 'connect-code-status': { dataset: {} },
+    'f-connect-code': { value: 'draft', classList: { toggle: noop } }, 'f-token': { value: 'pending' },
+    'modal': { hidden: true },
+  };
+  let copies = 0, saved;
+  const window = {
+    aiomne: {
+      async copyConnectionCode(...args) { assert.equal(args.length, 0); copies++; return { ok: true }; },
+      async getConfig() { return { ok: true, config: { hasE2e: true } }; },
+      async saveConfig(cfg) { saved = cfg; return { ok: false }; },
+    },
+    aiomneI18n: { t: key => key, bind(node, key) { if (node) node.textContent = key; } },
+  };
+  const document = { readyState: 'loading', addEventListener: noop, getElementById: id => fields[id] };
+  const source = fs.readFileSync(path.join(dist, 'renderer/renderer.js'), 'utf8');
+  vm.runInNewContext(source.replace('window.aiomneGoPage =', `
+    window.inspect = {
+      parseConnectionCode, onCopyCode, onApplyCode, confirm: yes => modalResolve(yes),
+      state: (connected, paused) => { latestState = { phase: 'connected', status: { connected }, paused }; renderCodeCopy(); },
+    };
+    window.aiomneGoPage =`), { window, document, URL });
+  const ui = window.inspect;
+  for (const values of [[false, false], [true, true]]) {
+    ui.state(...values);
+    assert.equal(fields['copy-code-btn'].disabled, true);
+    await ui.onCopyCode();
+  }
+  ui.state(true, false);
+  await Promise.all([ui.onCopyCode(), ui.onCopyCode()]);
+  assert.equal(copies, 1);
+  assert.equal(fields['copy-code-status'].textContent, 'copiedCode');
+  assert.equal(fields['f-connect-code'].value, 'draft');
+  assert.equal(fields['f-token'].value, 'pending');
+  assert.equal(saved, undefined);
+  const code = 'aiomne://example.org:8443/path/?room=main&token=a%2Bb';
+  assert.equal(ui.parseConnectionCode(code).hub, 'wss://example.org:8443/path');
+  assert.equal(ui.parseConnectionCode(code).token, 'a+b');
+  assert.equal(ui.parseConnectionCode('ws://[::1]/proxy?room=x&token=y').hub, 'ws://[::1]/proxy');
+  assert.throws(() => ui.parseConnectionCode(code + '#fragment'), /codeFragment/);
+  assert.throws(() => ui.parseConnectionCode(code.replace('example.org', 'name@example.org')), /codeCredentials/);
+  fields['f-connect-code'].value = code;
+  for (const answer of [false, true]) {
+    const apply = ui.onApplyCode();
+    await new Promise(setImmediate);
+    assert.equal(fields.modal.hidden, false);
+    assert.equal(saved, undefined);
+    ui.confirm(answer);
+    await apply;
+  }
+  assert.equal(saved.e2e, '');
+});
+
+test('system language refreshes the tray and renderer, even with Agent reporting paused', async () => {
+  const { app, handlers, trays, sent, poll } = await start('win32', { locale: 'zh-Hans-CN' });
+  const tray = trays[0];
+  assert.deepEqual({ ...handlers['aiomne:getLanguage']() }, { preference: 'system', locale: 'zh-CN' });
+  assert.equal(tray.menu[0].label, '打开 AIOmne');
+  assert.equal(tray.menu[2].label, '状态：已连接');
+  assert.match(tray.tooltip, /已连接 \(test\)/);
+  const { menu, tooltipWrites } = tray;
+  await poll();
+  assert.equal(tray.menu, menu);
+  assert.equal(tray.tooltipWrites, tooltipWrites);
+  handlers['aiomne:setPause'](null, true);
+  app.locale = 'zh_HK';
+  await poll();
+  assert.equal(tray.menu[0].label, '開啟 AIOmne');
+  assert.match(tray.menu[4].label, /繼續/);
+  assert.match(tray.tooltip, /已暫停/);
+  assert.equal(sent.filter(event => event === 'aiomne:languageChanged').length, 1);
+  for (const [input, expected] of [['zh-MO', 'zh-TW'], ['zh-Hant-US', 'zh-TW'], ['zh-TW', 'zh-TW'],
+    ['zh-Hans-HK', 'zh-CN'], ['zh', 'zh-CN'], ['ja-JP', 'en']]) {
+    app.locale = input;
+    assert.equal(handlers['aiomne:getLanguage']().locale, expected);
+  }
+  app.getPreferredSystemLanguages = () => { throw Error('OS lookup failed'); };
+  app.getLocale = () => 'zh-Hant';
+  assert.equal(handlers['aiomne:getLanguage']().locale, 'zh-TW');
+});
+
+test('explicit language survives restart, can return to system, and never edits Agent settings', async () => {
+  const files = new Map([[preferencePath, 'unsupported\n']]);
+  const { handlers, trays } = await start('darwin', { locale: 'zh-MO', files });
+  assert.equal(handlers['aiomne:getLanguage']().preference, 'system');
+  assert.throws(() => handlers['aiomne:setLanguage'](null, 'fr'), /Invalid display language/);
+  assert.equal(files.get(preferencePath), 'unsupported\n');
+  assert.deepEqual({ ...handlers['aiomne:setLanguage'](null, 'en') }, { preference: 'en', locale: 'en' });
+  assert.equal(trays[0].menu[0].label, 'Open AIOmne');
+  assert.match(trays[0].tooltip, /agent connected/);
+  assert.deepEqual([...files], [[preferencePath, 'en\n']]);
+  const next = await start('darwin', { args: ['--tray'], locale: 'zh-CN', files });
+  assert.equal(next.trays[0].menu[0].label, 'Open AIOmne');
+  next.app.locale = 'zh-Hant';
+  await next.poll();
+  assert.equal(next.handlers['aiomne:getLanguage']().locale, 'en');
+  assert.deepEqual({ ...next.handlers['aiomne:setLanguage'](null, 'system') }, { preference: 'system', locale: 'zh-TW' });
+  assert.deepEqual([...files], [[preferencePath, 'system\n']]);
+  const locked = await start('win32', { files, readOnly: true });
+  assert.throws(() => locked.handlers['aiomne:setLanguage'](null, 'zh-CN'), /read-only preference/);
+  assert.equal(locked.trays[0].menu[0].label, 'Open AIOmne');
+  assert.equal(files.get(preferencePath), 'system\n');
+});
+
+test('sandbox preload exposes only language methods and relays the browser event', async () => {
+  const callbacks = {}, events = [];
+  let api;
+  const electron = {
+    ipcRenderer: {
+      on: (name, callback) => { callbacks[name] = callback; },
+      invoke: async (...args) => args,
+    },
+    contextBridge: { exposeInMainWorld: (_key, value) => { api = value; } },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(dist, 'preload.js'), 'utf8'), {
+    require: () => electron, window: { dispatchEvent: event => events.push(event.type) }, Event,
+  });
+  assert.deepEqual(await api.getLanguage(), ['aiomne:getLanguage']);
+  assert.deepEqual(await api.setLanguage('zh-TW'), ['aiomne:setLanguage', 'zh-TW']);
+  callbacks['aiomne:languageChanged']();
+  assert.deepEqual(events, ['languagechange']);
+});
 
 test('Windows manual launch, hide on close, reopen, background login arguments', async () => {
   const { app, windows, trays, handlers } = await start('win32');

@@ -21,6 +21,7 @@ import {
 } from '@aiomne/protocol';
 import { AgentError, toFleetError } from './errors.js';
 import { DEFAULT_HUB, isAgentMode, loadStoredConfig, resolveIdentity, saveStoredConfig } from './config.js';
+import { buildConnectionCode } from './connection-code.js';
 import { LogBus } from './logbus.js';
 import { MetricsSampler } from './metrics.js';
 import { startMacMenu } from './tray.js';
@@ -226,7 +227,7 @@ let updatingEncryption = false;
 const inflight = new Map<string, AbortController>();
 
 function hubUrl(): string {
-  return `${cfg.hub.replace(/^http/, 'ws').replace(/\/$/, '')}/ws`;
+  return `${cfg.hub.replace(/^http/i, 'ws').replace(/\/+$/, '')}/ws`;
 }
 
 function scheduleConnect(delayMs: number): void {
@@ -255,8 +256,8 @@ async function connect(): Promise<void> {
   let sock: WebSocket;
   try {
     sock = new WebSocket(hubUrl());
-  } catch (e) {
-    console.error(`[agent] cannot create websocket for ${cfg.hub}: ${(e as Error).message}`);
+  } catch {
+    console.error('[agent] cannot create websocket for configured hub');
     scheduleConnect(backoff);
     backoff = Math.min(backoff * 2, 15_000);
     return;
@@ -271,11 +272,9 @@ async function connect(): Promise<void> {
 
   sock.on('open', () => {
     if (sock !== ws) return;
-    backoff = 500;
-    connected = true;
+    // The TCP/WebSocket handshake does not authenticate the room or token.
     const hello: ClientFrame = { type: 'hello', role: 'agent', room: cfg.room, token: cfg.token, agent: info };
     sock.send(JSON.stringify(hello));
-    console.log(`[agent] connected to ${cfg.hub} as ${cfg.name} (${cfg.id.slice(0, 8)}) mode=${mode} room=${cfg.room}`);
   });
 
   sock.on('message', (raw) => {
@@ -335,6 +334,7 @@ async function onMessage(sock: WebSocket, raw: WebSocket.RawData): Promise<void>
   }
   switch (frame.type) {
     case 'hello_ok':
+      backoff = 500;
       connected = true;
       peers = frame.peers ?? [];
       console.log(`[agent] joined room "${cfg.room}" (protocol v${frame.protocolVersion})`);
@@ -452,6 +452,10 @@ async function executeCmd(sock: WebSocket, cmd: CmdFrame): Promise<void> {
 
 /* ------------------------------------------------------- local control API */
 
+function hubReady(): boolean {
+  return connected && !updatingEncryption && !shuttingDown && ws?.readyState === WebSocket.OPEN;
+}
+
 function currentConfig(): LocalConfig {
   return {
     id: cfg.id,
@@ -475,14 +479,30 @@ const localRuntime: LocalApiRuntime = {
     mode,
     hub: cfg.hub,
     room: cfg.room,
-    connected,
+    connected: hubReady(),
     peers,
     caps,
   }),
 
   config: currentConfig,
+  connectionCode: () => hubReady() ? buildConnectionCode(cfg) : null,
 
   applyConfig: async (patch): Promise<LocalConfig> => {
+    // Derive the new key first. Only publish the updated configuration and
+    // invalidate the previous socket together, with no await between them.
+    if (updatingEncryption) throw new AgentError('BUSY', 'Connection settings are changing', true);
+    if (patch.e2e !== undefined) {
+      updatingEncryption = true;
+      try {
+        await initE2e(patch.e2e || undefined);
+      } finally {
+        updatingEncryption = false;
+      }
+      cfg.e2e = patch.e2e || undefined;
+      if (cfg.e2e) caps.e2e = 1;
+      else delete caps.e2e;
+      console.log(`[agent] end-to-end encryption ${cfg.e2e ? 'enabled' : 'disabled'} (local control API)`);
+    }
     if (patch.hub !== undefined) cfg.hub = patch.hub;
     // The token is write-only: ignore placeholders echoed back from GET /config.
     if (patch.token !== undefined && !isMaskedToken(patch.token)) cfg.token = patch.token;
@@ -499,24 +519,13 @@ const localRuntime: LocalApiRuntime = {
       mode = patch.mode;
       info.mode = patch.mode;
     }
-    if (patch.e2e !== undefined) {
-      cfg.e2e = patch.e2e || undefined;
-      updatingEncryption = true;
-      try {
-        await initE2e(cfg.e2e);
-      } finally {
-        updatingEncryption = false;
-      }
-      if (cfg.e2e) caps.e2e = 1;
-      else delete caps.e2e;
-      console.log(`[agent] end-to-end encryption ${cfg.e2e ? 'enabled' : 'disabled'} (local control API)`);
-    }
     saveStoredConfig({ hub: cfg.hub, token: cfg.token, room: cfg.room, name: cfg.name, tags: cfg.tags, mode, e2e: cfg.e2e });
     reconnectNow('config changed via local control API');
     return currentConfig();
   },
 
   setMode: async (next): Promise<void> => {
+    if (updatingEncryption) throw new AgentError('BUSY', 'Connection settings are changing', true);
     if (!isAgentMode(next)) throw new AgentError('BAD_REQUEST', 'mode must be plan|edit|bypass');
     if (mode === next) return;
     mode = next;
@@ -585,7 +594,12 @@ console.log(`[agent] aiomne-agent ${VERSION} starting (id ${cfg.id.slice(0, 8)})
 
 async function bootstrap(): Promise<void> {
   if (cfg.e2e) {
-    await initE2e(cfg.e2e);
+    updatingEncryption = true;
+    try {
+      await initE2e(cfg.e2e);
+    } finally {
+      updatingEncryption = false;
+    }
     caps.e2e = 1;
     console.log('[agent] end-to-end encryption enabled — the hub only sees ciphertext');
   }

@@ -204,13 +204,13 @@ function resolveElectronBuilder() {
 
 function verifyDist() {
   const required = ['main.js', 'preload.js', 'agentClient.js', 'shared.js', 'tray.png',
-    'trayTemplate.png', 'trayTemplate@2x.png', 'renderer/index.html', 'renderer/renderer.js', 'renderer/style.css'];
+    'trayTemplate.png', 'trayTemplate@2x.png', 'renderer/index.html', 'renderer/i18n.js', 'renderer/renderer.js', 'renderer/style.css'];
   const missing = required.filter((rel) => !fs.existsSync(path.join(distDir, rel)));
   if (missing.length > 0) {
     console.error(`[build] dist is incomplete, missing: ${missing.join(', ')}`);
     process.exit(1);
   }
-  console.log('[build] dist verified   -> main.js, preload.js, shared.js, agentClient.js, tray.png, renderer/{index.html,renderer.js,style.css}');
+  console.log('[build] dist verified   -> main.js, preload.js, shared.js, agentClient.js, tray.png, renderer/{index.html,i18n.js,renderer.js,style.css}');
 }
 
 function printPackagingNotes() {

@@ -549,6 +549,38 @@ code,
   font-size: 11.5px;
 }
 
+.panel--language {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.panel--language .panel-head {
+  margin: 0;
+}
+
+.panel--language select {
+  min-width: 170px;
+  font: inherit;
+  font-size: 13px;
+  color-scheme: dark;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+.panel--language select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#language-note[data-kind="bad"] {
+  color: var(--bad);
+}
+
 .panel-head--row {
   display: flex;
   align-items: flex-start;
@@ -694,6 +726,26 @@ input::placeholder {
 }
 
 /* --------------------------------------------------- connection code / e2e */
+
+.panel--connect .panel-head {
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.panel--connect .btn {
+  flex: none;
+}
+
+.connect-label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.panel--connect .inline-status:empty {
+  display: none;
+}
 
 .connect-row {
   display: flex;

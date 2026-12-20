@@ -4,7 +4,13 @@
   "version": "0.1.0",
   "identifier": "dev.aiomne.desktop",
   "build": {
-    "frontendDist": "../renderer",
+    "frontendDist": [
+      "../renderer/index.html",
+      "../renderer/tauri-bridge.js",
+      "../../desktop/src/renderer/style.css",
+      "../../desktop/src/renderer/i18n.js",
+      "../../desktop/src/renderer/renderer.js"
+    ],
     "beforeBuildCommand": "node scripts/build-agent.cjs"
   },
   "app": {

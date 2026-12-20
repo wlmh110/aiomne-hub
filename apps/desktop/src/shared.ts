@@ -19,6 +19,13 @@ export function isAgentMode(value: unknown): value is AgentMode {
   return value === 'plan' || value === 'edit' || value === 'bypass';
 }
 
+export type DesktopLocale = 'en' | 'zh-CN' | 'zh-TW';
+export type LanguagePreference = 'system' | DesktopLocale;
+export interface DesktopLanguage {
+  preference: LanguagePreference;
+  locale: DesktopLocale;
+}
+
 /**
  * `GET /status` of the agent's localhost control API
  * (`docs/PROTOCOL.md` §6), plus tolerant defaults so a slightly different
@@ -150,6 +157,9 @@ export type SetPauseResult = ApiResult<{ paused: boolean }>;
 export type SetAutostartResult = ApiResult<AutostartState>;
 /** Copy a value (e.g. the E2E secret) to the OS clipboard from the main process. */
 export type CopyTextResult = ApiResult<{ bytes: number }>;
+export type CopyConnectionCodeResult =
+  | { ok: true }
+  | { ok: false; error: { kind: 'offline' | 'unsupported' | 'clipboard' | 'unavailable' } };
 
 /**
  * The complete, deliberately narrow surface exposed on `window.aiomne` by
@@ -157,6 +167,8 @@ export type CopyTextResult = ApiResult<{ bytes: number }>;
  * renderer.
  */
 export interface AIOmneApi {
+  getLanguage(): Promise<DesktopLanguage>;
+  setLanguage(preference: LanguagePreference): Promise<DesktopLanguage>;
   getState(): Promise<GetStateResult>;
   getStatus(): Promise<GetStatusResult>;
   getConfig(): Promise<GetConfigResult>;
@@ -170,6 +182,8 @@ export interface AIOmneApi {
   getAutostart(): Promise<SetAutostartResult>;
   /** Write text to the OS clipboard (main process, works while the window is focused). */
   copyText(text: string): Promise<CopyTextResult>;
+  /** Copy directly from the authenticated local Agent without returning credentials. */
+  copyConnectionCode(): Promise<CopyConnectionCodeResult>;
   /** Subscribe to main-process state pushes; returns an unsubscribe function. */
   onState(cb: (state: LocalState) => void): () => void;
 }

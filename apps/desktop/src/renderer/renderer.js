@@ -18,13 +18,22 @@
     return document.getElementById(id);
   }
 
-  function pad2(n) {
-    return n < 10 ? '0' + n : String(n);
-  }
+  var i18n = window.aiomneI18n;
+  var t = i18n.t;
+  var bind = i18n.bind;
+  var fmtClock = i18n.time;
 
-  function fmtClock(ts) {
-    var d = new Date(ts);
-    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  function explain(error) {
+    return function () {
+      var detail = error && error.message || '';
+      var kind = error && error.kind || '';
+      if (/token|unauthorized/i.test(kind)) return t('authError');
+      if (/timeout|timed out/i.test(kind + ' ' + detail)) return t('timeout');
+      if (/not_running|not_installed|ECONNREFUSED/i.test(kind + ' ' + detail)) return t('agentOffline');
+      if (/hub.*(URL|ws:)/i.test(detail)) return t('invalidHub');
+      if (kind === 'invalid') return t('invalid');
+      return detail || t('unknownError');
+    };
   }
 
   function fmtPct(value) {
@@ -44,9 +53,9 @@
     var d = Math.floor(s / 86400);
     var h = Math.floor((s % 86400) / 3600);
     var m = Math.floor((s % 3600) / 60);
-    if (d > 0) return d + 'd ' + h + 'h';
-    if (h > 0) return h + 'h ' + m + 'm';
-    return m + 'm ' + (s % 60) + 's';
+    if (d > 0) return t('daysHours', d, h);
+    if (h > 0) return t('hoursMinutes', h, m);
+    return t('minutesSeconds', m, s % 60);
   }
 
   function fmtBps(v) {
@@ -122,7 +131,7 @@
       ctx.font = '11px "Cascadia Code", Consolas, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('no samples yet', cssW / 2, cssH / 2);
+      ctx.fillText(t('noSamples'), cssW / 2, cssH / 2);
       return;
     }
 
@@ -200,25 +209,14 @@
   var e2eSupported = false;
   var e2eBusy = false;
   var applyingCode = false;
+  var copyingCode = false;
+  var copyResult = '';
   var E2E_MIN_LENGTH = 8;
   var E2E_MAX_LENGTH = 512;
 
   var MODE_CONFIRM = {
-    edit: {
-      title: 'Enable edit mode?',
-      body:
-        'Edit mode lets remote UIs run commands, write and delete files, and control processes on this machine. ' +
-        'Only enable it if you trust every UI client that knows the hub token and room. ' +
-        'The mode is local-only and resets to your startup default when the agent restarts.',
-      label: 'Enable edit',
-    },
-    bypass: {
-      title: 'Enable bypass mode?',
-      body:
-        'Bypass mode removes every write guard: any UI client in this room can run arbitrary commands on this machine ' +
-        'without further confirmation. Use it only on a machine you exclusively control, and switch back to plan when done.',
-      label: 'Enable bypass',
-    },
+    edit: { title: 'confirmEdit', body: 'editWarning', label: 'enableEdit' },
+    bypass: { title: 'confirmBypass', body: 'bypassWarning', label: 'enableBypass' },
   };
 
   function phaseLabel(state) {
@@ -230,10 +228,8 @@
   }
 
   function modeBlurb(mode) {
-    if (mode === 'plan') return 'plan (read-only)';
-    if (mode === 'edit') return 'edit (write ops)';
-    if (mode === 'bypass') return 'bypass (unrestricted)';
-    return '—';
+    var labels = { plan: 'readOnly', edit: 'allowWrite', bypass: 'unrestricted' };
+    return labels[mode] ? t(mode) + ' (' + t(labels[mode]) + ')' : '—';
   }
 
   /* ------------------------------------------------------------- banners */
@@ -266,86 +262,43 @@
   function offlineBody(state) {
     var port = state && state.port ? state.port : 8791;
     var tokenFile = state && state.tokenFile ? escapeHtml(state.tokenFile) : '~/.aiomne/local-token.json';
-    if (state && state.phase === 'not_installed') {
-      return (
-        'The agent\'s loopback control API is expected on <code>127.0.0.1:' +
-        port +
-        '</code>, but the token file <code>' +
-        tokenFile +
-        '</code> does not exist. Start the agent on this machine with <code>npm run dev:agent</code> ' +
-        '(repo root); it writes the token file on first start. The desktop shell works offline, but settings need the agent.'
-      );
-    }
-    if (state && state.phase === 'not_running') {
-      return (
-        'Nothing answers on <code>127.0.0.1:' +
-        port +
-        '</code>. Start the local agent with <code>npm run dev:agent</code> (repo root) and reopen this page. ' +
-        'Overview and most settings stay disabled until it is reachable.'
-      );
-    }
-    if (state && state.phase === 'unauthorized') {
-      return (
-        'The agent rejected the token from <code>' +
-        tokenFile +
-        '</code>. Restart the agent so it re-issues the token file, then press Reload.'
-      );
-    }
-    return 'Unexpected control API error: ' + escapeHtml((state && state.error) || 'unknown error');
+    if (state && state.phase === 'not_installed') return t('missingToken', escapeHtml(port), tokenFile);
+    if (state && state.phase === 'not_running') return t('noAgent', escapeHtml(port));
+    if (state && state.phase === 'unauthorized') return t('rejected', tokenFile);
+    return t('controlError', escapeHtml((state && state.error) || t('unknownError')));
   }
 
   function renderBanners(state) {
-    var action = null;
-    if (state && state.paused) {
-      setBanner(
-        'overview-banner',
-        'warn',
-        'Reporting paused locally',
-        'The desktop client stopped polling the local API. This is a client-side pause only: the agent keeps talking to the hub. ' +
-          'Resume from here or from the tray menu.',
-        {
-          label: 'Resume',
-          onClick: function () {
-            setPaused(false);
-          },
-        },
-      );
-    } else if (state && state.phase === 'connected') {
+    if (state.paused) {
+      setBanner('overview-banner', 'warn', t('localPaused'), t('pauseBanner'), {
+        label: t('resume'), onClick: function () { setPaused(false); },
+      });
+      setBanner('settings-banner', 'warn', t('localPaused'), t('pauseSettings'));
+    } else if (state.phase === 'connected') {
       hideBanner('overview-banner');
-    } else if (state && state.phase === 'connecting') {
-      setBanner('overview-banner', 'info', 'Connecting to the local agent…', 'Reading <code>' + escapeHtml(state.tokenFile) + '</code> and probing the loopback API.');
-    } else {
-      setBanner('overview-banner', 'warn', state && state.phase === 'unauthorized' ? 'Local token rejected' : 'Local agent not running', offlineBody(state));
-    }
-
-    /* settings page gets the same alert minus the action button */
-    if (state && state.paused) {
-      setBanner('settings-banner', 'warn', 'Reporting paused locally', 'Saving still talks to the agent directly; resume from the tray or the Overview banner to keep live metrics.');
-    } else if (state && state.phase === 'connected') {
       hideBanner('settings-banner');
-    } else if (state && state.phase === 'connecting') {
-      setBanner('settings-banner', 'info', 'Connecting to the local agent…', 'Settings will load automatically once the loopback API answers.');
+    } else if (state.phase === 'connecting') {
+      setBanner('overview-banner', 'info', t('connectingLocal'), t('connectingBody', escapeHtml(state.tokenFile || '~/.aiomne/local-token.json')));
+      setBanner('settings-banner', 'info', t('connectingLocal'), t('connectingSettings'));
     } else {
-      var b = $('settings-banner');
-      if (b) {
-        setBanner('settings-banner', 'warn', 'Editing needs the local agent', offlineBody(state));
-        var actionNode = b.querySelector('#banner-action');
-        if (actionNode) actionNode.hidden = true;
-      }
+      setBanner('overview-banner', 'warn', t(state.phase === 'unauthorized' ? 'localRejected' : 'localStopped'), offlineBody(state));
+      setBanner('settings-banner', 'warn', t('needAgent'), offlineBody(state));
     }
-    void action;
   }
 
   /* ---------------------------------------------------------- state render */
 
-  function applyState(state) {
+  function applyState(state, repaintOnly) {
     if (!state || typeof state !== 'object') return;
+    if (state.status?.hub !== latestState?.status?.hub || state.status?.room !== latestState?.status?.room ||
+        !state.status?.connected || state.paused) copyResult = '';
     latestState = state;
+    renderCodeCopy();
 
     var pill = $('conn-pill');
     var label = phaseLabel(state);
     if (pill) pill.dataset.phase = label;
-    setText('conn-label', label);
+    setText('conn-label', t(label));
 
     renderBanners(state);
 
@@ -355,22 +308,22 @@
     setText('mode-text', status ? modeBlurb(status.mode) : '—');
     setText('hub-url', status && status.hub ? status.hub : '—');
     setText('hub-room', status && status.room ? status.room : '—');
-    setText('local-api', state.port ? '127.0.0.1:' + state.port : state.phase === 'not_installed' ? 'not available' : '—');
+    setText('local-api', state.port ? '127.0.0.1:' + state.port : state.phase === 'not_installed' ? t('unavailable') : '—');
 
     var badge = $('mode-badge');
     if (badge) {
       badge.dataset.mode = status ? status.mode : 'unknown';
-      badge.textContent = status ? status.mode : 'unknown';
+      badge.textContent = t(badge.dataset.mode);
     }
 
     var hubPill = $('hub-pill');
     if (hubPill) {
       if (status) {
         hubPill.dataset.state = status.connected ? 'online' : 'offline';
-        hubPill.textContent = status.connected ? 'hub online' : 'hub offline';
+        hubPill.textContent = t(status.connected ? 'hubOnline' : 'hubOffline');
       } else {
         hubPill.dataset.state = 'unknown';
-        hubPill.textContent = 'unknown';
+        hubPill.textContent = t('unknown');
       }
     }
 
@@ -380,24 +333,27 @@
     var autoBox = $('f-autostart');
     if (autoBox) {
       if (document.activeElement !== autoBox) autoBox.checked = Boolean(state.autostart && state.autostart.enabled);
-      autoBox.disabled = !state.autostart || !state.autostart.supported;
+      autoBox.disabled = !state.autostart || state.autostart.supported === false;
     }
     var autoNote = $('autostart-note');
     if (autoNote) {
-      autoNote.textContent = state.autostart && state.autostart.detail ? state.autostart.detail : 'launch AIOmne when you sign in';
+      autoNote.textContent = t(autoBox && autoBox.disabled
+        ? (/source mode/i.test(state.autostart?.detail || '') ? 'sourceLogin' : 'unavailableLogin') : 'signedIn');
     }
 
     var pausedBox = $('f-paused');
     if (pausedBox && document.activeElement !== pausedBox) pausedBox.checked = Boolean(state.paused);
 
     setText('meta-token-file', state.tokenFile || '—');
-    setText('meta-local-api', state.port ? '127.0.0.1:' + state.port : 'unknown (agent offline)');
-    setText('meta-app', 'AIOmne ' + (state.appVersion || '?'));
-    setText('meta-runtime', 'electron ' + (state.electronVersion || '?') + ' / node ' + (state.nodeVersion || '?'));
-    setText('meta-platform', (state.platform || '?') + ' ' + (state.arch || ''));
+    setText('meta-local-api', state.port ? '127.0.0.1:' + state.port : t('agentOffline'));
+    var version = state.appVersion || state.versions?.app || '';
+    setText('meta-app', 'AIOmne ' + version);
+    setText('meta-runtime', window.__TAURI__ ? 'Tauri' : 'Electron ' + (state.electronVersion || '?') + ' / Node.js ' + (state.nodeVersion || '?'));
+    setText('meta-platform', (state.platform || navigator.platform || '—') + ' ' + (state.arch || ''));
 
-    setText('status-left', 'local agent: ' + (state.port ? '127.0.0.1:' + state.port : 'unknown') + ' · ' + phaseLabel(state));
-    setText('status-right', 'AIOmne ' + (state.appVersion || ''));
+    setText('status-left', t('localAgent') + ' · ' + (state.port ? '127.0.0.1:' + state.port : t('unknown')) + ' · ' + t(label));
+    setText('status-right', 'AIOmne ' + version);
+    if (repaintOnly) return;
 
     if (state.phase === 'connected' && !status) {
       /* keep the mode button state in sync once the agent answers */
@@ -409,12 +365,8 @@
     }
   }
 
-  function setFormStatus(text, kind) {
-    var node = $('form-status');
-    if (!node) return;
-    node.textContent = text || '';
-    if (kind) node.dataset.kind = kind;
-    else delete node.dataset.kind;
+  function setFormStatus(key, kind, ...args) {
+    setInlineStatus('form-status', key, kind, ...args);
   }
 
   /* -------------------------------------------------------- config loading */
@@ -432,10 +384,10 @@
   /* --------------------------------------------------- E2E / connect helpers */
 
   /** Inline status line under a field (empty text clears it). */
-  function setInlineStatus(id, text, kind) {
+  function setInlineStatus(id, key, kind, ...args) {
     var node = $(id);
     if (!node) return;
-    node.textContent = text || '';
+    bind(node, key, ...args);
     if (kind) node.dataset.kind = kind;
     else delete node.dataset.kind;
   }
@@ -455,13 +407,14 @@
     if (input) input.type = visible ? 'text' : 'password';
     var btn = $('e2e-show-btn');
     if (btn) {
-      btn.textContent = visible ? 'Hide' : 'Show';
+      bind(btn, visible ? 'hide' : 'show');
       btn.setAttribute('aria-pressed', visible ? 'true' : 'false');
     }
   }
 
   function setE2eBusy(busy) {
     e2eBusy = Boolean(busy);
+    renderCodeCopy();
     var ids = ['e2e-generate-btn', 'e2e-copy-btn', 'e2e-show-btn'];
     for (var i = 0; i < ids.length; i++) {
       var node = $(ids[i]);
@@ -471,10 +424,11 @@
 
   function setApplyBusy(busy) {
     applyingCode = Boolean(busy);
+    renderCodeCopy();
     var btn = $('apply-code-btn');
     if (btn) {
       btn.disabled = applyingCode;
-      btn.textContent = applyingCode ? 'Applying…' : 'Apply';
+      bind(btn, applyingCode ? 'applying' : 'apply');
     }
   }
 
@@ -498,20 +452,29 @@
     }
   }
 
+  // IPC may reject instead of returning an error object (notably on Tauri).
+  async function agentRequest(method, ...args) {
+    try {
+      return await api[method](...args);
+    } catch (error) {
+      return { ok: false, error: typeof error === 'string' ? { message: error } : error };
+    }
+  }
+
   async function loadConfigForm(force) {
     if (!api) return;
     if (settingsDirty && !force) return;
     if (!latestState || latestState.phase !== 'connected') {
-      setFormStatus('agent not reachable — reconnect to load settings', 'warn');
+      setFormStatus('needConnection', 'warn');
       return;
     }
-    var res = await api.getConfig();
+    var res = await agentRequest('getConfig');
     if (!res || !res.ok) {
-      setFormStatus('cannot load config: ' + (res && res.error ? res.error.message : 'unknown error'), 'bad');
+      setFormStatus('loadFailed', 'bad', explain(res?.error));
       return;
     }
     var cfg = res.config;
-    if (!cfg) return;
+    if (!cfg || (settingsDirty && !force)) return;
     setInputValue('f-hub', cfg.hub || '');
     setInputValue('f-room', cfg.room || '');
     setInputValue('f-name', cfg.name || '');
@@ -525,26 +488,26 @@
     setE2eVisible(false);
     markInvalid('f-e2e', false);
     if (!e2eSupported) {
-      setInlineStatus('e2e-status', 'this agent build does not expose the E2E secret yet — update and restart the local agent', 'warn');
+      setInlineStatus('e2e-status', 'e2eUpgrade', 'warn');
     } else if (!cfg.e2e) {
-      setInlineStatus('e2e-status', 'no E2E secret saved — generate one, paste one, or leave empty to keep E2E disabled', '');
+      setInlineStatus('e2e-status', 'e2eNone', '');
     } else {
-      setInlineStatus('e2e-status', 'current secret loaded from the local agent (masked — press Show to reveal)', 'ok');
+      setInlineStatus('e2e-status', 'e2eLoaded', 'ok');
     }
     selectedMode = cfg.mode || 'plan';
     lastKnownMode = selectedMode;
     renderModePicker();
     settingsDirty = false;
     configLoaded = true;
-    setFormStatus('loaded from the local agent', 'ok');
+    setFormStatus('loaded', 'ok');
   }
 
   /* --------------------------------------------------------------- actions */
 
-  function showToast(message, kind) {
+  function showToast(key, kind, ...args) {
     var toast = $('toast');
     if (!toast) return;
-    toast.textContent = message;
+    bind(toast, key, ...args);
     toast.dataset.kind = kind || 'ok';
     toast.hidden = false;
     if (toastTimer) clearTimeout(toastTimer);
@@ -556,21 +519,16 @@
   function openModal(options) {
     var modal = $('modal');
     if (!modal) return Promise.resolve(false);
-    setText('modal-title', options.title || 'Confirm');
+    bind($('modal-title'), options.title || 'confirm');
     var body = $('modal-body');
-    if (body) body.innerHTML = options.body || '';
+    bind(body, options.body);
     var confirmBtn = $('modal-confirm');
     if (confirmBtn) {
-      confirmBtn.textContent = options.confirmLabel || 'Confirm';
+      bind(confirmBtn, options.confirmLabel || 'confirm');
       confirmBtn.classList.toggle('btn--danger', Boolean(options.danger));
       confirmBtn.classList.toggle('btn--primary', !options.danger);
     }
     modal.hidden = false;
-    if (!options.danger) {
-      /* non-destructive confirmation still needs to read clearly */
-      var cancel = $('modal-cancel');
-      if (cancel) cancel.textContent = 'Cancel';
-    }
     if (modalResolve) modalResolve(false);
     return new Promise(function (resolve) {
       modalResolve = function (value) {
@@ -588,32 +546,40 @@
   async function refreshState() {
     if (!api) return;
     var res = await api.getState();
-    if (res && res.ok && res.state) applyState(res.state);
+    if (res?.state && res.ok) applyState(res.state);
+    else if (res?.phase) applyState(res);
   }
 
   async function setPaused(paused) {
     if (!api) return;
-    var res = await api.setPause(Boolean(paused));
+    var res = await agentRequest('setPause', Boolean(paused));
     if (!res || !res.ok) {
-      showToast('Could not change pause state', 'bad');
+      showToast('pauseFailed', 'bad');
       return;
     }
     await refreshState();
-    showToast(res.paused ? 'Local reporting paused' : 'Local reporting resumed', 'warn');
+    showToast(res.paused ? 'localPaused' : 'localResumed', 'warn');
   }
 
   async function pollMetrics() {
     if (!api) return;
     var res = await api.getMetrics();
     if (!res) return;
+    latestMetrics = res;
+    renderMetrics(res, true);
+  }
+
+  var latestMetrics = null;
+
+  function renderMetrics(res, append) {
     if (res.ok === false) {
-      setText('cpu-note', 'agent offline');
-      setText('mem-note', 'agent offline');
+      setText('cpu-note', t('agentOffline'));
+      setText('mem-note', t('agentOffline'));
       return;
     }
     if (res.paused) {
-      setText('cpu-note', 'paused');
-      setText('mem-note', 'paused');
+      setText('cpu-note', t('paused'));
+      setText('mem-note', t('paused'));
       return;
     }
     var sample = res.sample;
@@ -621,13 +587,15 @@
 
     var cpu = clampPct(sample.cpu ? sample.cpu.usage : NaN);
     var mem = clampPct(sample.mem ? sample.mem.usage : NaN);
-    pushHistory(cpuHistory, cpu);
-    pushHistory(memHistory, mem);
+    if (append) {
+      pushHistory(cpuHistory, cpu);
+      pushHistory(memHistory, mem);
+    }
 
     setText('cpu-value', fmtPct(cpu));
     setText('mem-value', fmtPct(mem));
     var cores = sample.cpu && Array.isArray(sample.cpu.perCore) ? sample.cpu.perCore.length : 0;
-    setText('cpu-note', cores > 0 ? cores + ' cores' : 'overall usage');
+    setText('cpu-note', cores > 0 ? t('cores', cores) : t('totalUsage'));
     setText('mem-note', fmtGB(sample.mem && sample.mem.used) + ' / ' + fmtGB(sample.mem && sample.mem.total));
     setText('agent-uptime', fmtUptime(sample.uptimeSec));
     var net = sample.net || {};
@@ -641,7 +609,7 @@
     var view = $('log-view');
     if (!view) return;
     if (logsCache.length === 0) {
-      view.textContent = '(no client events yet — start the local agent, or use the app and watch state transitions show up here)';
+      view.textContent = t('noLogs');
       return;
     }
     var fragment = document.createDocumentFragment();
@@ -671,7 +639,7 @@
     if (!list) return;
     var recent = logsCache.slice(-6).reverse();
     if (recent.length === 0) {
-      list.innerHTML = '<li class="muted">no events yet</li>';
+      list.innerHTML = '<li class="muted">' + t('noEvents') + '</li>';
       return;
     }
     var fragment = document.createDocumentFragment();
@@ -718,7 +686,7 @@
   function onFieldInput() {
     settingsDirty = true;
     configLoaded = false;
-    setFormStatus('unsaved changes');
+    setFormStatus('unsaved');
   }
 
   async function requestMode(mode) {
@@ -727,7 +695,7 @@
       selectedMode = mode;
       renderModePicker();
       onFieldInput();
-      setFormStatus('save to apply plan mode');
+      setFormStatus('saveMode', '', () => t('plan'));
       return;
     }
     var copy = MODE_CONFIRM[mode];
@@ -737,15 +705,15 @@
     selectedMode = mode;
     renderModePicker();
     onFieldInput();
-    setFormStatus('save to apply ' + mode + ' mode');
+    setFormStatus('saveMode', '', () => t(mode));
   }
 
   async function onSave(event) {
     if (event) event.preventDefault();
     if (!api || saving) return;
     if (!latestState || latestState.phase !== 'connected') {
-      setFormStatus('agent not reachable — cannot save', 'bad');
-      showToast('Local agent is not reachable', 'bad');
+      setFormStatus('offlineSave', 'bad');
+      showToast('agentOffline', 'bad');
       return;
     }
     /* Validate the E2E field before anything is sent: the agent rejects
@@ -756,16 +724,16 @@
       if (e2eValue.length > 0 && e2eValue.length < E2E_MIN_LENGTH) {
         markInvalid('f-e2e', true);
         setE2eVisible(true);
-        setInlineStatus('e2e-status', 'E2E secret must be at least ' + E2E_MIN_LENGTH + ' characters — or clear the field to disable E2E', 'bad');
-        setFormStatus('E2E secret is too short — nothing was saved', 'bad');
+        setInlineStatus('e2e-status', 'e2eMinimum', 'bad', E2E_MIN_LENGTH);
+        setFormStatus('shortKey', 'bad');
         var e2eNode = $('f-e2e');
         if (e2eNode) e2eNode.focus();
         return;
       }
       if (e2eValue.length > E2E_MAX_LENGTH) {
         markInvalid('f-e2e', true);
-        setInlineStatus('e2e-status', 'E2E secret is unreasonably long (max ' + E2E_MAX_LENGTH + ' characters)', 'bad');
-        setFormStatus('E2E secret is too long — nothing was saved', 'bad');
+        setInlineStatus('e2e-status', 'e2eMaximum', 'bad', E2E_MAX_LENGTH);
+        setFormStatus('longKey', 'bad');
         return;
       }
     }
@@ -788,15 +756,17 @@
     if (e2eDirty) cfg.e2e = e2eValue;
 
     saving = true;
+    renderCodeCopy();
     var saveBtn = $('save-btn');
     if (saveBtn) saveBtn.disabled = true;
-    setFormStatus('saving…', 'warn');
-    var res = await api.saveConfig(cfg);
+    setFormStatus('saving', 'warn');
+    var res = await agentRequest('saveConfig', cfg);
     saving = false;
+    renderCodeCopy();
     if (!res || !res.ok) {
-      var message = res && res.error ? res.error.message : 'unknown error';
-      setFormStatus('save failed: ' + message, 'bad');
-      showToast('Save failed: ' + message, 'bad');
+      var message = explain(res?.error);
+      setFormStatus('saveFailed', 'bad', message);
+      showToast('saveFailed', 'bad', message);
       if (saveBtn) saveBtn.disabled = false;
       return;
     }
@@ -805,9 +775,9 @@
     e2eDirty = false;
     markInvalid('f-e2e', false);
     configLoaded = false;
-    var applied = res.modeApplied ? ' and mode set to ' + selectedMode : '';
-    setFormStatus('saved' + applied + ' — agent reconnecting', 'ok');
-    showToast('Settings saved' + applied, 'ok');
+    setFormStatus('reconnecting', 'ok');
+    var savedMode = selectedMode;
+    showToast(res.modeApplied ? 'savedMode' : 'saved', 'ok', () => t(savedMode));
     await refreshState();
     await loadConfigForm(true);
   }
@@ -823,41 +793,41 @@
     if (!api || e2eBusy) return;
     var value = inputValue('f-e2e');
     if (!value) {
-      setInlineStatus('e2e-status', 'nothing to copy — no E2E secret is set', 'warn');
+      setInlineStatus('e2e-status', 'nothingToCopy', 'warn');
       return;
     }
-    var res = await api.copyText(value);
+    var res = await agentRequest('copyText', value);
     if (!res || !res.ok) {
-      var message = res && res.error ? res.error.message : 'unknown error';
-      setInlineStatus('e2e-status', 'copy failed: ' + message, 'bad');
-      showToast('Could not copy the E2E secret: ' + message, 'bad');
+      var message = explain(res?.error);
+      setInlineStatus('e2e-status', 'copyFailed', 'bad', message);
+      showToast('copyFailed', 'bad', message);
       return;
     }
-    setInlineStatus('e2e-status', 'E2E secret copied to the clipboard', 'ok');
-    showToast('E2E secret copied', 'ok');
+    setInlineStatus('e2e-status', 'copied', 'ok');
+    showToast('copied', 'ok');
   }
 
   async function onGenerateE2e() {
     if (!api || e2eBusy) return;
     if (!agentConnected()) {
-      setInlineStatus('e2e-status', 'the local agent is not reachable — cannot generate a secret', 'bad');
-      showToast('Local agent is not reachable', 'bad');
+      setInlineStatus('e2e-status', 'offlineKey', 'bad');
+      showToast('agentOffline', 'bad');
       return;
     }
     setE2eBusy(true);
-    setInlineStatus('e2e-status', 'generating a new E2E secret…', 'warn');
-    var res = await api.saveConfig({ generateE2e: true });
+    setInlineStatus('e2e-status', 'generating', 'warn');
+    var res = await agentRequest('saveConfig', { generateE2e: true });
     setE2eBusy(false);
     if (!res || !res.ok) {
-      var message = res && res.error ? res.error.message : 'unknown error';
-      setInlineStatus('e2e-status', 'generate failed: ' + message, 'bad');
-      showToast('E2E secret generation failed: ' + message, 'bad');
+      var message = explain(res?.error);
+      setInlineStatus('e2e-status', 'generateFailed', 'bad', message);
+      showToast('generateFailed', 'bad', message);
       return;
     }
     var generated = res.config && typeof res.config.e2e === 'string' ? res.config.e2e : '';
     if (!generated) {
-      setInlineStatus('e2e-status', 'the agent returned no secret — its build may predate E2E generation; update and restart it', 'bad');
-      showToast('E2E generation failed (agent returned no secret)', 'bad');
+      setInlineStatus('e2e-status', 'missingKey', 'bad');
+      showToast('missingKey', 'bad');
       return;
     }
     setInputValue('f-e2e', generated);
@@ -866,50 +836,79 @@
     markInvalid('f-e2e', false);
     setE2eVisible(false);
     configLoaded = true;
-    setInlineStatus('e2e-status', 'E2E secret regenerated (' + generated.length + ' chars) and saved on the agent — copy it into every UI that manages this machine', 'ok');
-    setFormStatus('E2E secret regenerated — other unsaved changes are kept', 'ok');
-    showToast('E2E secret regenerated', 'ok');
+    setInlineStatus('e2e-status', 'generatedKey', 'ok', generated.length);
+    setFormStatus('keptChanges', 'ok');
+    showToast('generated', 'ok');
     await refreshState();
   }
 
   /* -------------------------------------------------------- connection code */
 
+  function renderCodeCopy() {
+    var button = $('copy-code-btn');
+    if (!button) return;
+    var blocked = latestState?.paused ? 'copyCodePaused'
+      : !agentConnected() || !latestState.status?.connected ? 'copyCodeOffline'
+      : typeof api?.copyConnectionCode !== 'function' ? 'copyCodeUpgrade' : '';
+    if (applyingCode || saving || e2eBusy) copyResult = '';
+    button.disabled = Boolean(blocked || copyingCode || applyingCode || saving || e2eBusy);
+    button.textContent = t(copyingCode ? 'copyingCode' : 'copyCode');
+    var key = blocked || copyResult;
+    setInlineStatus('copy-code-status', key, blocked || !key ? '' : key === 'copiedCode' ? 'ok' : 'bad');
+  }
+
+  async function onCopyCode() {
+    if ($('copy-code-btn').disabled) return;
+    copyingCode = true;
+    copyResult = '';
+    renderCodeCopy();
+    // No arguments, form values or returned credentials cross this bridge.
+    var result = await agentRequest('copyConnectionCode');
+    copyingCode = false;
+    var kind = result?.error?.kind;
+    copyResult = result?.ok === true ? 'copiedCode'
+      : kind === 'unsupported' ? 'copyCodeUpgrade'
+      : kind === 'offline' ? 'copyCodeOffline'
+      : kind === 'clipboard' ? 'clipboardFailed' : 'copyCodeFailed';
+    renderCodeCopy();
+  }
+
   /**
    * Parse a connection code of the form
-   *   aiomne://<host>[:port]?room=<room>&token=<token>[&e2e=<secret>]
+   *   aiomne://<host>[:port][/prefix]?room=<room>&token=<token>[&e2e=<secret>]
    * and accept wss:// / ws:// URLs with the same query parameters.
    * Returns { hub, room, token, e2e } or throws an Error with a UI-ready reason.
    */
   function parseConnectionCode(text) {
     var raw = String(text || '').trim();
-    if (!raw) throw new Error('paste a connection code first');
+    if (!raw) throw new Error('codeEmpty');
     var url;
     try {
       url = new URL(raw);
     } catch (err) {
-      throw new Error('not a valid URL');
+      throw new Error('codeInvalid');
     }
     var scheme = String(url.protocol || '').toLowerCase();
     var hubScheme;
     if (scheme === 'aiomne:' || scheme === 'aideskhive:' || scheme === 'fleetkit:') hubScheme = 'wss';
     else if (scheme === 'wss:') hubScheme = 'wss';
     else if (scheme === 'ws:') hubScheme = 'ws';
-    else throw new Error('must start with aiomne:// (or legacy aideskhive:// / fleetkit://), wss:// or ws://');
-    if (url.username || url.password) throw new Error('must not embed credentials');
+    else throw new Error('codeScheme');
+    if (url.username || url.password) throw new Error('codeCredentials');
     var host = url.hostname;
-    if (!host) throw new Error('is missing the hub host');
-    if (url.pathname && url.pathname !== '/') throw new Error('must not contain a path');
+    if (!host) throw new Error('codeHost');
+    if (raw.includes('#')) throw new Error('codeFragment');
     var room = (url.searchParams.get('room') || '').trim();
     var token = (url.searchParams.get('token') || '').trim();
     var e2e = (url.searchParams.get('e2e') || '').trim();
-    if (!room) throw new Error('is missing the "room" parameter');
-    if (!token) throw new Error('is missing the "token" parameter');
+    if (!room) throw new Error('codeRoom');
+    if (!token) throw new Error('codeToken');
     if (e2e.length > 0 && e2e.length < E2E_MIN_LENGTH) {
-      throw new Error('contains an E2E secret shorter than ' + E2E_MIN_LENGTH + ' characters');
+      throw new Error('codeKey');
     }
-    if (e2e.length > E2E_MAX_LENGTH) throw new Error('contains an E2E secret longer than ' + E2E_MAX_LENGTH + ' characters');
+    if (e2e.length > E2E_MAX_LENGTH) throw new Error('codeKey');
     return {
-      hub: hubScheme + '://' + host + (url.port ? ':' + url.port : ''),
+      hub: hubScheme + '://' + url.host + url.pathname.replace(/\/+$/, ''),
       room: room,
       token: token,
       e2e: e2e,
@@ -917,12 +916,12 @@
   }
 
   async function onApplyCode() {
-    if (!api || applyingCode) return;
+    if (!api || applyingCode || copyingCode) return;
     var statusId = 'connect-code-status';
     if (!agentConnected()) {
       markInvalid('f-connect-code', false);
-      setInlineStatus(statusId, 'the local agent is not reachable — cannot apply the code', 'bad');
-      showToast('Local agent is not reachable', 'bad');
+      setInlineStatus(statusId, 'offlineCode', 'bad');
+      showToast('agentOffline', 'bad');
       return;
     }
     var parsed;
@@ -930,39 +929,46 @@
       parsed = parseConnectionCode(inputValue('f-connect-code'));
     } catch (err) {
       markInvalid('f-connect-code', true);
-      setInlineStatus(statusId, 'invalid connection code: ' + err.message, 'bad');
+      setInlineStatus(statusId, err.message, 'bad', E2E_MIN_LENGTH, E2E_MAX_LENGTH);
       return;
     }
     markInvalid('f-connect-code', false);
-    setInputValue('f-hub', parsed.hub);
-    setInputValue('f-room', parsed.room);
-    setInputValue('f-token', parsed.token);
-    if (parsed.e2e) {
-      setInputValue('f-e2e', parsed.e2e);
-      e2eDirty = false;
-      e2eSupported = true;
-      markInvalid('f-e2e', false);
-      setE2eVisible(false);
-    }
+    setApplyBusy(true);
     var patch = { hub: parsed.hub, room: parsed.room, token: parsed.token };
     if (parsed.e2e) patch.e2e = parsed.e2e;
-    setApplyBusy(true);
-    setInlineStatus(statusId, 'applying — saving hub, room and token on the local agent…', 'warn');
-    var res = await api.saveConfig(patch);
+    else {
+      var current = await agentRequest('getConfig');
+      if (!current?.ok || !current.config) {
+        setApplyBusy(false);
+        setInlineStatus(statusId, 'loadFailed', 'bad', explain(current?.error));
+        return;
+      }
+      if (current.config.hasE2e || current.config.e2e) {
+        var confirmed = await openModal({ title: 'confirmPlainCode', body: 'plainCodeWarning', confirmLabel: 'apply', danger: true });
+        if (!confirmed) {
+          setApplyBusy(false);
+          return;
+        }
+        patch.e2e = '';
+      }
+    }
+    setInlineStatus(statusId, 'codeSaving', 'warn');
+    var res = await agentRequest('saveConfig', patch);
     setApplyBusy(false);
     if (!res || !res.ok) {
-      var message = res && res.error ? res.error.message : 'unknown error';
+      var message = explain(res?.error);
       markInvalid('f-connect-code', true);
-      setInlineStatus(statusId, 'apply failed: ' + message, 'bad');
-      showToast('Connection code could not be applied: ' + message, 'bad');
+      setInlineStatus(statusId, 'codeFailed', 'bad', message);
+      showToast('codeFailed', 'bad', message);
       return;
     }
     setInputValue('f-token', '');
+    setInputValue('f-connect-code', '');
     settingsDirty = false;
     e2eDirty = false;
     configLoaded = false;
-    setInlineStatus(statusId, 'applied — hub ' + parsed.hub + ', room "' + parsed.room + '"; the agent is reconnecting', 'ok');
-    showToast('Connection code applied', 'ok');
+    setInlineStatus(statusId, 'codeConnecting', 'ok', parsed.hub, parsed.room);
+    showToast('codeApplied', 'ok');
     await refreshState();
     await loadConfigForm(true);
   }
@@ -971,15 +977,13 @@
     if (!api) return;
     var box = $('f-autostart');
     var wanted = Boolean(box && box.checked);
-    var res = await api.setAutostart(wanted);
+    var res = await agentRequest('setAutostart', wanted);
     if (!res || !res.ok) {
       if (box) box.checked = !wanted;
-      showToast('Autostart change failed' + (res && res.error ? ': ' + res.error.message : ''), 'bad');
+      showToast('loginFailed', 'bad', explain(res?.error));
       return;
     }
-    var note = $('autostart-note');
-    if (note && res.detail) note.textContent = res.detail;
-    showToast(wanted ? 'AIOmne will launch at login' : 'Autostart disabled', 'ok');
+    showToast(wanted ? 'loginEnabled' : 'loginDisabled', 'ok');
   }
 
   async function onPauseChange() {
@@ -989,9 +993,9 @@
 
   async function onRestart() {
     var ok = await openModal({
-      title: 'Restart AIOmne?',
-      body: 'The desktop window will close and reopen. The local agent is not affected; this only reloads the client.',
-      confirmLabel: 'Restart',
+      title: 'confirmRestart',
+      body: 'restartHint',
+      confirmLabel: 'restart',
       danger: false,
     });
     if (!ok || !api) return;
@@ -1040,7 +1044,7 @@
       e2eInput.addEventListener('input', function () {
         e2eDirty = true;
         markInvalid('f-e2e', false);
-        setInlineStatus('e2e-status', 'unsaved E2E change — press Save & reconnect to apply', 'warn');
+        setInlineStatus('e2e-status', 'keyDirty', 'warn');
         onFieldInput();
       });
     }
@@ -1060,6 +1064,8 @@
     }
 
     /* Connection code paste box (outside the settings form). */
+    var copyCode = $('copy-code-btn');
+    if (copyCode) copyCode.addEventListener('click', onCopyCode);
     var applyCode = $('apply-code-btn');
     if (applyCode) {
       applyCode.addEventListener('click', function () {
@@ -1110,7 +1116,7 @@
       logsCache = [];
       renderLogs();
       renderActivity();
-      showToast('Log view cleared (the agent keeps no log buffer)', 'warn');
+      showToast('logsCleared', 'warn');
     });
 
     var modalCancel = $('modal-cancel');
@@ -1146,39 +1152,48 @@
     });
   }
 
-  function fatal(message) {
-    var banner = $('overview-banner');
-    if (banner) {
-      banner.hidden = false;
-      banner.dataset.kind = 'bad';
-      var title = banner.querySelector('strong');
-      var body = banner.querySelector('p');
-      if (title) title.textContent = 'Desktop bridge unavailable';
-      if (body) body.innerHTML = escapeHtml(message);
+  function fatal() {
+    setBanner('overview-banner', 'bad', t('bridgeUnavailable'), t('bridgeHint'));
+    setText('status-left', t('bridgeUnavailable'));
+    setText('conn-label', t('offline'));
+    $('conn-pill').dataset.phase = 'offline';
+    $('save-btn').disabled = true;
+  }
+
+  // Update the view in place. Switching language must not reset a draft or
+  // initiate a config read, a reconnect or a second metrics sample.
+  function repaintLanguage() {
+    if (latestState) applyState(latestState, true);
+    else if (!api) fatal();
+    else {
+      setText('conn-label', t('connecting'));
+      setText('status-left', t('boot'));
+      setText('mode-badge', t('unknown'));
+      setText('hub-pill', t('unknown'));
     }
-    setText('status-left', 'bridge unavailable');
-    setText('conn-label', 'offline');
-    var pill = $('conn-pill');
-    if (pill) pill.dataset.phase = 'offline';
-    var btn = $('save-btn');
-    if (btn) btn.disabled = true;
+    if (latestMetrics) renderMetrics(latestMetrics, false);
+    else {
+      setText('cpu-note', t('waiting'));
+      setText('mem-note', t('waiting'));
+    }
+    drawSpark('cpu-spark', cpuHistory, '#4f8cff');
+    drawSpark('mem-spark', memHistory, '#34d399');
+    renderLogs();
+    renderActivity();
   }
 
   async function boot() {
+    i18n.init(api, repaintLanguage);
     wireEvents();
     renderModePicker();
-    setText('cpu-note', 'waiting for agent');
-    setText('mem-note', 'waiting for agent');
-    drawSpark('cpu-spark', cpuHistory, '#4f8cff');
-    drawSpark('mem-spark', memHistory, '#34d399');
+    bind($('e2e-show-btn'), 'show');
+    bind($('apply-code-btn'), 'apply');
+    repaintLanguage();
 
     var initialPage = (window.location.hash || '').replace(/^#\/?/, '');
     if (initialPage === 'settings' || initialPage === 'logs' || initialPage === 'overview') showPage(initialPage);
 
-    if (!api) {
-      fatal('window.aiomne is missing — the preload script did not load. Build the app first: node apps/desktop/build.cjs and launch with npx electron apps/desktop.');
-      return;
-    }
+    if (!api) return;
 
     api.onState(function (state) {
       applyState(state);

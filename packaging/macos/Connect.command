@@ -1,12 +1,29 @@
 #!/bin/sh
 # Connect an existing local Agent. Keep the connection code out of argv and logs.
 set -eu
-[ "$(uname -s)" = Darwin ] && [ "$(id -u)" != 0 ] || { echo '请用 Mac 的桌面用户运行。'; exit 1; }
+unset CDPATH
+cd -P "$(dirname "$0")"
+ui_language=en
+message() { printf '%s\n' "$1"; }
+if [ -f ./language.sh ] && [ ! -L ./language.sh ]; then . ./language.sh; fi
+[ "$(uname -s)" = Darwin ] && [ "$(id -u)" != 0 ] || {
+  message 'Run as the signed-in Mac user.' '请用 Mac 的桌面用户运行。' '請以登入 Mac 桌面的使用者執行。'
+  exit 1
+}
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 export PATH
 if ! command -v node >/dev/null; then
-  echo '找不到 Node.js，请从运行 AIOmne 后台程序的终端执行此脚本。'
+  message 'Node.js was not found. Run this script from the terminal that starts the AIOmne agent.' \
+    '找不到 Node.js，请从运行 AIOmne 后台程序的终端执行此脚本。' \
+    '找不到 Node.js，請在啟動 AIOmne 背景程式的終端機執行此指令稿。'
   exit 1
 fi
-cd "$(dirname "$0")"
-/usr/bin/osascript -e 'text returned of (display dialog "请粘贴自己的 AIOmne 连接码。确认后，本机后台程序将保存设置并重新连接。" default answer "" with hidden answer with title "连接 AIOmne" buttons {"取消", "连接"} default button "连接" cancel button "取消")' | node ./connect.mjs
+prompt=$(message 'Paste your AIOmne connection code. The local agent will save the settings and reconnect.' \
+  '请粘贴自己的 AIOmne 连接码。确认后，本机后台程序将保存设置并重新连接。' \
+  '請貼上自己的 AIOmne 連線碼。確認後，本機背景程式將儲存設定並重新連線。')
+title=$(message 'Connect to AIOmne' '连接 AIOmne' '連線至 AIOmne')
+cancel=$(message 'Cancel' '取消' '取消')
+connect=$(message 'Connect' '连接' '連線')
+/usr/bin/osascript -e 'on run argv' \
+  -e 'return text returned of (display dialog (item 1 of argv) default answer "" with hidden answer with title (item 2 of argv) buttons {item 3 of argv, item 4 of argv} default button 2 cancel button 1)' \
+  -e 'end run' "$prompt" "$title" "$cancel" "$connect" | node ./connect.mjs "$ui_language"

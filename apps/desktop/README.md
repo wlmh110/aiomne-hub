@@ -69,6 +69,7 @@ every request sends `x-aiomne-token`.
 |---|---|---|
 | GET | `/status` | Overview connection state + tray status label |
 | GET | `/config` | Settings form (hub, room, name, tags, mode; token masked) |
+| POST | `/connection-code` | Native process only. Copy the authenticated connection to the clipboard on request. |
 | POST | `/config` | Save & reconnect; token only sent when the user enters a new one |
 | POST | `/mode` | plan / edit / bypass (local-only change) |
 | GET | `/metrics` | one `MetricsSample`; renderer polls every 2s |
@@ -81,6 +82,25 @@ documented in the protocol so either agent build works.
 Start the real agent from the repo root with `npm run dev:agent`. If it is not
 running, the Overview shows a "Local agent not running" banner with the exact
 token-file path and startup hint; the shell still opens and logs are available.
+
+## Copy the current connection code
+
+Once the Hub accepts the connection, open **Settings → Connection code → Copy current code**.
+The native app copies the live Hub address, room, token and optional end-to-end key.
+Unsaved fields stay untouched. The renderer receives only the result of the copy.
+Update and restart the local Agent if this feature is unavailable on an older installation.
+
+The code is reusable and grants workspace access. Paste it only on a device you trust.
+Consider clipboard history and sync. For browser pairing use a
+[single-use link](../../docs/SHARING.md) when possible.
+
+## Display language
+
+**Settings → Language** follows the system display language by default. Choose
+简体中文, 繁體中文 or English for a local override. Other system languages use
+English. The window and tray update together without reconnecting the Agent.
+The desktop clients and macOS menu helper share `~/.aiomne/language.txt`.
+Session content and diagnostic logs retain their original wording.
 
 ## Tray / window behaviour
 

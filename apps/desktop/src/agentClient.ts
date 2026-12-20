@@ -11,6 +11,7 @@
  *   GET  /config   -> { hub, room, name, tags, mode }  (token masked)
  *   POST /config   -> same fields, persists and reconnects
  *   POST /mode     -> { mode: "plan" | "edit" | "bypass" }
+ *   POST /connection-code -> a code for the active session, main process only
  *   GET  /metrics  -> one MetricsSample
  *
  * Everything stays on loopback, in the Electron main process. It is never
@@ -41,7 +42,7 @@ export type LocalAgentErrorKind =
 export class LocalAgentError extends Error {
   readonly kind: LocalAgentErrorKind;
 
-  constructor(kind: LocalAgentErrorKind, message: string) {
+  constructor(kind: LocalAgentErrorKind, message: string, readonly status?: number) {
     super(message);
     this.name = 'LocalAgentError';
     this.kind = kind;
@@ -209,6 +210,21 @@ function requestJson<T>(opts: JsonRequestOptions): Promise<T> {
         res.on('end', () => {
           const status = res.statusCode ?? 0;
           const text = Buffer.concat(chunks).toString('utf8');
+          // This endpoint returns long-lived credentials. Never include any
+          // part of the response in errors, even for malformed replies.
+          if (pathname === '/connection-code') {
+            if (status === 200) {
+              try {
+                const result = JSON.parse(text);
+                if (result?.ok === true && typeof result.code === 'string') {
+                  resolve(result as T);
+                  return;
+                }
+              } catch { /* sanitized error below */ }
+            }
+            reject(new LocalAgentError('http', 'Connection code unavailable', status));
+            return;
+          }
           if (status === 401 || status === 403) {
             reject(new LocalAgentError('unauthorized', `Local agent rejected the token (HTTP ${status}). Restart the agent to re-issue ~/.aiomne/local-token.json.`));
             return;
@@ -303,6 +319,20 @@ export class AgentClient {
     const { port, token } = await this.readToken();
     const raw = await requestJson<unknown>({ port, token, method: 'GET', pathname: '/status', timeoutMs: 3000 });
     return normalizeStatus(unwrapPayload<RawStatus>(raw, ['status']) as RawStatus);
+  }
+
+  /** Only called when the user explicitly requests a clipboard copy. */
+  async getConnectionCode(): Promise<string> {
+    const { port, token } = await this.readToken();
+    const { code } = await requestJson<{ code: string }>({ port, token, method: 'POST', pathname: '/connection-code', body: {} });
+    if (!/^(aiomne|wss?):\/\//.test(code) || /[\s#]/.test(code) || !URL.canParse(code)) {
+      throw new LocalAgentError('invalid', 'Invalid connection code');
+    }
+    const url = new URL(code);
+    if (!url.hostname || url.username || url.password || !url.searchParams.get('room') || !url.searchParams.get('token')) {
+      throw new LocalAgentError('invalid', 'Invalid connection code');
+    }
+    return code;
   }
 
   /** GET /config (token is masked by the agent) */

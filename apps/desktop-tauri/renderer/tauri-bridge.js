@@ -86,7 +86,7 @@
       tokenFile: '~/.aiomne/local-token.json',
       versions: { app: version },
     };
-    try { document.title = 'AIOmne - ' + latest.phase + (status ? ' - ' + (status.name || '') : ''); } catch (e) {}
+    document.title = status && status.name ? 'AIOmne · ' + status.name : 'AIOmne';
     for (const cb of listeners) {
       try {
         cb(latest);
@@ -102,6 +102,20 @@
   }
 
   const api = {
+    copyConnectionCode: async function () {
+      if (!invoke) return { ok: false, error: { kind: 'unsupported' } };
+      try {
+        return await invoke('copy_connection_code');
+      } catch (_) {
+        return { ok: false, error: { kind: 'unavailable' } };
+      }
+    },
+    getLanguage: function () {
+      return invoke('get_language', { systemTag: navigator.language });
+    },
+    setLanguage: function (preference) {
+      return invoke('set_language', { preference: preference, systemTag: navigator.language });
+    },
     getState: function () {
       return snapshot();
     },

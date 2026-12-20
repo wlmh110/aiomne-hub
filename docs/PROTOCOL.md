@@ -208,9 +208,18 @@ It is not part of the peer protocol and is never exposed remotely. Auth: header
 |---|---|---|
 | GET | `/status` | `{ ok, version, id, name, mode, hub, room, connected, peers, caps }` |
 | GET | `/config` | `{ ok, config: { id, hub, token: "********", hasToken, room, name, tags, mode } }` |
+| POST | `/connection-code` | `{}` → `{ ok: true, code }` for the authenticated Hub connection, native clients only |
 | POST | `/config` | same config fields; persists and reconnects → `{ ok, config, reconnecting }` |
 | POST | `/mode` | `{ mode: "plan"\|"edit"\|"bypass" }` → `{ ok, mode }` |
 | GET | `/metrics` | `{ ok, metrics: MetricsSample }` |
+
+The desktop requests a code only on an explicit copy action. The local endpoint
+requires the per-machine token, rejects requests with an Origin header, and sends
+`Cache-Control: no-store`. It returns 409 before the Hub accepts the connection
+or while it reconnects. The code contains reusable credentials including the
+end-to-end key when enabled. Never log it, include it in status or transmit it
+through a remote Hub operation. TLS uses the `aiomne://` scheme. Plain WebSocket
+connections retain `ws://`. Both preserve the room, port and proxy path.
 
 Errors are `{ ok: false, code, error }`. Mode changes are **local-only** by
 design: a remote UI can read `mode` from `AgentInfo` but cannot raise it.

@@ -24,12 +24,16 @@ import type {
   AgentMode,
   ApiError,
   AutostartState,
+  CopyConnectionCodeResult,
   CopyTextResult,
+  DesktopLanguage,
+  DesktopLocale,
   GetConfigResult,
   GetLogsResult,
   GetMetricsResult,
   GetStateResult,
   GetStatusResult,
+  LanguagePreference,
   LocalPhase,
   LocalState,
   LogEntry,
@@ -62,6 +66,7 @@ const logRing: LogEntry[] = [];
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let trayMenuStatus: string | undefined;
+let trayTooltip: string | undefined;
 let isQuitting = false;
 let pollTimer: NodeJS.Timeout | null = null;
 let paused = false;
@@ -83,6 +88,63 @@ const appVersions = {
 function pushLog(level: LogEntry['level'], msg: string, source: LogEntry['source'] = 'app'): void {
   logRing.push({ ts: Date.now(), level, msg, source });
   while (logRing.length > LOG_RING_SIZE) logRing.shift();
+}
+
+/* --------------------------------------------------------- display language */
+
+// Shared with the Tauri client and the macOS menu helper. Never touch the
+// Agent configuration or reconnect the machine for a local UI preference.
+const languageFile = path.join(path.dirname(agent.tokenFile), 'language.txt');
+let language: DesktopLanguage = { preference: 'system', locale: 'en' };
+
+function isPreference(value: unknown): value is LanguagePreference {
+  return value === 'system' || value === 'en' || value === 'zh-CN' || value === 'zh-TW';
+}
+
+function readPreference(): LanguagePreference {
+  try {
+    const value = fs.readFileSync(languageFile, 'utf8').trim();
+    if (isPreference(value)) return value;
+  } catch { /* A new installation follows the system. */ }
+  return 'system';
+}
+
+function systemLocale(): DesktopLocale {
+  // Regional formats can differ from the user's chosen display language.
+  let preferred: string | undefined;
+  try {
+    preferred = app.getPreferredSystemLanguages()[0];
+  } catch { /* Fall back to Electron's UI locale if the OS lookup fails. */ }
+  const tag = (preferred || app.getLocale() || 'en').toLowerCase().replaceAll('_', '-');
+  const [lang, ...parts] = tag.split('-');
+  if (lang !== 'zh') return 'en';
+  if (parts.includes('hans')) return 'zh-CN';
+  return parts.some(part => ['hant', 'tw', 'hk', 'mo', 'cht'].includes(part)) ? 'zh-TW' : 'zh-CN';
+}
+
+function applyLanguage(preference: LanguagePreference, notify = false): DesktopLanguage {
+  const locale = preference === 'system' ? systemLocale() : preference;
+  if (language.preference === preference && language.locale === locale) return language;
+  language = { preference, locale };
+  updateTray();
+  if (notify && mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('aiomne:languageChanged');
+  }
+  return language;
+}
+
+function saveLanguage(raw: unknown): DesktopLanguage {
+  if (!isPreference(raw)) throw new Error('Invalid display language');
+  fs.mkdirSync(path.dirname(languageFile), { recursive: true, mode: 0o700 });
+  const temp = languageFile + '.' + process.pid + '.tmp';
+  fs.writeFileSync(temp, raw + '\n', { mode: 0o600, flag: 'wx' });
+  try {
+    fs.renameSync(temp, languageFile);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+  return applyLanguage(raw);
 }
 
 /* ------------------------------------------------------- autostart (login) */
@@ -224,32 +286,55 @@ function trayStatusLabel(): 'connected' | 'connecting' | 'offline' | 'paused' {
   return 'offline';
 }
 
+const trayText = {
+  en: {
+    open: 'Open AIOmne', status: 'Status: ', agent: 'agent ', pause: 'Pause reporting',
+    resume: 'Resume reporting', quit: 'Quit',
+    connected: 'connected', connecting: 'connecting', offline: 'offline', paused: 'paused',
+  },
+  'zh-CN': {
+    open: '打开 AIOmne', status: '状态：', agent: '本机客户端', pause: '暂停状态刷新',
+    resume: '恢复状态刷新', quit: '退出托盘（保留后台连接）',
+    connected: '已连接', connecting: '连接中', offline: '离线', paused: '已暂停',
+  },
+  'zh-TW': {
+    open: '開啟 AIOmne', status: '狀態：', agent: '本機用戶端', pause: '暫停更新狀態',
+    resume: '繼續更新狀態', quit: '結束選單（保留背景連線）',
+    connected: '已連線', connecting: '連線中', offline: '離線', paused: '已暫停',
+  },
+} as const;
+
 /** Rebuild the tray tooltip + context menu from the current state. */
 function updateTray(): void {
   if (!tray || tray.isDestroyed()) return;
-  const label = trayStatusLabel();
+  const text = trayText[language.locale];
+  const label = text[trayStatusLabel()];
   const status = currentState().status;
-  const tooltip = `AIOmne — agent ${label}${status?.name ? ` (${status.name})` : ''}`;
-  tray.setToolTip(tooltip);
+  const tooltip = `AIOmne — ${text.agent}${label}${status?.name ? ` (${status.name})` : ''}`;
+  if (trayTooltip !== tooltip) {
+    tray.setToolTip(tooltip);
+    trayTooltip = tooltip;
+  }
   // Replacing a native menu during a status poll can dismiss it under the pointer.
-  if (trayMenuStatus === label) return;
+  const menuKey = language.locale + '/' + label;
+  if (trayMenuStatus === menuKey) return;
 
   const template: MenuItemConstructorOptions[] = [
-    { label: 'Open AIOmne', click: () => showWindow() },
+    { label: text.open, click: () => showWindow() },
     { type: 'separator' },
-    { label: `Status: ${label}`, enabled: false },
+    { label: text.status + label, enabled: false },
     { type: 'separator' },
     {
-      label: paused ? 'Resume reporting' : 'Pause reporting',
+      label: paused ? text.resume : text.pause,
       type: 'checkbox',
       checked: paused,
       click: () => setPausedFlag(!paused),
     },
     { type: 'separator' },
-    { label: 'Quit', click: () => quitApp() },
+    { label: text.quit, click: () => quitApp() },
   ];
   tray.setContextMenu(Menu.buildFromTemplate(template));
-  trayMenuStatus = label;
+  trayMenuStatus = menuKey;
 }
 
 function createTray(): void {
@@ -269,6 +354,7 @@ function createTray(): void {
     tray?.destroy();
     tray = null;
     trayMenuStatus = undefined;
+    trayTooltip = undefined;
     pushLog('error', `Tray creation failed: ${(err as Error).message}`);
   }
 }
@@ -442,6 +528,8 @@ function sanitizeConfigUpdate(raw: unknown): {
 }
 
 function registerIpc(): void {
+  ipcMain.handle('aiomne:getLanguage', () => applyLanguage(readPreference()));
+  ipcMain.handle('aiomne:setLanguage', (_event, raw: unknown) => saveLanguage(raw));
   ipcMain.handle('aiomne:getState', (): GetStateResult => ({ ok: true, state: currentState() }));
 
   ipcMain.handle('aiomne:getStatus', async (): Promise<GetStatusResult> => {
@@ -552,6 +640,32 @@ function registerIpc(): void {
     return { ok: true };
   });
 
+  ipcMain.handle('aiomne:copyConnectionCode', async (): Promise<CopyConnectionCodeResult> => {
+    const before = currentState().status;
+    if (paused || !before?.connected) return { ok: false, error: { kind: 'offline' } };
+    let code: string;
+    try {
+      code = await agent.getConnectionCode();
+    } catch (err) {
+      if (err instanceof LocalAgentError) {
+        if (err.status === 404 || err.status === 405) return { ok: false, error: { kind: 'unsupported' } };
+        if (err.status === 409 || err.kind === 'not_running') return { ok: false, error: { kind: 'offline' } };
+      }
+      return { ok: false, error: { kind: 'unavailable' } };
+    }
+    const now = currentState().status;
+    if (paused || !now?.connected || before.hub !== now.hub || before.room !== now.room) {
+      return { ok: false, error: { kind: 'offline' } };
+    }
+    // The renderer and log ring must never receive the code or native errors.
+    try {
+      clipboard.writeText(code);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: { kind: 'clipboard' } };
+    }
+  });
+
   ipcMain.handle('aiomne:copyText', (_event, raw: unknown): CopyTextResult => {
     // Main-process clipboard write: the sandboxed renderer has no clipboard
     // permission and no Node access, and the E2E secret must be copyable.
@@ -574,6 +688,7 @@ function registerIpc(): void {
 function startPolling(): void {
   if (pollTimer) clearTimeout(pollTimer);
   const tick = async (): Promise<void> => {
+    if (!isQuitting && language.preference === 'system') applyLanguage('system', true);
     if (!isQuitting) await refreshState('poll');
     if (isQuitting) return;
     pollTimer = setTimeout(() => void tick(), 3000);
@@ -596,6 +711,7 @@ function bootstrap(): void {
   void app
     .whenReady()
     .then(() => {
+      applyLanguage(readPreference());
       autostartCache = readAutostart();
       state = buildState('connecting');
       pushLog('info', `AIOmne ${appVersions.app} started (electron ${appVersions.electron}, node ${appVersions.node})`);

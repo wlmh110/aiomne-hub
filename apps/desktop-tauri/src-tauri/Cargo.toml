@@ -14,6 +14,9 @@ tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
+
 # NOTE: keep LTO off for this crate. LTO linking (codegen-units=1) repeatedly
 # failed on this build machine with STATUS_IN_PAGE_ERROR (0xc0000006); with
 # codegen-units=16 the binary is ~0.4 MB larger but builds reliably.
