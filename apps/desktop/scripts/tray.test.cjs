@@ -184,6 +184,7 @@ test('a local-only desktop offers setup without blocking local settings or requi
   let focused = false, saved;
   const fields = {
     'conn-label': {}, 'hub-pill': { dataset: {} }, 'hub-url': {}, 'save-btn': {}, 'copy-code-btn': {},
+    'code-editor': {}, 'server-fields': {}, 'manage-server-btn': { setAttribute: noop },
     'f-token': { value: '' }, 'banner-action': {}, 'form-status': { dataset: {} },
     'f-connect-code': { value: '', classList: { toggle: noop }, focus() { focused = true; } },
     'overview-banner': { dataset: {}, querySelector: selector => fields[selector.slice(1)] },
@@ -219,6 +220,9 @@ test('a local-only desktop offers setup without blocking local settings or requi
   assert.equal(fields['conn-label'].textContent, 'localReady');
   assert.equal(fields['hub-pill'].textContent, 'unconfigured');
   assert.equal(fields['hub-url'].textContent, '—');
+  assert.equal(fields['code-editor'].hidden, false);
+  assert.equal(fields['server-fields'].hidden, false);
+  assert.equal(fields['manage-server-btn'].hidden, true);
   assert.equal(fields['copy-code-btn'].disabled, true);
   assert.equal(fields['save-btn'].disabled, false);
   assert.equal(ui.page(), 'overview');
@@ -235,11 +239,129 @@ test('a local-only desktop offers setup without blocking local settings or requi
   assert.equal(fields['f-connect-code'].value, '');
   assert.equal(fields['overview-banner'].hidden, true);
   assert.equal(fields['hub-pill'].textContent, 'hubOffline');
+  assert.equal(fields['code-editor'].hidden, true);
+  assert.equal(fields['server-fields'].hidden, true);
+  assert.equal(fields['manage-server-btn'].hidden, false);
   assert.equal(fields['copy-code-btn'].disabled, true);
   delete state.status.configured; // Legacy agent with no setup flag.
   ui.applyState(state);
   assert.equal(fields['overview-banner'].hidden, true);
   assert.equal(fields['conn-label'].textContent, 'connected');
+});
+
+test('a configured desktop hides inputs until requested and keeps manual edits across polling', async () => {
+  const fields = {}, saves = [];
+  let focus, reads = 0;
+  for (const id of ['go-manage-server','manage-server-btn','copy-code-btn','server-summary','server-status','hub-url',
+    'server-fields','code-editor','f-connect-code','f-hub','f-token','f-room','f-e2e','save-btn','apply-code-btn']) {
+    fields[id] = {
+      dataset: {}, value: '', classList: { toggle: noop }, focus() { focus = id; },
+      addEventListener(type, callback) { this[type] = callback; },
+      setAttribute(name, value) { this[name] = value; },
+    };
+  }
+  const status = { configured: true, connected: true, hub: 'wss://user:private@example.org/proxy/?token=hidden',
+    room: 'main', mode: 'plan' };
+  const state = { phase: 'connected', status };
+  const window = {
+    addEventListener: noop,
+    aiomne: {
+      async getState() { return state; },
+      async getConfig() {
+        reads++;
+        return { ok: true, config: { hub: 'wss://example.org/proxy', room: 'main', e2e: 'fixture-key' } };
+      },
+      async saveConfig(patch) { saves.push(patch); return { ok: true, config: { hasToken: true } }; },
+      async copyConnectionCode() {},
+    },
+    aiomneI18n: {
+      t: (key, ...values) => key === 'serverSummary' ? values.join(' ') : key,
+      bind(node, key) { if (node) node.textContent = key; },
+    },
+  };
+  const document = {
+    readyState: 'loading', addEventListener: noop, getElementById: id => fields[id],
+    querySelector: noop, querySelectorAll: () => [],
+  };
+  const source = fs.readFileSync(path.join(dist, 'renderer/renderer.js'), 'utf8');
+  vm.runInNewContext(source.replace('window.aiomneGoPage =',
+    'window.inspect = { applyState, onSave, onApplyCode, wireEvents }; window.aiomneGoPage ='),
+    { window, document, navigator: {}, URL });
+  const ui = window.inspect;
+  const manage = fields['manage-server-btn'];
+  ui.wireEvents();
+  ui.applyState(state);
+  window.aiomneGoPage('settings');
+  assert.equal(fields['server-summary'].textContent, 'example.org/proxy main');
+  assert.equal(fields['hub-url'].textContent, 'example.org/proxy');
+  assert.equal(fields['code-editor'].hidden, true);
+  assert.equal(fields['server-fields'].hidden, true);
+  assert.equal(manage['aria-expanded'], 'false');
+  assert.equal(fields['copy-code-btn'].hidden, false);
+  assert.equal(reads, 0);
+  status.connected = false;
+  ui.applyState(state);
+  assert.equal(fields['code-editor'].hidden, true);
+  assert.equal(fields['copy-code-btn'].disabled, true);
+  fields['go-manage-server'].click();
+  assert.equal(fields['server-fields'].disabled, true);
+  assert.equal(fields['save-btn'].disabled, true);
+  assert.equal(fields['code-editor'].hidden, false);
+  await new Promise(setImmediate);
+  assert.equal(fields['server-fields'].disabled, false);
+  assert.equal(fields['save-btn'].disabled, false);
+  assert.equal(focus, 'f-connect-code');
+  assert.equal(reads, 1);
+  assert.equal(fields['f-e2e'].value, 'fixture-key');
+  fields['f-connect-code'].value = 'unfinished';
+  fields['f-token'].value = 'draft';
+  fields['f-token'].input();
+  status.connected = true;
+  ui.applyState(state);
+  ui.applyState(state, true);
+  assert.equal(fields['code-editor'].hidden, false);
+  assert.equal(fields['server-fields'].hidden, false);
+  assert.equal(fields['f-token'].value, 'draft');
+  assert.equal(manage['aria-expanded'], 'true');
+  await ui.onApplyCode();
+  assert.equal(fields['code-editor'].hidden, false);
+  manage.click();
+  assert.equal(saves.length, 0);
+  assert.equal(fields['f-token'].value, '');
+  assert.equal(fields['f-e2e'].value, '');
+  assert.equal(fields['f-connect-code'].value, '');
+  assert.equal(fields['server-fields'].hidden, true);
+  await ui.onSave();
+  assert.deepEqual({ ...saves[0] }, { mode: 'plan' });
+  assert.equal(reads, 1);
+  manage.click();
+  await new Promise(setImmediate);
+  await ui.onSave();
+  assert.equal(saves[1].hub, 'wss://example.org/proxy');
+  assert.equal(fields['server-fields'].hidden, true);
+  assert.equal(fields['code-editor'].hidden, true);
+
+  // A late response after cancellation must not repopulate the hidden key.
+  let finish;
+  window.aiomne.getConfig = () => new Promise(resolve => { finish = resolve; });
+  manage.click();
+  ui.applyState(state);
+  await ui.onSave();
+  assert.equal(saves.length, 2);
+  assert.equal(fields['save-btn'].disabled, true);
+  manage.click();
+  finish({ ok: true, config: { e2e: 'late-fixture-key' } });
+  await new Promise(setImmediate);
+  assert.equal(fields['f-e2e'].value, '');
+  assert.equal(fields['save-btn'].disabled, false);
+
+  window.aiomne.getConfig = async () => ({ ok: false, error: { message: 'unavailable' } });
+  manage.click();
+  await new Promise(setImmediate);
+  assert.equal(fields['server-fields'].disabled, true);
+  assert.equal(fields['code-editor'].hidden, false);
+  await ui.onSave();
+  assert.equal(saves.length, 2);
 });
 
 test('renderer exports the active connection without submitting drafts and imports URL prefixes safely', async () => {

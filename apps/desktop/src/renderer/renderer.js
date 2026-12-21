@@ -197,6 +197,8 @@
   var lastKnownMode = 'plan';
   var settingsDirty = false;
   var configLoaded = false;
+  var managingServer = false;
+  var configRequest = 0;
   var logsCache = [];
   var logsClearedAt = 0;
   var toastTimer = null;
@@ -231,6 +233,84 @@
   // An older agent or a temporary network failure must not trigger setup.
   function needsSetup(state) {
     return state?.phase === 'connected' && state.status?.configured === false;
+  }
+
+  function serverEditorVisible() {
+    return managingServer || needsSetup(latestState);
+  }
+
+  // Only show the host and path. A URL may contain credentials or a query.
+  function serverAddress(hub) {
+    try {
+      var url = new URL(hub);
+      return url.host ? url.host + url.pathname.replace(/\/+$/, '') : '—';
+    } catch (_) { return '—'; }
+  }
+
+  function updateSaveButton() {
+    var button = $('save-btn');
+    if (button) button.disabled = !latestState?.status || !agentConnected() || saving ||
+      (serverEditorVisible() && !!$('server-fields')?.disabled);
+  }
+
+  function setServerFieldsReady(ready) {
+    var fields = $('server-fields');
+    if (fields) fields.disabled = !ready;
+    updateSaveButton();
+  }
+
+  function renderServerPanel() {
+    var status = latestState?.status;
+    var configured = !!status && status.configured !== false;
+    var open = serverEditorVisible();
+    var manage = $('manage-server-btn');
+    if (manage) {
+      manage.hidden = !configured && !managingServer;
+      manage.setAttribute('aria-expanded', String(open));
+      manage.textContent = t(managingServer ? 'cancelServerEdit' : 'manageServer');
+    }
+    var shortcut = $('go-manage-server');
+    if (shortcut) shortcut.hidden = !configured;
+    for (var id of ['server-fields', 'code-editor']) {
+      if ($(id)) $(id).hidden = !open;
+    }
+    for (var key of ['server-summary', 'server-status', 'copy-code-btn', 'copy-code-note', 'copy-code-status']) {
+      if ($(key)) $(key).hidden = !configured;
+    }
+    setText('server-title', t(configured ? 'currentServer' : 'connectionCode'));
+    var hint = document.querySelector('[data-i18n="settingsHint"]');
+    if (hint) hint.textContent = t(needsSetup(latestState) ? 'firstSettingsHint' : open ? 'settingsHint' : 'localSettingsHint');
+    if (!configured) return;
+    var pill = $('server-status');
+    if (pill) {
+      pill.dataset.state = status.connected ? 'online' : 'offline';
+      pill.textContent = t(status.connected ? 'hubOnline' : 'hubOffline');
+    }
+    setText('server-summary', t('serverSummary', serverAddress(status.hub), status.room || '—'));
+  }
+
+  function openServerEditor() {
+    showPage('settings');
+    if (!serverEditorVisible()) {
+      managingServer = true;
+      renderServerPanel();
+      void loadConfigForm(true, true);
+    }
+    $('f-connect-code')?.focus();
+  }
+
+  function closeServerEditor() {
+    managingServer = false;
+    configRequest++;
+    setServerFieldsReady(false);
+    for (var id of ['f-connect-code', 'f-hub', 'f-room', 'f-name', 'f-tags', 'f-token', 'f-e2e']) setInputValue(id, '');
+    setE2eVisible(false);
+    markInvalid('f-connect-code', false);
+    markInvalid('f-e2e', false);
+    setInlineStatus('connect-code-status', '', '');
+    setInlineStatus('e2e-status', '', '');
+    e2eDirty = false;
+    renderServerPanel();
   }
 
   function modeBlurb(mode) {
@@ -308,6 +388,7 @@
         !state.status?.connected || state.paused) copyResult = '';
     latestState = state;
     renderCodeCopy();
+    renderServerPanel();
 
     var pill = $('conn-pill');
     var label = phaseLabel(state);
@@ -321,7 +402,7 @@
     setText('agent-name', status && status.name ? status.name : '—');
     setText('agent-id', status && status.id ? status.id : '—');
     setText('mode-text', status ? modeBlurb(status.mode) : '—');
-    setText('hub-url', !setup && status && status.hub ? status.hub : '—');
+    setText('hub-url', setup ? '—' : serverAddress(status?.hub));
     setText('hub-room', !setup && status && status.room ? status.room : '—');
     setText('local-api', state.port ? '127.0.0.1:' + state.port : state.phase === 'not_installed' ? t('unavailable') : '—');
 
@@ -345,15 +426,12 @@
       }
     }
 
-    var saveBtn = $('save-btn');
-    if (saveBtn) saveBtn.disabled = !status || state.phase !== 'connected' || saving;
+    updateSaveButton();
     setText('save-btn', t(setup ? 'saveLocal' : 'save'));
     var tokenInput = $('f-token');
     if (tokenInput) tokenInput.placeholder = t(setup ? 'firstTokenHint' : 'tokenHint');
     var codeHint = document.querySelector('[data-i18n="codeHint"]');
     if (codeHint) codeHint.textContent = t(setup ? 'firstCodeHint' : 'codeHint');
-    var settingsHint = document.querySelector('[data-i18n="settingsHint"]');
-    if (settingsHint) settingsHint.textContent = t(setup ? 'firstSettingsHint' : 'settingsHint');
 
     var autoBox = $('f-autostart');
     if (autoBox) {
@@ -486,20 +564,33 @@
     }
   }
 
-  async function loadConfigForm(force) {
+  async function loadConfigForm(force, keepMode) {
     if (!api) return;
     if (settingsDirty && !force) return;
     if (!latestState || latestState.phase !== 'connected') {
       setFormStatus('needConnection', 'warn');
       return;
     }
+    // The collapsed view only needs /status. Do not load encryption keys
+    // or populate the connection inputs until the user opens the editor.
+    if (!serverEditorVisible()) {
+      selectedMode = lastKnownMode = latestState.status?.mode || 'plan';
+      renderModePicker();
+      configLoaded = true;
+      setFormStatus('', '');
+      return;
+    }
+    var request = ++configRequest;
+    // Keep code import available, but never submit empty or stale fields
+    // while the local agent is loading the saved configuration.
+    setServerFieldsReady(false);
     var res = await agentRequest('getConfig');
-    if (!res || !res.ok) {
+    if (request !== configRequest || !serverEditorVisible()) return;
+    if (!res?.ok || !res.config) {
       setFormStatus('loadFailed', 'bad', explain(res?.error));
       return;
     }
     var cfg = res.config;
-    if (!cfg || (settingsDirty && !force)) return;
     setInputValue('f-hub', cfg.hub || '');
     setInputValue('f-room', cfg.room || '');
     setInputValue('f-name', cfg.name || '');
@@ -519,12 +610,13 @@
     } else {
       setInlineStatus('e2e-status', 'e2eLoaded', 'ok');
     }
-    selectedMode = cfg.mode || 'plan';
-    lastKnownMode = selectedMode;
+    if ((!keepMode && !settingsDirty) || selectedMode === lastKnownMode) selectedMode = cfg.mode || 'plan';
+    lastKnownMode = cfg.mode || 'plan';
     renderModePicker();
-    settingsDirty = false;
+    settingsDirty = selectedMode !== lastKnownMode;
     configLoaded = true;
-    setFormStatus('loaded', 'ok');
+    setServerFieldsReady(true);
+    setFormStatus(settingsDirty ? 'unsaved' : 'loaded', settingsDirty ? '' : 'ok');
   }
 
   /* --------------------------------------------------------------- actions */
@@ -735,7 +827,8 @@
 
   async function onSave(event) {
     if (event) event.preventDefault();
-    if (!api || saving) return;
+    if (!api || saving || applyingCode || e2eBusy) return;
+    if (serverEditorVisible() && $('server-fields')?.disabled) return;
     if (!latestState || latestState.phase !== 'connected') {
       setFormStatus('offlineSave', 'bad');
       showToast('agentOffline', 'bad');
@@ -769,16 +862,16 @@
         if (!ok) return;
       }
     }
-    var cfg = {
+    var cfg = serverEditorVisible() ? {
       hub: inputValue('f-hub'),
       room: inputValue('f-room'),
       name: inputValue('f-name'),
       tags: splitTags(inputValue('f-tags')),
       mode: selectedMode,
-    };
-    var token = inputValue('f-token');
+    } : { mode: selectedMode };
+    var token = serverEditorVisible() ? inputValue('f-token') : '';
     if (token.length > 0) cfg.token = token;
-    if (e2eDirty) cfg.e2e = e2eValue;
+    if (serverEditorVisible() && e2eDirty) cfg.e2e = e2eValue;
 
     saving = true;
     renderCodeCopy();
@@ -792,7 +885,7 @@
       var message = explain(res?.error);
       setFormStatus('saveFailed', 'bad', message);
       showToast('saveFailed', 'bad', message);
-      if (saveBtn) saveBtn.disabled = false;
+      updateSaveButton();
       return;
     }
     setInputValue('f-token', '');
@@ -801,6 +894,7 @@
     markInvalid('f-e2e', false);
     configLoaded = false;
     var localOnly = res.config?.hasToken === false || (needsSetup(latestState) && !token.trim());
+    if (!localOnly) closeServerEditor();
     setFormStatus(localOnly ? 'savedLocal' : 'reconnecting', 'ok');
     var savedMode = selectedMode;
     showToast(localOnly ? 'savedLocal' : res.modeApplied ? 'savedMode' : 'saved', 'ok', () => t(savedMode));
@@ -871,6 +965,8 @@
   /* -------------------------------------------------------- connection code */
 
   function renderCodeCopy() {
+    var manage = $('manage-server-btn');
+    if (manage) manage.disabled = applyingCode || saving || e2eBusy;
     var button = $('copy-code-btn');
     if (!button) return;
     var blocked = latestState?.paused ? 'copyCodePaused'
@@ -942,7 +1038,7 @@
   }
 
   async function onApplyCode() {
-    if (!api || applyingCode || copyingCode) return;
+    if (!api || applyingCode || copyingCode || saving || e2eBusy) return;
     var statusId = 'connect-code-status';
     if (!agentConnected()) {
       markInvalid('f-connect-code', false);
@@ -993,7 +1089,7 @@
     settingsDirty = false;
     e2eDirty = false;
     configLoaded = false;
-    setInlineStatus(statusId, 'codeConnecting', 'ok', parsed.hub, parsed.room);
+    closeServerEditor();
     showToast('codeApplied', 'ok');
     await refreshState();
     await loadConfigForm(true);
@@ -1090,6 +1186,14 @@
     }
 
     /* Connection code paste box (outside the settings form). */
+    $('go-manage-server')?.addEventListener('click', openServerEditor);
+    $('manage-server-btn')?.addEventListener('click', function () {
+      if (!managingServer) return openServerEditor();
+      closeServerEditor();
+      settingsDirty = selectedMode !== lastKnownMode;
+      setFormStatus(settingsDirty ? 'unsaved' : '', '');
+      $('manage-server-btn').focus();
+    });
     var copyCode = $('copy-code-btn');
     if (copyCode) copyCode.addEventListener('click', onCopyCode);
     var applyCode = $('apply-code-btn');

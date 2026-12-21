@@ -75,7 +75,10 @@
             <article class="card">
               <header class="card-head">
                 <h2 data-i18n="connection">Connection</h2>
-                <span class="pill" id="hub-pill" data-state="unknown">unknown</span>
+                <div class="server-actions">
+                  <span class="pill" id="hub-pill" data-state="unknown">unknown</span>
+                  <button type="button" class="link" id="go-manage-server" hidden data-i18n="manageServer">Manage server</button>
+                </div>
               </header>
               <dl class="kv">
                 <div><dt data-i18n="hub">hub</dt><dd class="mono" id="hub-url">—</dd></div>
@@ -121,26 +124,36 @@
 
           <div class="panel panel--connect">
             <header class="panel-head panel-head--row">
-              <div>
-                <h2 data-i18n="connectionCode">Connection code</h2>
-                <p id="copy-code-note" data-i18n="copyCodeNote">The active connection code contains long-term credentials. Only paste it on a trusted device.</p>
-                <p id="copy-code-status" class="inline-status" role="status" aria-live="polite"></p>
+              <div class="server-heading">
+                <div class="server-title">
+                  <h2 id="server-title" data-i18n="connection">Connection</h2>
+                  <span class="pill" id="server-status" data-state="unknown" hidden></span>
+                </div>
+                <p id="server-summary" class="mono" hidden></p>
               </div>
-              <button type="button" class="btn btn--primary" id="copy-code-btn" disabled
-                aria-describedby="copy-code-note copy-code-status" data-i18n="copyCode">Copy current code</button>
+              <div class="server-actions">
+                <button type="button" class="btn" id="copy-code-btn" disabled hidden
+                  aria-describedby="copy-code-note copy-code-status" data-i18n="copyCode">Copy current code</button>
+                <button type="button" class="btn btn--primary" id="manage-server-btn" hidden
+                  aria-controls="code-editor server-fields" aria-expanded="false" data-i18n="manageServer">Manage server</button>
+              </div>
             </header>
-            <label class="connect-label" for="f-connect-code" data-i18n="codeHint">Paste a code to change servers and reconnect</label>
-            <div class="connect-row">
-              <input
-                id="f-connect-code"
-                type="password"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="aiomne://…  ·  wss://…  ·  ws://…"
-              />
-              <button type="button" class="btn" id="apply-code-btn">Apply</button>
+            <p id="copy-code-note" class="hint" hidden data-i18n="copyCodeNote">Only paste the connection code on a trusted device.</p>
+            <p id="copy-code-status" class="inline-status" role="status" aria-live="polite" hidden></p>
+            <div id="code-editor" hidden>
+              <label class="connect-label" for="f-connect-code" data-i18n="codeHint">Paste a code to change servers and reconnect</label>
+              <div class="connect-row">
+                <input
+                  id="f-connect-code"
+                  type="password"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="aiomne://…  ·  wss://…  ·  ws://…"
+                />
+                <button type="button" class="btn" id="apply-code-btn">Apply</button>
+              </div>
+              <p class="inline-status" id="connect-code-status" role="status" aria-live="polite"></p>
             </div>
-            <p class="inline-status" id="connect-code-status" role="status" aria-live="polite"></p>
           </div>
 
           <div class="panel">
@@ -150,49 +163,51 @@
             </header>
 
             <form id="settings-form" autocomplete="off" spellcheck="false">
-              <label class="field">
-                <span data-i18n="hubUrl">Hub URL</span>
-                <input id="f-hub" type="text" placeholder="ws://127.0.0.1:8787" />
-              </label>
-
-              <label class="field">
-                <span><span data-i18n="hubToken">Hub token</span> <em data-i18n="writeOnly">write-only</em></span>
-                <input id="f-token" type="password" data-i18n-placeholder="tokenHint" placeholder="•••••••• (leave blank to keep the current token)" />
-              </label>
-
-              <div class="row">
+              <fieldset id="server-fields" hidden disabled>
                 <label class="field">
-                  <span data-i18n="room">Room</span>
-                  <input id="f-room" type="text" placeholder="main" />
+                  <span data-i18n="hubUrl">Hub URL</span>
+                  <input id="f-hub" type="text" placeholder="ws://127.0.0.1:8787" />
                 </label>
+
                 <label class="field">
-                  <span data-i18n="name">Name</span>
-                  <input id="f-name" type="text" data-i18n-placeholder="machineHint" placeholder="this machine" />
+                  <span><span data-i18n="hubToken">Hub token</span> <em data-i18n="writeOnly">write-only</em></span>
+                  <input id="f-token" type="password" data-i18n-placeholder="tokenHint" placeholder="•••••••• (leave blank to keep the current token)" />
                 </label>
-              </div>
 
-              <label class="field">
-                <span><span data-i18n="tags">Tags</span> <em data-i18n="comma">comma separated</em></span>
-                <input id="f-tags" type="text" data-i18n-placeholder="tagsHint" placeholder="laptop, office" />
-              </label>
-
-              <div class="field field--e2e">
-                <span><span data-i18n="e2eSecret">E2E secret</span> <em data-i18n="e2eLabel">end-to-end encryption</em></span>
-                <div class="field-row">
-                  <input
-                    id="f-e2e" data-i18n-aria="e2eSecret"
-                    type="password"
-                    autocomplete="off"
-                    spellcheck="false"
-                    data-i18n-placeholder="e2eHint" placeholder="64 hex characters — leave empty to disable E2E"
-                  />
-                  <button type="button" class="btn btn--small" id="e2e-show-btn" aria-pressed="false">Show</button>
-                  <button type="button" class="btn btn--small" id="e2e-copy-btn" data-i18n="copy">Copy</button>
-                  <button type="button" class="btn btn--small" id="e2e-generate-btn" data-i18n="generate">Generate</button>
+                <div class="row">
+                  <label class="field">
+                    <span data-i18n="room">Room</span>
+                    <input id="f-room" type="text" placeholder="main" />
+                  </label>
+                  <label class="field">
+                    <span data-i18n="name">Name</span>
+                    <input id="f-name" type="text" data-i18n-placeholder="machineHint" placeholder="this machine" />
+                  </label>
                 </div>
-                <p class="hint" data-i18n="e2eInfo">The hub relays encrypted data. Use this key on every client that manages this machine.</p>
-                <p class="inline-status" id="e2e-status" role="status" aria-live="polite"></p>
-              </div>
+
+                <label class="field">
+                  <span><span data-i18n="tags">Tags</span> <em data-i18n="comma">comma separated</em></span>
+                  <input id="f-tags" type="text" data-i18n-placeholder="tagsHint" placeholder="laptop, office" />
+                </label>
+
+                <div class="field field--e2e">
+                  <span><span data-i18n="e2eSecret">E2E secret</span> <em data-i18n="e2eLabel">end-to-end encryption</em></span>
+                  <div class="field-row">
+                    <input
+                      id="f-e2e" data-i18n-aria="e2eSecret"
+                      type="password"
+                      autocomplete="off"
+                      spellcheck="false"
+                      data-i18n-placeholder="e2eHint" placeholder="64 hex characters — leave empty to disable E2E"
+                    />
+                    <button type="button" class="btn btn--small" id="e2e-show-btn" aria-pressed="false">Show</button>
+                    <button type="button" class="btn btn--small" id="e2e-copy-btn" data-i18n="copy">Copy</button>
+                    <button type="button" class="btn btn--small" id="e2e-generate-btn" data-i18n="generate">Generate</button>
+                  </div>
+                  <p class="hint" data-i18n="e2eInfo">The hub relays encrypted data. Use this key on every client that manages this machine.</p>
+                  <p class="inline-status" id="e2e-status" role="status" aria-live="polite"></p>
+                </div>
+              </fieldset>
 
               <fieldset class="field modes-field">
                 <legend data-i18n="mode">Mode</legend>

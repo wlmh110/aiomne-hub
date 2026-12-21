@@ -97,8 +97,10 @@ function startMenu(args = [], system = 'zh-CN', preference) {
   state.copy = state.actions['copyConnectionCode:'];
   state.connect = state.actions['connectToServer:'];
   state.connectItem = state.items.find(item => item?.action === 'connectToServer:');
-  state.copyItem = state.items.find(item => item?.action === 'copyConnectionCode:');
-  state.language = state.items.find(item => item?.submenu);
+  state.server = state.items.find(item => item?.submenu?.items.some(child => child?.action === 'copyConnectionCode:'));
+  state.copyItem = state.server.submenu.items.find(item => item?.action === 'copyConnectionCode:');
+  state.switchItem = state.server.submenu.items.find(item => item?.action === 'connectToServer:');
+  state.language = state.items.find(item => item?.submenu?.items.some(child => child?.action === 'chooseLanguage:'));
   state.choose = tag => state.actions['chooseLanguage:'](state.language.submenu.items[tag]);
   return state;
 }
@@ -119,6 +121,8 @@ test('source install starts one Agent without credentials, and allows setup befo
   ui.status = { ok: true, configured: false, connected: false, hub: 'ws://127.0.0.1:8787' };
   ui.refresh();
   assert.equal(ui.connectItem.enabled, true);
+  assert.equal(ui.connectItem.hidden, false);
+  assert.equal(ui.server.hidden, true);
   assert.equal(ui.copyItem.enabled, false);
   assert.match(ui.button.toolTip, /尚未配置/);
   assert.equal(ui.connectItem.title, '粘贴连接码…');
@@ -138,11 +142,49 @@ test('source install starts one Agent without credentials, and allows setup befo
   ui.status.hub = 'wss://example.org';
   ui.refresh();
   assert.match(ui.button.toolTip, /Connecting/);
+  assert.equal(ui.connectItem.hidden, true);
+  assert.equal(ui.server.hidden, false);
+  assert.equal(ui.switchItem.enabled, false); // Setup dialog still running.
   ui.status.connected = true;
   ui.refresh();
   assert.equal(ui.copyItem.enabled, true);
   ui.open();
   assert.deepEqual(ui.opened, ['https://example.org/']);
+});
+
+test('configured clients manage the current server without automatically prompting or exporting', () => {
+  const ui = startMenu(installedArgs);
+  ui.config = { token: 'a'.repeat(64), port: 8791 };
+  ui.status = { ok: true, connected: true, hub: 'wss://example.org:9000/private?token=secret#fragment' };
+  ui.refresh(); // Older agents omit configured.
+  assert.equal(ui.connectItem.hidden, true);
+  assert.equal(ui.server.hidden, false);
+  assert.ok(ui.server.enabled && ui.copyItem.enabled && ui.switchItem.enabled);
+  assert.ok(ui.server.submenu.items.some(item => item?.title === 'example.org:9000'));
+  assert.doesNotMatch(JSON.stringify(ui.items), /private|secret|fragment/);
+  assert.equal(ui.server.title, '管理服务器');
+  assert.equal(ui.switchItem.title, '切换服务器…');
+  ui.choose(2);
+  assert.equal(ui.server.title, '管理伺服器');
+  assert.equal(ui.switchItem.title, '切換伺服器…');
+  ui.choose(3);
+  assert.equal(ui.server.title, 'Manage server');
+  assert.equal(ui.switchItem.title, 'Switch server…');
+  ui.config = null;
+  ui.refresh();
+  assert.equal(ui.connectItem.hidden, true);
+  assert.equal(ui.server.enabled, false);
+  ui.config = { token: 'b'.repeat(64), port: 8791 };
+  ui.status = { ok: true, configured: true, connected: false, hub: 'wss://name:password@example.org' };
+  ui.refresh();
+  assert.equal(ui.connectItem.hidden, true);
+  assert.ok(ui.server.enabled && ui.switchItem.enabled && !ui.copyItem.enabled);
+  assert.doesNotMatch(JSON.stringify(ui.items), /password|example\.org/);
+  assert.deepEqual(ui.launches, []);
+  assert.ok(ui.requests.every(req => req.url.endsWith('/status')));
+  ui.actions[ui.switchItem.action]();
+  assert.equal(ui.switchItem.enabled, false);
+  assert.deepEqual(ui.launches, [{ exe: '/bin/sh', args: [installedArgs[2], '--menu', installedArgs[1]], cwd: undefined }]);
 });
 
 test('startup yields to an existing service and never spawns from a standalone menu', () => {

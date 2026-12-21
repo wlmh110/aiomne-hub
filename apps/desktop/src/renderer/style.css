@@ -729,7 +729,54 @@ input::placeholder {
 
 .panel--connect .panel-head {
   align-items: center;
-  margin-bottom: 10px;
+  margin-bottom: 0;
+  flex-wrap: wrap;
+}
+
+.server-heading {
+  min-width: 0;
+  flex: 1 1 210px;
+}
+
+.server-title,
+.server-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+
+.server-title h2 {
+  margin: 0;
+}
+
+#server-summary {
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+#copy-code-note {
+  margin-top: 10px;
+}
+
+#code-editor {
+  margin-top: 12px;
+}
+
+#server-fields:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.server-actions [hidden],
+.panel--connect [hidden] {
+  display: none;
 }
 
 .panel--connect .btn {

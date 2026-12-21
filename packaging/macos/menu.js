@@ -11,6 +11,7 @@ var nativeApp, statusItem, menu, actions, timer, agentParent;
 var statusLine, modeLine, openItem, refreshItem, quitItem, webAddress, current;
 var copyItem, copyWarning, copyTimer, ringImage;
 var nodePath, connectScript, sourceRoot, connectItem, connectTask, startupPending;
+var serverItem, serverMenu, serverHost, switchItem, hasServer = false;
 var languageItem, languageMenu, languageWarning, languageChoices = [];
 var preference, locale, strings;
 var languageFile = home + '/.aiomne/language.txt';
@@ -20,6 +21,7 @@ var translations = {
     language: '语言', system: '跟随系统', saveFailed: '无法保存语言设置，请检查文件权限。',
     connected: '已连接服务器', connecting: '正在连接服务器…', waiting: '等待本机客户端启动',
     setup: '尚未配置服务器', connect: '粘贴连接码…', starting: '正在启动本机客户端…',
+    manage: '管理服务器', change: '切换服务器…',
     helperFailed: '连接工具不可用，请检查 Node.js 和下载包中的 Connect.command。',
     offline: '后台连接程序未就绪', unknown: '未知权限',
     copy: '复制当前连接码', privateCode: '含长期凭据，仅限自己的可信设备',
@@ -32,6 +34,7 @@ var translations = {
     language: '語言', system: '跟隨系統', saveFailed: '無法儲存語言設定，請檢查檔案權限。',
     connected: '已連線至伺服器', connecting: '正在連線至伺服器…', waiting: '等待本機用戶端啟動',
     setup: '尚未設定伺服器', connect: '貼上連線碼…', starting: '正在啟動本機用戶端…',
+    manage: '管理伺服器', change: '切換伺服器…',
     helperFailed: '連線工具無法使用，請檢查 Node.js 及下載包中的 Connect.command。',
     offline: '背景連線程式尚未就緒', unknown: '未知權限',
     copy: '複製目前的連線碼', privateCode: '含長期憑證，僅限自己的信任裝置',
@@ -44,6 +47,7 @@ var translations = {
     language: 'Language', system: 'Follow system', saveFailed: 'Could not save the language. Check file permissions.',
     connected: 'Connected to server', connecting: 'Connecting to server…', waiting: 'Waiting for the local client',
     setup: 'Server not configured', connect: 'Paste connection code…', starting: 'Starting local client…',
+    manage: 'Manage server', change: 'Switch server…',
     helperFailed: 'Check Node.js and the Connect.command helper in your download.',
     offline: 'Local agent unavailable', unknown: 'Unknown permissions',
     copy: 'Copy current connection code', privateCode: 'Long-term credentials. Use only on your trusted devices.',
@@ -92,6 +96,8 @@ function syncLanguage() {
   strings = translations[locale];
   openItem.title = strings.open;
   connectItem.title = strings.connect;
+  serverMenu.title = serverItem.title = strings.manage;
+  switchItem.title = strings.change;
   copyWarning.title = strings.privateCode;
   refreshItem.title = strings.refresh;
   quitItem.title = strings.quit;
@@ -188,7 +194,7 @@ function connectToServer() {
         !files.fileExistsAtPath(connectScript.replace(/Connect\.command$/, 'connect.mjs'))) throw Error();
     connectTask = quietTask('/bin/sh', [connectScript, '--menu', nodePath]);
     connectTask.launch;
-    connectItem.enabled = false;
+    switchItem.enabled = connectItem.enabled = false;
   } catch (_) {
     connectTask = null;
     var alert = $.NSAlert.alloc.init;
@@ -254,7 +260,12 @@ function refresh() {
   } catch (_) { /* The menu can still be used without Launch Services. */ }
   syncLanguage();
   try { current = localRequest(false); } catch (_) { current = null; }
-  if (current) sourceRoot = null;
+  if (current) {
+    sourceRoot = null;
+    // Older agents could only start with a configured server. Retain the
+    // last known state during a local restart to avoid offering setup again.
+    hasServer = current.configured !== false;
+  }
   if (sourceRoot && startupPending) startSourceAgent();
   startupPending = true;
   webAddress = current && current.configured !== false ? webURL(current.hub) : '';
@@ -266,7 +277,14 @@ function renderStatus() {
   statusLine.title = !current ? (sourceRoot ? strings.starting : strings.waiting)
     : current.connected ? strings.connected : current.configured === false ? strings.setup : strings.connecting;
   modeLine.title = current ? String(current.name || name).slice(0, 48) + ' · ' + (strings.modes[current.mode] || strings.unknown) : strings.offline;
-  connectItem.enabled = !!current && (!connectTask || !connectTask.isRunning);
+  var canConnect = !!current && (!connectTask || !connectTask.isRunning);
+  connectItem.hidden = hasServer;
+  connectItem.enabled = !hasServer && canConnect;
+  serverItem.hidden = !hasServer;
+  serverItem.enabled = hasServer && !!current;
+  serverHost.title = webAddress ? webAddress.replace(/^https?:\/\//, '').slice(0, -1) : '';
+  serverHost.hidden = !webAddress;
+  switchItem.enabled = hasServer && canConnect;
   copyItem.enabled = !!current && current.connected === true;
   copyItem.title = copyTimer ? strings.copied : strings.copy;
   statusItem.button.toolTip = name + ' · ' + (copyTimer ? strings.copied : ObjC.unwrap(statusLine.title));
@@ -320,9 +338,16 @@ function run(argv) {
   modeLine = item('');
   menu.addItem($.NSMenuItem.separatorItem);
   connectItem = item('', 'connectToServer:');
+  serverItem = item('');
+  serverMenu = $.NSMenu.alloc.initWithTitle('');
+  serverMenu.autoenablesItems = false;
+  serverItem.submenu = serverMenu;
+  serverHost = item('', null, serverMenu);
+  switchItem = item('', 'connectToServer:', serverMenu);
+  serverMenu.addItem($.NSMenuItem.separatorItem);
+  copyItem = item('', 'copyConnectionCode:', serverMenu);
+  copyWarning = item('', null, serverMenu);
   openItem = item('', 'openConsole:');
-  copyItem = item('', 'copyConnectionCode:');
-  copyWarning = item('');
   refreshItem = item('', 'update:');
   languageItem = item('');
   languageItem.enabled = true;
