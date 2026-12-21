@@ -138,6 +138,8 @@ if ($runtime -eq 'electron') {
     $env:ELECTRON_RUN_AS_NODE = '1'
 }
 
+# The agent exits if Task Scheduler stops this foreground launcher.
+$env:AIOMNE_TASK_LAUNCHER = '1'
 try {
     & $runtimeExe @arguments 2>&1 | ForEach-Object { Write-Log ([string]$_) }
     $exitCode = $LASTEXITCODE

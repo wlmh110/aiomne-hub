@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -39,7 +39,7 @@ test('invalid settings produce a generic error without credentials', () => {
   }
 });
 
-test('native export requires local auth and a hello_ok for the active socket', { timeout: 20000 }, async (t) => {
+test('native export requires local auth and a hello_ok for the active socket', { timeout: 30000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'aiomne-code-'));
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(server, 'listening');
@@ -69,20 +69,22 @@ test('native export requires local auth and a hello_ok for the active socket', {
     'http.Server.prototype.listen = function(port, host, done) {',
     "  if (host !== '127.0.0.1') throw Error('expected loopback');",
     "  this.once('listening', () => process.send(this.address().port));",
-    '  return listen.call(this, 0, host, done);',
+    '  return listen.call(this, Number(process.env.TEST_BIND_PORT), host, done);',
     '};',
     'await import(' + JSON.stringify(new URL('../src/index.ts', import.meta.url).href) + ');',
   ].join('\n');
-  const firstHello = nextHello();
-  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', bootstrap], {
+  const startAgent = (port = 0) => spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', bootstrap], {
     cwd: new URL('../../../', import.meta.url),
     env: {
       SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOME: home, USERPROFILE: home,
       LOCALAPPDATA: home, APPDATA: home, AIOMNE_TRAY: '0', AIOMNE_CODEX_DISABLE: '1',
-      AIOMNE_MODE: 'plan', AIOMNE_HUB: hub, AIOMNE_TOKEN: token, AIOMNE_ROOM: 'initial', AIOMNE_E2E: e2e,
+      TEST_BIND_PORT: String(port), AIOMNE_MODE: 'plan', AIOMNE_HUB: hub, AIOMNE_TOKEN: token,
+      AIOMNE_ROOM: 'initial', AIOMNE_E2E: port ? '' : e2e, // Duplicate must also be safe with no async key derivation.
     },
-    stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true, timeout: port ? 10000 : 0,
   });
+  const firstHello = nextHello();
+  const child = startAgent();
   let log = '';
   for (const stream of [child.stdout, child.stderr]) stream?.on('data', chunk => { log += chunk; });
   t.after(async () => {
@@ -98,13 +100,15 @@ test('native export requires local auth and a hello_ok for the active socket', {
   });
 
   const [[port], first] = await Promise.all([once(child, 'message'), firstHello]);
-  const localToken = JSON.parse(readFileSync(join(home, '.aiomne', 'local-token.json'), 'utf8')).token;
+  const tokenFile = join(home, '.aiomne', 'local-token.json');
+  const localToken = JSON.parse(readFileSync(tokenFile, 'utf8')).token;
   const endpoint = 'http://127.0.0.1:' + port;
   const request = (method: string, path = '/connection-code', headers = {}, body?: object) => fetch(endpoint + path, {
     method, headers: { 'x-aiomne-token': localToken, ...headers }, body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(4000),
   });
   const state = async () => (await request('GET', '/status')).json();
+  assert.equal((await state()).pid, child.pid);
   assert.equal((await state()).connected, false);
   assert.equal((await request('POST')).status, 409);
   await accept(first);
@@ -133,4 +137,19 @@ test('native export requires local auth and a hello_ok for the active socket', {
   await accept(second);
   assert.deepEqual(await (await request('POST')).json(),
     { ok: true, code: buildConnectionCode({ hub, room: 'changed', token: next }) });
+
+  await t.test('a second Agent exits on a busy port without joining the Hub or rewriting the local token', async () => {
+    // Whitespace detects a rewrite even if the existing token value is reused.
+    appendFileSync(tokenFile, '\n');
+    const before = readFileSync(tokenFile);
+    let joined = false;
+    server.once('connection', () => { joined = true; });
+    const duplicate = startAgent(port);
+    for (const stream of [duplicate.stdout, duplicate.stderr]) stream?.on('data', chunk => { log += chunk; });
+    const [code, signal] = await once(duplicate, 'close');
+    assert.deepEqual({ code, signal, joined, tokenUnchanged: readFileSync(tokenFile).equals(before) },
+      { code: 2, signal: null, joined: false, tokenUnchanged: true });
+    assert.equal((await state()).connected, true);
+    assert.equal((await request('POST')).status, 200);
+  });
 });

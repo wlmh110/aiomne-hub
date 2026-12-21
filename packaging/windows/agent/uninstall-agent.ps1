@@ -69,42 +69,26 @@ catch {
     Write-Step "WARNING: could not remove desktop tray sign-in entry: $($_.Exception.Message)"
 }
 
-# 1) Scheduled task.
+# Always check for a leftover agent, even if the task was already removed.
 try {
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($task) {
-        Write-Step "removing scheduled task '$TaskName' (state: $($task.State))"
-        try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch { }
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    . (Join-Path $agentDir 'agent-lifecycle.ps1')
+    Stop-AIOmneAgentTask -TaskName $TaskName -Entry $agentBundle
+}
+catch {
+    Write-Step "WARNING: could not stop agent: $($_.Exception.Message)"
+}
+
+try {
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
         Write-Step "scheduled task '$TaskName' removed"
-    }
-    else {
-        Write-Step "scheduled task '$TaskName' is not registered"
     }
 }
 catch {
     Write-Step "WARNING: could not remove scheduled task: $($_.Exception.Message)"
 }
 
-# 2) Any leftover agent process started from this installation.
-try {
-    $leftovers = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe' OR Name = 'AIOmne.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -and $_.CommandLine.Contains($agentBundle) })
-    if ($leftovers.Count -eq 0) {
-        Write-Step 'no running agent process found'
-    }
-    else {
-        foreach ($proc in $leftovers) {
-            Write-Step "stopping agent process $($proc.ProcessId)"
-            Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-catch {
-    Write-Step "WARNING: could not enumerate agent processes: $($_.Exception.Message)"
-}
-
-# 3) Optional identity purge.
+# Optional identity purge.
 if ($PurgeData) {
     $stateDir = Join-Path $env:USERPROFILE '.aiomne'
     if (Test-Path -LiteralPath $stateDir) {

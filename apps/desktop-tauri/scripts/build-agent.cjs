@@ -15,6 +15,7 @@
  *     agent-config.json            hub / room / token / mode / name / e2e / tags (defaults)
  *     install-agent.ps1            registers the per-user scheduled task "AIOmne-Agent"
  *     uninstall-agent.ps1          removes the task + stops the agent
+ *     agent-lifecycle.ps1          stops previous agents and checks local API readiness
  *     start-agent.ps1              the task action; runs agent.cjs and logs to %LOCALAPPDATA%
  *     node.exe                     portable Node.js runtime (v22.18.0, win-x64): the Tauri
  *                                  binary embeds no Node.js, so the payload carries its own
@@ -71,6 +72,7 @@ const ESBUILD_DIR = path.join(repoRoot, 'node_modules', 'esbuild');
 const AGENT_FILES = [
   'install-agent.ps1',
   'start-agent.ps1',
+  'agent-lifecycle.ps1',
   'uninstall-agent.ps1',
   'README.txt',
 ];
@@ -327,6 +329,7 @@ async function main() {
     'install-agent.ps1',
     'uninstall-agent.ps1',
     'start-agent.ps1',
+    'agent-lifecycle.ps1',
     'node.exe',
     'README.txt',
     path.join('node_modules', 'systeminformation', 'lib', 'index.js'),

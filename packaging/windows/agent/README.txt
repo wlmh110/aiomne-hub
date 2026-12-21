@@ -20,6 +20,7 @@ agent-runtime.json  Runtime chosen at install time (written by install-agent.ps1
 start-agent.ps1     Launched by the scheduled task; reads the two JSON files above,
                     starts agent.cjs and logs to %LOCALAPPDATA%\AIOmne\logs\agent.log.
 install-agent.ps1   (Re-)registers the per-user scheduled task.
+agent-lifecycle.ps1 Stops previous agents and checks local API readiness.
 uninstall-agent.ps1 Removes the scheduled task and stops the agent (-PurgeData also
                     deletes %USERPROFILE%\.aiomne).
 
@@ -28,9 +29,8 @@ Change hub / room / token after installation
 1. Edit agent-config.json in this folder.
 2. Re-register and start the task:
      powershell -ExecutionPolicy Bypass -File install-agent.ps1
-   or only restart it:
-     Stop-ScheduledTask  -TaskName AIOmne-Agent
-     Start-ScheduledTask -TaskName AIOmne-Agent
+   This stops the previous agent and verifies that the new agent owns the
+   local control API. The hub connection can take longer.
 3. Check the result in %LOCALAPPDATA%\AIOmne\logs\agent.log and in the desktop app
    (tray -> Open AIOmne).
 

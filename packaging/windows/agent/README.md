@@ -17,6 +17,7 @@ Installed files
 | File | Purpose |
 | --- | --- |
 | `install-agent.ps1` | Validates `agent-config.json`, resolves the runtime (bundled `node.exe` -> system Node.js 20+ -> Electron-client fallback), writes `agent-runtime.json` and registers (or updates) the per-user scheduled task `AIOmne-Agent`. Invoked by the NSIS post-install hook and the MSI WixQuietExec custom action; safe to re-run by hand. Supports `-Config`, `-InstallDir`, `-TaskName`, `-DryRun`. |
+| `agent-lifecycle.ps1` | Stops the task and any remaining agent from this installation. Verifies local API ownership and reports the hub connection separately. |
 | `uninstall-agent.ps1` | Removes the scheduled task and stops a running agent. Invoked by the NSIS pre-uninstall hook and the MSI uninstall custom action. `-PurgeData` also deletes `%USERPROFILE%\.aiomne`. |
 | `start-agent.ps1` | Action of the scheduled task: reads `agent-config.json` + `agent-runtime.json`, launches `agent.cjs` with `--hub/--token/--room/--mode/--name/--e2e/--tags`, tees output to `%LOCALAPPDATA%\AIOmne\logs\agent.log`. Falls back to the bundled `node.exe` if the runtime file is missing. |
 | `agent-config.json` | Valid JSON only (comments are not allowed). Fields: `hub` (ws:// or wss://), `room`, `token` (required to connect; empty registers the task but does not start it), `mode` (`plan`, `edit` or `bypass`), `name` (empty = computer name), `e2e` (optional end-to-end secret), `tags` (array of strings). |

@@ -282,6 +282,7 @@ function Get-MsiRegistrationEvidence([string]$MsiPath) {
             'agent-config.json',
             'install-agent.ps1',
             'start-agent.ps1',
+            'agent-lifecycle.ps1',
             'uninstall-agent.ps1',
             'README.txt',
             'node.exe',
@@ -449,7 +450,7 @@ else {
     if ($LASTEXITCODE -ne 0) { Fail "bundled agent smoke test failed (staged node.exe agent.cjs --help exit $LASTEXITCODE)" }
     Write-Info 'agent.cjs:       --help OK (staged node.exe)'
 
-    foreach ($ps1 in @('install-agent.ps1', 'uninstall-agent.ps1', 'start-agent.ps1')) {
+    foreach ($ps1 in @('install-agent.ps1', 'uninstall-agent.ps1', 'start-agent.ps1', 'agent-lifecycle.ps1')) {
         $tokens = $null
         $errors = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $StagedAgent $ps1), [ref]$tokens, [ref]$errors)
@@ -626,7 +627,7 @@ if ($Sign) {
 
 Write-Host ''
 Write-Host '  Bundled agent payload (installed as <install>\agent by both installers)' -ForegroundColor Green
-foreach ($file in @('node.exe', 'agent.cjs', 'agent-config.json', 'install-agent.ps1', 'uninstall-agent.ps1', 'start-agent.ps1', 'README.txt',
+foreach ($file in @('node.exe', 'agent.cjs', 'agent-config.json', 'install-agent.ps1', 'uninstall-agent.ps1', 'start-agent.ps1', 'agent-lifecycle.ps1', 'README.txt',
     'codex-approvals\AIOmne.Codex.exe', 'codex-approvals\bridge.cjs')) {
     $item = Get-Item -LiteralPath (Join-Path $StagedAgent $file)
     Write-Host ("    {0,-22} {1,12} bytes" -f $file, $item.Length)
@@ -688,6 +689,7 @@ else {
             'agent\agent-config.json',
             'agent\install-agent.ps1',
             'agent\start-agent.ps1',
+            'agent\agent-lifecycle.ps1',
             'agent\uninstall-agent.ps1',
             'agent\README.txt',
             'agent\node.exe',

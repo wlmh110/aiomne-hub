@@ -1,6 +1,6 @@
 // Local control API for the desktop client on the same machine.
 //
-//   GET  /status   → { ok, version, id, name, mode, hub, room, connected, peers, caps }
+//   GET  /status   → { ok, pid, version, id, name, mode, hub, room, connected, peers, caps }
 //   GET  /config   → { ok, config: { id, hub, token: masked, hasToken, room, name, tags, mode } }
 //   POST /connection-code → { ok, code } (native desktop only, after Hub hello_ok)
 //   POST /config   → { ok, config, reconnecting:true }   (hub, token, room, name, tags, mode)
@@ -271,7 +271,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
   if (req.method === 'GET' && url.pathname === '/status') {
-    sendJson(res, 200, { ok: true, ...runtime.status() });
+    sendJson(res, 200, { ok: true, pid: process.pid, ...runtime.status() });
     return;
   }
   if (req.method === 'GET' && url.pathname === '/config') {
@@ -305,10 +305,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
 export function startLocalApi(runtime: LocalApiRuntime, opts: { port?: number } = {}): Promise<LocalApiHandle> {
   const port = opts.port ?? LOCAL_API_PORT;
-  const tokenInfo = ensureLocalToken(port);
-  const token = tokenInfo.token;
-
-  const server = http.createServer((req, res) => {
+  const server = http.createServer();
+  const serve = (token: string): http.RequestListener => (req, res) => {
     handleRequest(req, res, runtime, token).catch((e: unknown) => {
       if (res.headersSent) {
         res.end();
@@ -318,7 +316,7 @@ export function startLocalApi(runtime: LocalApiRuntime, opts: { port?: number } 
       const status = e instanceof AgentError && e.code === 'BAD_REQUEST' ? 400 : e instanceof AgentError && e.code === 'NOT_FOUND' ? 404 : 500;
       sendJson(res, status, { ok: false, code: err.code, error: err.message });
     });
-  });
+  };
 
   return new Promise<LocalApiHandle>((resolve, reject) => {
     const onError = (e: NodeJS.ErrnoException): void => {
@@ -328,6 +326,10 @@ export function startLocalApi(runtime: LocalApiRuntime, opts: { port?: number } 
     server.listen(port, LOCAL_API_HOST, () => {
       server.off('error', onError);
       server.on('error', (e) => console.error('[agent] local API error:', (e as Error).message));
+      // A failed second instance must never rewrite the active desktop token.
+      const tokenInfo = ensureLocalToken(port);
+      const token = tokenInfo.token;
+      server.on('request', serve(token));
       resolve({
         server,
         host: LOCAL_API_HOST,

@@ -12,7 +12,7 @@
          generate build-resources\icon.ico (multi-size) + icon.png
     3. stage the agent in packaging\windows\stage\agent:
          esbuild single-file CommonJS bundle of packages\agent\src\index.ts (agent.cjs),
-         install-agent.ps1 / uninstall-agent.ps1 / start-agent.ps1 / agent-config.json /
+         install-agent.ps1 / uninstall-agent.ps1 / start-agent.ps1 / agent-lifecycle.ps1 / agent-config.json /
          README.txt, then smoke-test the bundle with `agent.cjs --help`
     4. electron-builder: NSIS installer (per-user, perMachine:false, no admin) ->
          dist-installer\AIOmne-Setup-<version>.exe
@@ -200,7 +200,7 @@ if (Test-Path -LiteralPath $StageRoot) { Remove-Item -LiteralPath $StageRoot -Re
 New-Item -ItemType Directory -Force -Path $StageAgentDir | Out-Null
 
 Invoke-NodeScript -Script $AgentDefaults -Arguments @('stage', $StageAgentDir)
-foreach ($name in @('install-agent.ps1', 'uninstall-agent.ps1', 'start-agent.ps1', 'install-dsh-bridge.ps1', 'README.txt')) {
+foreach ($name in @('install-agent.ps1', 'uninstall-agent.ps1', 'start-agent.ps1', 'agent-lifecycle.ps1', 'install-dsh-bridge.ps1', 'README.txt')) {
     $from = Join-Path $AgentSourceDir $name
     if (-not (Test-Path -LiteralPath $from)) { throw "agent resource missing: $from" }
     Copy-Item -LiteralPath $from -Destination (Join-Path $StageAgentDir $name) -Force
@@ -239,7 +239,7 @@ if (-not $SkipAgentSmokeTest) {
 
 # Also validate the config/registration script syntax without registering anything.
 Invoke-NodeScript -Script $AgentDefaults -Arguments @('verify', $StageAgentDir)
-foreach ($ps1 in @('install-agent.ps1', 'uninstall-agent.ps1', 'start-agent.ps1')) {
+foreach ($ps1 in @('install-agent.ps1', 'uninstall-agent.ps1', 'start-agent.ps1', 'agent-lifecycle.ps1')) {
     $tokens = $null
     $errors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $StageAgentDir $ps1), [ref]$tokens, [ref]$errors)
@@ -333,7 +333,7 @@ $signature = Get-AuthenticodeSignature -LiteralPath $artifact
 
 $unpackedDir = Join-Path $OutputDir 'win-unpacked'
 $unpackedAgentDir = Join-Path $unpackedDir 'resources\agent'
-$expectedResources = @('agent.cjs', 'agent-config.json', 'install-agent.ps1', 'uninstall-agent.ps1', 'start-agent.ps1', 'README.txt',
+$expectedResources = @('agent.cjs', 'agent-config.json', 'install-agent.ps1', 'uninstall-agent.ps1', 'start-agent.ps1', 'agent-lifecycle.ps1', 'README.txt',
     'codex-approvals\AIOmne.Codex.exe', 'codex-approvals\bridge.cjs')
 
 $missing = @()

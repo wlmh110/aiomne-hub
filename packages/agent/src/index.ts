@@ -540,19 +540,6 @@ const localRuntime: LocalApiRuntime = {
   metrics: () => metrics.sample(),
 };
 
-function startLocalControlApi(): void {
-  startLocalApi(localRuntime, { port: LOCAL_API_PORT })
-    .then((handle) => {
-      localApi = handle;
-      startMacMenu();
-      console.log(`[agent] local control API on http://${handle.host}:${handle.port} (token file ${handle.tokenFile})`);
-    })
-    .catch((e: unknown) => {
-      // Port taken / home read-only: the agent still reports to the hub.
-      console.error(`[agent] local control API unavailable: ${(e as Error).message}`);
-    });
-}
-
 /* ---------------------------------------------------------------- lifecycle */
 
 function shutdown(reason: string): void {
@@ -593,6 +580,20 @@ process.on('unhandledRejection', (e) => {
 console.log(`[agent] aiomne-agent ${VERSION} starting (id ${cfg.id.slice(0, 8)}) mode=${mode} caps=${Object.keys(caps).length}`);
 
 async function bootstrap(): Promise<void> {
+  // Task Scheduler may stop just the hidden launcher. Its direct child must
+  // release the desktop port too. Standalone CLI agents have no such owner.
+  const managed = process.platform === 'win32' && process.env.AIOMNE_TASK_LAUNCHER === '1';
+  delete process.env.AIOMNE_TASK_LAUNCHER;
+  if (managed) {
+    const launcher = process.ppid;
+    setInterval(() => {
+      try {
+        process.kill(launcher, 0); // existence probe, no signal
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') shutdown('task launcher exited');
+      }
+    }, 1000).unref();
+  }
   if (cfg.e2e) {
     updatingEncryption = true;
     try {
@@ -603,8 +604,21 @@ async function bootstrap(): Promise<void> {
     caps.e2e = 1;
     console.log('[agent] end-to-end encryption enabled — the hub only sees ciphertext');
   }
-  connect();
+  // Only the owner of the desktop API may advertise this identity to the Hub.
+  // Allow a stopped task's previous child a moment to observe launcher exit.
+  for (let attempt = 0; !shuttingDown; attempt++) {
+    try {
+      localApi = await startLocalApi(localRuntime, { port: LOCAL_API_PORT });
+      break;
+    } catch (err) {
+      if (!managed || !(err instanceof AgentError) || err.code !== 'BUSY' || attempt >= 6) throw err;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  }
+  if (!localApi || shuttingDown) return;
+  console.log(`[agent] local control API on http://${localApi.host}:${localApi.port} (token file ${localApi.tokenFile})`);
+  startMacMenu();
+  await connect();
 }
 
-void bootstrap();
-startLocalControlApi();
+void bootstrap().catch((err: unknown) => die(`startup failed: ${toFleetError(err).message}`));

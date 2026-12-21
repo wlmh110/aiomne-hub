@@ -45,6 +45,7 @@ function Write-Step([string]$Message) {
 }
 
 $agentDir = $PSScriptRoot
+. (Join-Path $agentDir 'agent-lifecycle.ps1')
 $startScript = Join-Path $agentDir 'start-agent.ps1'
 $agentBundle = Join-Path $agentDir 'agent.cjs'
 if (Test-Path -LiteralPath (Join-Path $agentDir 'agent-config.example.json')) {
@@ -288,24 +289,11 @@ if ($DryRun) {
     return
 }
 
-# Remove the previous registration/process so an upgrade never leaves two agents fighting
-# over the local control API port.
-$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-if ($existing) {
+# A launcher may have exited while its Node process still owns the local API.
+Stop-AIOmneAgentTask -TaskName $TaskName -Entry $agentBundle
+if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Write-Step "removing previous scheduled task '$TaskName'"
-    try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch { }
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-}
-try {
-    Get-CimInstance Win32_Process -Filter "Name = 'node.exe' OR Name = 'AIOmne.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($agentBundle) } |
-        ForEach-Object {
-            Write-Step "stopping previous agent process $($_.ProcessId)"
-            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-        }
-}
-catch {
-    Write-Step "WARNING: could not enumerate running agent processes: $($_.Exception.Message)"
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
 }
 
 $action = New-ScheduledTaskAction -Execute $powershellExe -Argument $arguments -WorkingDirectory $agentDir
@@ -321,16 +309,25 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Se
     -Principal $principal -Description 'AIOmne agent - connects this machine to your hub' | Out-Null
 Write-Step "registered scheduled task '$TaskName'"
 
-if ($token) {
-    Start-ScheduledTask -TaskName $TaskName
-    Write-Step "task started; agent is connecting to room '$room'"
+try {
+    if ($token) {
+        Start-ScheduledTask -TaskName $TaskName
+        if (Wait-AIOmneAgentReady -Entry $agentBundle) {
+            Write-Step 'local control API ready and connected to the hub'
+        }
+        else {
+            Write-Step 'local control API ready, waiting for the hub connection'
+        }
+    }
+    else {
+        Write-Step 'task registered but NOT started: agent-config.json has an empty token.'
+        Write-Step "edit $installedConfig (or reinstall with --config=<path>), then run:"
+        Write-Step "  Start-ScheduledTask -TaskName $TaskName"
+    }
 }
-else {
-    Write-Step 'task registered but NOT started: agent-config.json has an empty token.'
-    Write-Step "edit $installedConfig (or reinstall with --config=<path>), then run:"
-    Write-Step "  Start-ScheduledTask -TaskName $TaskName"
+finally {
+    Register-AIOmneTray -Root $InstallDir
 }
-Register-AIOmneTray -Root $InstallDir
 
 # ---------------------------------------------------------------- DSH bridge
 # Best-effort: when this machine runs the DSH desktop app, install the AIOmne
