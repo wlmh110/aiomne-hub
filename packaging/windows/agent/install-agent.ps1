@@ -12,13 +12,14 @@
     powershell -ExecutionPolicy Bypass -File install-agent.ps1 -Config C:\path\agent-config.json
     powershell -ExecutionPolicy Bypass -File install-agent.ps1 -DryRun
 
-  It reads hub / room / token / mode / name / e2e / tags from agent-config.json (default:
-  next to this script), resolves a runtime (the portable Node.js bundled next to this
+  It optionally imports hub / room / token / mode / name / e2e / tags from agent-config.json
+  (default: next to this script), resolves a runtime (the portable Node.js bundled next to this
   script when present, otherwise a system Node.js 20+; the Electron client may fall back
   to its own Electron binary in ELECTRON_RUN_AS_NODE mode), writes agent-runtime.json and
   registers the task "AIOmne-Agent" for the current user at logon. No admin rights
   needed: the task lives in the user's own Task Scheduler folder and the app is a
-  per-user install.
+  per-user install. Without connection settings it still starts the local desktop API.
+  The desktop tray starts at sign-in when installed. Headless installs skip the tray.
 
   The Tauri desktop installer bundles node.exe in this folder, so the machine running the
   agent does not need Node.js installed. The Tauri binary embeds no Node.js, therefore the
@@ -111,7 +112,7 @@ function Read-AgentConfig([string]$Path) {
         throw "agent config not found: $Path"
     }
     try {
-        return Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        return Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
     }
     catch {
         throw "agent config is not valid JSON: $Path"
@@ -124,7 +125,12 @@ function Get-ConfigText($Object, [string]$Name, [string]$Default) {
     return ([string]$value).Trim()
 }
 
-$cfg = Read-AgentConfig $Config
+if ($Config -eq $installedConfig -and !(Test-Path -LiteralPath $Config)) {
+    $cfg = @{}
+}
+else {
+    $cfg = Read-AgentConfig $Config
+}
 
 $hub = Get-ConfigText $cfg 'hub' 'ws://127.0.0.1:8787'
 $token = Get-ConfigText $cfg 'token' ''
@@ -136,7 +142,7 @@ $e2e = Get-ConfigText $cfg 'e2e' ''
 # End-to-end encryption is the DEFAULT: keep the configured secret, otherwise
 # mint one. The hub never receives it; every agent and UI in the fleet must use
 # the same value (this machine stores a copy for the operator).
-if (-not $e2e) {
+if ($token -and !$e2e) {
     $bytes = New-Object byte[] 32
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
     $e2e = ($bytes | ForEach-Object { $_.ToString('x2') }) -join ''
@@ -151,21 +157,21 @@ if ($cfg.tags) {
 
 if (-not $room) { $room = 'main' }
 if (-not $name) { $name = $env:COMPUTERNAME }
+if (!$hub -and !$token) { $hub = 'ws://127.0.0.1:8787' }
 if (-not $hub) { throw 'agent config: hub must not be empty' }
 if (-not ($hub -match '^(wss?|https?)://')) { throw 'agent config: invalid hub URL (expected ws:// or wss://)' }
 if (@('plan', 'edit', 'bypass') -notcontains $mode) {
     throw "agent config: invalid mode '$mode' (expected plan, edit or bypass)"
 }
-if (-not $token) {
-    Write-Step 'WARNING: token is empty; the agent cannot connect until a room token is configured.'
+if ($token) {
+    Write-Step "import:   $Config"
+}
+else {
+    Write-Step 'config:   keeping desktop settings, if present'
 }
 
-Write-Step "config:   $Config"
-Write-Step "room:     $room"
-Write-Step "mode:     $mode"
-Write-Step "name:     $name"
-
-# Normalize/save the effective config so the scheduled task always starts from one stable file.
+# A non-empty installer config provisions the user profile once. The scheduled
+# task must never replay the template over settings saved later in the desktop.
 $effective = [ordered]@{
     hub   = $hub
     room  = $room
@@ -264,22 +270,10 @@ $runtimeInfo = [ordered]@{
     electronExe = $electronExe
     generatedAt = (Get-Date).ToString('o')
 }
-if (-not $DryRun) {
-    [System.IO.File]::WriteAllText($installedConfig, $json, $utf8NoBom)
-    Write-Step "config:   written to $installedConfig"
-    $e2eDir = Join-Path $env:USERPROFILE '.aiomne'
-    [void][System.IO.Directory]::CreateDirectory($e2eDir)
-    $e2eFile = Join-Path $e2eDir 'e2e-secret.txt'
-    [System.IO.File]::WriteAllText($e2eFile, $e2e + "`r`n", $utf8NoBom)
-    Write-Step "e2e:      enabled (secret saved to $e2eFile)"
-    [System.IO.File]::WriteAllText((Join-Path $agentDir 'agent-runtime.json'), (($runtimeInfo | ConvertTo-Json -Depth 3) + "`r`n"), $utf8NoBom)
-}
-
 $powershellExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 if (-not (Test-Path -LiteralPath $powershellExe)) { $powershellExe = 'powershell.exe' }
 
-$arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Config "{1}"' -f `
-    $startScript, $installedConfig
+$arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $startScript
 
 Write-Step "task:     $TaskName (at logon, current user, hidden)"
 if ($DryRun) {
@@ -289,8 +283,30 @@ if ($DryRun) {
     return
 }
 
+# Validate a pre-existing profile before stopping the task. The empty installer
+# template must never create or change a profile or its encryption secret.
+if ($token) {
+    $profileDir = Join-Path $env:USERPROFILE '.aiomne'
+    $profilePath = Join-Path $profileDir 'agent.json'
+    $settingsToSave = [ordered]@{}
+    if (Test-Path -LiteralPath $profilePath) {
+        $previous = Read-AgentConfig $profilePath
+        foreach ($item in $previous.PSObject.Properties) { $settingsToSave[$item.Name] = $item.Value }
+    }
+    if (!$settingsToSave['id']) { $settingsToSave['id'] = [guid]::NewGuid().ToString() }
+    foreach ($key in $effective.Keys) { $settingsToSave[$key] = $effective[$key] }
+}
+
+[IO.File]::WriteAllText((Join-Path $agentDir 'agent-runtime.json'), (($runtimeInfo | ConvertTo-Json -Depth 3) + "`r`n"), $utf8NoBom)
 # A launcher may have exited while its Node process still owns the local API.
 Stop-AIOmneAgentTask -TaskName $TaskName -Entry $agentBundle
+if ($token) {
+    [void][IO.Directory]::CreateDirectory($profileDir)
+    [IO.File]::WriteAllText($installedConfig, $json, $utf8NoBom)
+    [IO.File]::WriteAllText($profilePath, (($settingsToSave | ConvertTo-Json -Depth 6) + "`r`n"), $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $profileDir 'e2e-secret.txt'), $e2e + "`r`n", $utf8NoBom)
+    Write-Step 'config:   imported connection settings for this user'
+}
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Write-Step "removing previous scheduled task '$TaskName'"
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
@@ -310,19 +326,16 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Se
 Write-Step "registered scheduled task '$TaskName'"
 
 try {
-    if ($token) {
-        Start-ScheduledTask -TaskName $TaskName
-        if (Wait-AIOmneAgentReady -Entry $agentBundle) {
-            Write-Step 'local control API ready and connected to the hub'
-        }
-        else {
-            Write-Step 'local control API ready, waiting for the hub connection'
-        }
+    Start-ScheduledTask -TaskName $TaskName
+    $configured = $null
+    if (Wait-AIOmneAgentReady -Entry $agentBundle -Configured ([ref]$configured)) {
+        Write-Step 'local control API ready and connected to the hub'
+    }
+    elseif ($configured -eq $false) {
+        Write-Step 'local control API ready. Paste a connection code in the desktop app to connect.'
     }
     else {
-        Write-Step 'task registered but NOT started: agent-config.json has an empty token.'
-        Write-Step "edit $installedConfig (or reinstall with --config=<path>), then run:"
-        Write-Step "  Start-ScheduledTask -TaskName $TaskName"
+        Write-Step 'local control API ready, waiting for the hub connection'
     }
 }
 finally {

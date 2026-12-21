@@ -1,6 +1,6 @@
 // Local control API for the desktop client on the same machine.
 //
-//   GET  /status   → { ok, pid, version, id, name, mode, hub, room, connected, peers, caps }
+//   GET  /status   → { ok, pid, version, id, name, mode, hub, room, configured, connected, peers, caps }
 //   GET  /config   → { ok, config: { id, hub, token: masked, hasToken, room, name, tags, mode } }
 //   POST /connection-code → { ok, code } (native desktop only, after Hub hello_ok)
 //   POST /config   → { ok, config, reconnecting:true }   (hub, token, room, name, tags, mode)
@@ -34,6 +34,7 @@ export interface LocalStatus {
   mode: AgentMode;
   hub: string;
   room: string;
+  configured: boolean;
   connected: boolean;
   peers: AgentInfo[];
   caps: Capabilities;
@@ -285,7 +286,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       patch.e2e = randomBytes(32).toString('hex');
     }
     const config = await runtime.applyConfig(patch);
-    sendJson(res, 200, { ok: true, config, reconnecting: true });
+    sendJson(res, 200, { ok: true, config, reconnecting: config.hasToken });
     return;
   }
   if (req.method === 'POST' && url.pathname === '/mode') {

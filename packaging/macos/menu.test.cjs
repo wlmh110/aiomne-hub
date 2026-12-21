@@ -9,7 +9,7 @@ const ts = require('typescript');
 
 function startMenu(args = [], system = 'zh-CN', preference) {
   const state = { parent: 42, actions: {}, requests: [], opened: [], button: {}, items: [], system, preference, writes: [],
-    alerts: [], clipboard: 'unchanged' };
+    alerts: [], launches: [], clipboard: 'unchanged' };
   const app = { setActivationPolicy: p => assert.equal(p, 1), terminate() { state.quit = true; } };
   function makeMenu(title) {
     const items = title === 'AIOmne' ? state.items : [];
@@ -52,7 +52,8 @@ function startMenu(args = [], system = 'zh-CN', preference) {
       NSMenu: { alloc: { initWithTitle: makeMenu } },
       NSMenuItem: { alloc: { initWithTitleActionKeyEquivalent: (title, action) => ({ title, action }) } },
       NSFileManager: { defaultManager: {
-        fileExistsAtPath: () => state.installed,
+        fileExistsAtPath: file => file.endsWith('.plist') ? state.installed : !state.missing,
+        isExecutableFileAtPath: file => !!file && !state.missing,
         createDirectoryAtPathWithIntermediateDirectoriesAttributesError: dir => dir === '/test/.aiomne',
       } },
       NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count: state.packaged ? 1 : 0 }) },
@@ -70,6 +71,12 @@ function startMenu(args = [], system = 'zh-CN', preference) {
         terminationStatus: 0,
         get launch() {
           const args = this.arguments, url = args.at(-1);
+          if (this.launchPath !== '/usr/bin/curl') {
+            state.launches.push({ exe: this.launchPath, args: Array.from(args), cwd: this.currentDirectoryPath });
+            if (this.launchPath === '/usr/bin/nc') this.terminationStatus = state.busy ? 0 : 1;
+            if (this.launchPath === '/bin/sh') this.isRunning = true;
+            return;
+          }
           const req = { exe: this.launchPath, args, url };
           state.requests.push(req);
           this.standardInput.fileHandleForWriting.writeData = header => { req.header = header; };
@@ -88,11 +95,74 @@ function startMenu(args = [], system = 'zh-CN', preference) {
   state.refresh = state.actions['update:'];
   state.open = state.actions['openConsole:'];
   state.copy = state.actions['copyConnectionCode:'];
+  state.connect = state.actions['connectToServer:'];
+  state.connectItem = state.items.find(item => item?.action === 'connectToServer:');
   state.copyItem = state.items.find(item => item?.action === 'copyConnectionCode:');
   state.language = state.items.find(item => item?.submenu);
   state.choose = tag => state.actions['chooseLanguage:'](state.language.submenu.items[tag]);
   return state;
 }
+
+const installedArgs = ['--installed', '/opt/homebrew/bin/node', '/My Project/packaging/macos/Connect.command', '/My Project'];
+
+test('source install starts one Agent without credentials, and allows setup before the first connection', () => {
+  const ui = startMenu(installedArgs);
+  assert.equal(ui.connectItem.enabled, false);
+  assert.deepEqual(ui.launches, []);
+  ui.refresh();
+  ui.refresh();
+  assert.deepEqual(ui.launches, [
+    { exe: '/usr/bin/nc', args: ['-z', '-w', '1', '127.0.0.1', '8791'], cwd: undefined },
+    { exe: installedArgs[1], args: ['--import', 'tsx', '/My Project/packages/agent/src/index.ts'], cwd: '/My Project' },
+  ]);
+  ui.config = { token: 'a'.repeat(64), port: 8791 };
+  ui.status = { ok: true, configured: false, connected: false, hub: 'ws://127.0.0.1:8787' };
+  ui.refresh();
+  assert.equal(ui.connectItem.enabled, true);
+  assert.equal(ui.copyItem.enabled, false);
+  assert.match(ui.button.toolTip, /尚未配置/);
+  assert.equal(ui.connectItem.title, '粘贴连接码…');
+  ui.choose(2);
+  assert.equal(ui.connectItem.title, '貼上連線碼…');
+  ui.choose(3);
+  assert.equal(ui.connectItem.title, 'Paste connection code…');
+  ui.open();
+  assert.deepEqual(ui.opened, []);
+  ui.connect();
+  ui.refresh();
+  ui.connect();
+  assert.equal(ui.launches.length, 3);
+  assert.deepEqual(ui.launches[2], { exe: '/bin/sh', args: [installedArgs[2], '--menu', installedArgs[1]], cwd: undefined });
+  assert.ok(!JSON.stringify(ui.launches).includes(ui.config.token));
+  ui.status.configured = true;
+  ui.status.hub = 'wss://example.org';
+  ui.refresh();
+  assert.match(ui.button.toolTip, /Connecting/);
+  ui.status.connected = true;
+  ui.refresh();
+  assert.equal(ui.copyItem.enabled, true);
+  ui.open();
+  assert.deepEqual(ui.opened, ['https://example.org/']);
+});
+
+test('startup yields to an existing service and never spawns from a standalone menu', () => {
+  const external = startMenu(installedArgs);
+  external.config = { token: 'a'.repeat(64), port: 8791 };
+  external.status = { ok: true, connected: true };
+  external.refresh();
+  external.config = null;
+  external.refresh();
+  assert.deepEqual(external.launches, []);
+  const busy = startMenu(installedArgs);
+  busy.busy = true;
+  busy.refresh();
+  assert.deepEqual(busy.launches.map(t => t.exe), ['/usr/bin/nc']);
+  for (const args of [[], installedArgs.slice(0, 3), ['--agent', '42', ...installedArgs.slice(1)]]) {
+    const ui = startMenu(args);
+    ui.refresh();
+    assert.deepEqual(ui.launches, []);
+  }
+});
 
 test('the first macOS display language wins over the region, with English fallback', () => {
   for (const [tag, label] of [['zh', '语言'], ['zh-Hans-HK', '语言'], ['zh_SG', '语言'],
@@ -340,7 +410,7 @@ test('only a Mac desktop user without a login item starts the helper, with a cle
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
   const calls = [];
   const entry = '/repo/packages/agent/src/index.ts';
-  const process = { platform: 'win32', argv: ['node', entry], env: { AIOMNE_TOKEN: 'private' }, getuid: () => 501, pid: 42 };
+  const process = { platform: 'win32', argv: ['node', entry], execPath: '/opt/bin/node', env: { AIOMNE_TOKEN: 'private' }, getuid: () => 501, pid: 42 };
   let installed = false;
   let owner = 501;
   const modules = {
@@ -365,6 +435,7 @@ test('only a Mac desktop user without a login item starts the helper, with a cle
   exports.startMacMenu();
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], '/usr/bin/osascript');
-  assert.deepEqual([...calls[0][1]], ['-l', 'JavaScript', '/repo/packaging/macos/menu.js', '--agent', '42']);
+  assert.deepEqual([...calls[0][1]], ['-l', 'JavaScript', '/repo/packaging/macos/menu.js', '--agent', '42',
+    '/opt/bin/node', '/repo/packaging/macos/Connect.command']);
   assert.ok(!JSON.stringify(calls).includes('private'));
 });

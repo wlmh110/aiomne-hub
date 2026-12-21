@@ -55,6 +55,7 @@ export interface LocalToken {
 }
 
 interface RawStatus {
+  configured?: unknown;
   mode?: unknown;
   hub?: unknown;
   room?: unknown;
@@ -64,6 +65,7 @@ interface RawStatus {
 }
 
 interface RawConfig {
+  hasToken?: unknown;
   hub?: unknown;
   room?: unknown;
   name?: unknown;
@@ -117,6 +119,7 @@ function normalizeStatus(raw: RawStatus): AgentStatus {
     room: asString(raw.room),
     mode: isAgentMode(raw.mode) ? raw.mode : 'plan',
     connected: raw.connected === true,
+    configured: typeof raw.configured === 'boolean' ? raw.configured : undefined,
   };
 }
 
@@ -130,6 +133,7 @@ function normalizeConfig(raw: RawConfig): AgentConfig {
     room: asString(raw.room),
     name: asString(raw.name),
     tags,
+    hasToken: typeof raw.hasToken === 'boolean' ? raw.hasToken : undefined,
     mode: isAgentMode(raw.mode) ? raw.mode : 'plan',
     e2e,
     hasE2e: raw.hasE2e === true || e2e.length > 0,

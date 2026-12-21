@@ -90,7 +90,21 @@ Assert-AgentMatch $bundle ('{0} "{1}" --help' -f $node, $bundle) $false
     $fixture = '{"id":"device","hub":"ws://localhost","token":"fixture-only","mode":"edit","room":"saved"}'
     try {
         $env:USERPROFILE = $env:LOCALAPPDATA = $profileRoot
+        & $installer -DryRun
+        if (Test-Path -LiteralPath $launcher) { throw 'Dry run created a launcher' }
+        try {
+            & $installer
+            throw 'Expected the action stub'
+        } catch {
+            if ($_.Exception.Message -ne 'Test launcher written') { throw }
+        }
+        if (!(Test-Path -LiteralPath $launcher) -or (Test-Path -LiteralPath $config)) {
+            throw 'First run must create a launcher without inventing a connection'
+        }
+        Remove-Item -LiteralPath $launcher
         [IO.Directory]::CreateDirectory((Split-Path -Parent $config)) | Out-Null
+        [IO.File]::WriteAllText($config, '{"id":"unpaired"}')
+        & $installer -UseSavedConfig -DryRun
         [IO.File]::WriteAllText($config, $fixture)
         & $installer -UseSavedConfig -DryRun
         if (Test-Path -LiteralPath $launcher) { throw 'Dry run created a launcher' }
@@ -101,6 +115,13 @@ Assert-AgentMatch $bundle ('{0} "{1}" --help' -f $node, $bundle) $false
             if ($_.Exception.Message -ne 'Test launcher written') { throw }
         }
         if ([IO.File]::ReadAllText($config) -cne $fixture) { throw 'Upgrade changed saved settings' }
+        try {
+            & $installer -Hub 'ws://different.invalid'
+            throw 'Expected the action stub'
+        } catch {
+            if ($_.Exception.Message -ne 'Test launcher written') { throw }
+        }
+        if ([IO.File]::ReadAllText($config) -cne $fixture) { throw 'Empty token changed saved settings' }
         $vbs = [IO.File]::ReadAllText($launcher)
         if ($vbs -notmatch 'AIOMNE_TASK_LAUNCHER' -or $vbs -notmatch '--import tsx' -or
             $vbs -match 'fixture-only|cli\.mjs') { throw 'Invalid launcher' }

@@ -78,6 +78,11 @@ try {
   }
   throw Error();
 } catch {
-  console.error(failure);
+  if (process.argv[3] === '--menu') {
+    // Only localized, static failure text leaves the helper. Never echo input.
+    spawnSync('/usr/bin/osascript', ['-e', 'on run argv',
+      '-e', 'display dialog (item 1 of argv) with title "AIOmne" buttons {"OK"} default button 1 with icon caution',
+      '-e', 'end run', failure], { stdio: 'ignore' });
+  } else console.error(failure);
   process.exitCode = 1;
 }

@@ -61,7 +61,9 @@ npm run start:server -- --host 127.0.0.1 --static ../aiomne-webui/apps/web/dist
 
 ## 每台设备上的 Agent
 
-Agent 主动连接 Hub，设备无需开放入站端口。先设置与 Hub 一致的
+无需提前填写服务器信息。运行 `npm run start:agent`，再打开桌面端，在「设置连接」中粘贴连接码。Mac 也可按 [菜单栏说明](../packaging/macos/README.md) 启动。首次启动仅提供有本地令牌保护的回环接口，配对后自动连接，重启会沿用设置。
+
+如需手动指定服务器，Agent 主动连接 Hub，设备无需开放入站端口。先设置与 Hub 一致的
 `AIOMNE_TOKEN`。使用端到端加密时，给 Agent 设置独立的 `AIOMNE_E2E`，
 并在 WebUI 填入相同的 E2E 密钥。该密钥只在 Agent 和 WebUI 使用。
 在 Hub 所在机器上，可这样手动运行只读 Agent。
@@ -76,7 +78,7 @@ node --import tsx packages/agent/src/index.ts --hub ws://127.0.0.1:8787 --room m
 
 ### Windows 登录时启动
 
-在目标电脑的 PowerShell 中设置 `AIOMNE_HUB` 和 `AIOMNE_TOKEN`，再执行安装脚本。
+可直接执行 `.\packaging\windows\install.ps1`，启动时保留已有配置，未配置时等待桌面设置。需要预先连接服务器时，在目标电脑的 PowerShell 中设置 `AIOMNE_HUB` 和 `AIOMNE_TOKEN`，再执行以下命令。
 
 ```powershell
 .\packaging\windows\install.ps1 -Repo (Get-Location).Path -Hub $env:AIOMNE_HUB -Token $env:AIOMNE_TOKEN -Room main -Mode plan

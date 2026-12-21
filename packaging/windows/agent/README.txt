@@ -15,17 +15,24 @@ agent.cjs           Single-file CommonJS bundle of @aiomne/agent (esbuild). Runs
 node.exe            Portable Node.js v22.18.0 runtime shipped by the Tauri installer. When
                     present, the agent uses it and the computer does NOT need Node.js
                     installed. (The Electron installer does not ship it.)
-agent-config.json   hub / room / token / mode / name / e2e / tags used by the task.
+agent-config.json   Optional settings imported when registering the task.
 agent-runtime.json  Runtime chosen at install time (written by install-agent.ps1).
-start-agent.ps1     Launched by the scheduled task; reads the two JSON files above,
+start-agent.ps1     Launched by the scheduled task. Reads agent-runtime.json,
                     starts agent.cjs and logs to %LOCALAPPDATA%\AIOmne\logs\agent.log.
 install-agent.ps1   (Re-)registers the per-user scheduled task.
 agent-lifecycle.ps1 Stops previous agents and checks local API readiness.
 uninstall-agent.ps1 Removes the scheduled task and stops the agent (-PurgeData also
                     deletes %USERPROFILE%\.aiomne).
 
-Change hub / room / token after installation
---------------------------------------------
+Connect after installation
+--------------------------
+Open AIOmne from the system tray, open Settings and paste your connection code.
+The local agent starts without a code and waits for setup. On subsequent starts
+it uses %USERPROFILE%\.aiomne\agent.json, including changes made in Settings.
+An empty installer template keeps any previous connection.
+
+Optional unattended setup
+-------------------------
 1. Edit agent-config.json in this folder.
 2. Re-register and start the task:
      powershell -ExecutionPolicy Bypass -File install-agent.ps1

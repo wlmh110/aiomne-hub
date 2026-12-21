@@ -25,8 +25,8 @@
 ;   4. the bundled default (<install>\agent\agent-config.json: ws://127.0.0.1:8787,
 ;      room main, mode plan, empty token)
 ;
-; install-agent.ps1 normalizes the chosen config and writes the effective values back to
-; <install>\agent\agent-config.json, then registers + (when a token is set) starts the task.
+; install-agent.ps1 imports provisioned settings and starts the local task.
+; A blank template preserves the user profile and supports later desktop setup.
 ; Use the '=' form for --config; "--config <path>" (space separated) is not parsed by NSIS
 ; and only produces a log line.
 ;

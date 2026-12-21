@@ -151,6 +151,14 @@ test('connection export uses an authenticated loopback POST and redacts error re
   let status = 200;
   const code = 'ws://[::1]:8787/prefix?room=sample&token=fixture';
   const server = http.createServer(async (req, res) => {
+    if (req.url === '/status') {
+      res.writeHead(200).end(JSON.stringify({ ok: true, configured: false, connected: false }));
+      return;
+    }
+    if (req.url === '/config') {
+      res.writeHead(200).end(JSON.stringify({ ok: true, config: { hasToken: false } }));
+      return;
+    }
     assert.equal(req.method, 'POST');
     assert.equal(req.url, '/connection-code');
     assert.equal(req.headers['x-aiomne-token'], 'local-fixture');
@@ -164,9 +172,74 @@ test('connection export uses an authenticated loopback POST and redacts error re
   t.after(() => server.close());
   const client = new AgentClient();
   client.readToken = async () => ({ port: server.address().port, token: 'local-fixture' });
+  assert.equal((await client.getStatus()).configured, false);
+  assert.equal((await client.getConfig()).hasToken, false);
   assert.equal(await client.getConnectionCode(), code);
   status = 409;
   await assert.rejects(client.getConnectionCode(), err => err.status === 409 && !err.message.includes('fixture'));
+});
+
+test('a local-only desktop offers setup without blocking local settings or requiring a Hub connection', async () => {
+  const messages = [];
+  let focused = false, saved;
+  const fields = {
+    'conn-label': {}, 'hub-pill': { dataset: {} }, 'hub-url': {}, 'save-btn': {}, 'copy-code-btn': {},
+    'f-token': { value: '' }, 'banner-action': {}, 'form-status': { dataset: {} },
+    'f-connect-code': { value: '', classList: { toggle: noop }, focus() { focused = true; } },
+    'overview-banner': { dataset: {}, querySelector: selector => fields[selector.slice(1)] },
+  };
+  const state = { phase: 'connected', status: { configured: false, connected: false, hub: 'ws://localhost' } };
+  const window = {
+    aiomne: {
+      async getState() { return state; },
+      async getConfig() { return { ok: true, config: { hasToken: state.status.configured, e2e: '' } }; },
+      async saveConfig(patch) {
+        saved = patch;
+        state.status.configured = !!patch.token;
+        return this.getConfig();
+      },
+      async copyConnectionCode() {},
+    },
+    aiomneI18n: {
+      t: key => key,
+      bind(node, key) { if (node) { node.textContent = key; messages.push(key); } },
+    },
+  };
+  const document = {
+    readyState: 'loading', addEventListener: noop, getElementById: id => fields[id],
+    querySelector: noop, querySelectorAll: () => [],
+  };
+  const source = fs.readFileSync(path.join(dist, 'renderer/renderer.js'), 'utf8');
+  vm.runInNewContext(source.replace('window.aiomneGoPage =',
+    'window.inspect = { applyState, onApplyCode, onSave, page: () => currentPage }; window.aiomneGoPage ='),
+    { window, document, navigator: {}, URL });
+  const ui = window.inspect;
+  ui.applyState(state);
+  await new Promise(setImmediate);
+  assert.equal(fields['conn-label'].textContent, 'localReady');
+  assert.equal(fields['hub-pill'].textContent, 'unconfigured');
+  assert.equal(fields['hub-url'].textContent, '—');
+  assert.equal(fields['copy-code-btn'].disabled, true);
+  assert.equal(fields['save-btn'].disabled, false);
+  assert.equal(ui.page(), 'overview');
+  fields['banner-action'].onclick();
+  assert.equal(ui.page(), 'settings');
+  assert.equal(focused, true);
+  await ui.onSave();
+  assert.equal(saved.token, undefined);
+  assert.ok(messages.includes('savedLocal') && !messages.includes('reconnecting'));
+  fields['f-connect-code'].value = 'aiomne://example.org?room=main&token=fixture';
+  await ui.onApplyCode();
+  assert.equal(saved.hub, 'wss://example.org');
+  assert.equal(saved.token, 'fixture');
+  assert.equal(fields['f-connect-code'].value, '');
+  assert.equal(fields['overview-banner'].hidden, true);
+  assert.equal(fields['hub-pill'].textContent, 'hubOffline');
+  assert.equal(fields['copy-code-btn'].disabled, true);
+  delete state.status.configured; // Legacy agent with no setup flag.
+  ui.applyState(state);
+  assert.equal(fields['overview-banner'].hidden, true);
+  assert.equal(fields['conn-label'].textContent, 'connected');
 });
 
 test('renderer exports the active connection without submitting drafts and imports URL prefixes safely', async () => {
@@ -210,6 +283,7 @@ test('renderer exports the active connection without submitting drafts and impor
   assert.equal(ui.parseConnectionCode(code).token, 'a+b');
   assert.equal(ui.parseConnectionCode('ws://[::1]/proxy?room=x&token=y').hub, 'ws://[::1]/proxy');
   assert.throws(() => ui.parseConnectionCode(code + '#fragment'), /codeFragment/);
+  assert.throws(() => ui.parseConnectionCode(code.replace('a%2Bb', '********')), /codeToken/);
   assert.throws(() => ui.parseConnectionCode(code.replace('example.org', 'name@example.org')), /codeCredentials/);
   fields['f-connect-code'].value = code;
   for (const answer of [false, true]) {

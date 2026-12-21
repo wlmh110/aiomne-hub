@@ -1,5 +1,6 @@
 // macOS JavaScript for Automation. Run with /usr/bin/osascript -l JavaScript.
-// A login helper for script-only deployments. Never starts another Agent.
+// A complete source install can start a local Agent on first use. Standalone
+// menu archives and menus that already have an Agent parent only attach.
 ObjC.import('AppKit');
 ObjC.import('Foundation');
 
@@ -9,6 +10,7 @@ var plist = home + '/Library/LaunchAgents/dev.aiomne.menubar.plist';
 var nativeApp, statusItem, menu, actions, timer, agentParent;
 var statusLine, modeLine, openItem, refreshItem, quitItem, webAddress, current;
 var copyItem, copyWarning, copyTimer, ringImage;
+var nodePath, connectScript, sourceRoot, connectItem, connectTask, startupPending;
 var languageItem, languageMenu, languageWarning, languageChoices = [];
 var preference, locale, strings;
 var languageFile = home + '/.aiomne/language.txt';
@@ -17,6 +19,8 @@ var translations = {
   'zh-CN': {
     language: '语言', system: '跟随系统', saveFailed: '无法保存语言设置，请检查文件权限。',
     connected: '已连接服务器', connecting: '正在连接服务器…', waiting: '等待本机客户端启动',
+    setup: '尚未配置服务器', connect: '粘贴连接码…', starting: '正在启动本机客户端…',
+    helperFailed: '连接工具不可用，请检查 Node.js 和下载包中的 Connect.command。',
     offline: '后台连接程序未就绪', unknown: '未知权限',
     copy: '复制当前连接码', privateCode: '含长期凭据，仅限自己的可信设备',
     copied: '已复制连接码', copyFailed: '无法复制当前连接码，请检查本机连接后重试。',
@@ -27,6 +31,8 @@ var translations = {
   'zh-TW': {
     language: '語言', system: '跟隨系統', saveFailed: '無法儲存語言設定，請檢查檔案權限。',
     connected: '已連線至伺服器', connecting: '正在連線至伺服器…', waiting: '等待本機用戶端啟動',
+    setup: '尚未設定伺服器', connect: '貼上連線碼…', starting: '正在啟動本機用戶端…',
+    helperFailed: '連線工具無法使用，請檢查 Node.js 及下載包中的 Connect.command。',
     offline: '背景連線程式尚未就緒', unknown: '未知權限',
     copy: '複製目前的連線碼', privateCode: '含長期憑證，僅限自己的信任裝置',
     copied: '已複製連線碼', copyFailed: '無法複製連線碼，請檢查本機連線再試一次。',
@@ -37,6 +43,8 @@ var translations = {
   en: {
     language: 'Language', system: 'Follow system', saveFailed: 'Could not save the language. Check file permissions.',
     connected: 'Connected to server', connecting: 'Connecting to server…', waiting: 'Waiting for the local client',
+    setup: 'Server not configured', connect: 'Paste connection code…', starting: 'Starting local client…',
+    helperFailed: 'Check Node.js and the Connect.command helper in your download.',
     offline: 'Local agent unavailable', unknown: 'Unknown permissions',
     copy: 'Copy current connection code', privateCode: 'Long-term credentials. Use only on your trusted devices.',
     copied: 'Connection code copied', copyFailed: 'Could not copy the code. Check the local connection and try again.',
@@ -83,6 +91,7 @@ function syncLanguage() {
   locale = resolved;
   strings = translations[locale];
   openItem.title = strings.open;
+  connectItem.title = strings.connect;
   copyWarning.title = strings.privateCode;
   refreshItem.title = strings.refresh;
   quitItem.title = strings.quit;
@@ -142,6 +151,54 @@ function localRequest(exportCode) {
   return response.ok === true ? response : null;
 }
 
+function quietTask(executable, args) {
+  var task = $.NSTask.alloc.init;
+  task.launchPath = executable;
+  task.arguments = args;
+  task.standardInput = task.standardOutput = task.standardError = $.NSFileHandle.fileHandleWithNullDevice;
+  return task;
+}
+
+function startSourceAgent() {
+  // Give existing login jobs the first refresh interval. Never take over an
+  // occupied port, even if its credentials are missing or belong to another user.
+  var root = sourceRoot;
+  sourceRoot = null;
+  try {
+    var files = $.NSFileManager.defaultManager;
+    if (!files.isExecutableFileAtPath(nodePath) ||
+        !files.fileExistsAtPath(root + '/packages/agent/src/index.ts') ||
+        !files.fileExistsAtPath(root + '/node_modules/tsx/package.json')) return;
+    var probe = quietTask('/usr/bin/nc', ['-z', '-w', '1', '127.0.0.1', '8791']);
+    probe.launch;
+    probe.waitUntilExit;
+    if (probe.terminationStatus !== 1) return;
+    var agent = quietTask(nodePath, ['--import', 'tsx', root + '/packages/agent/src/index.ts']);
+    agent.currentDirectoryPath = root;
+    agent.launch;
+  } catch (_) { /* Keep the menu available for an externally started Agent. */ }
+}
+
+function connectToServer() {
+  if (!current || (connectTask && connectTask.isRunning)) return;
+  try {
+    var files = $.NSFileManager.defaultManager;
+    if (!nodePath || !connectScript || !files.isExecutableFileAtPath(nodePath) ||
+        !files.fileExistsAtPath(connectScript) ||
+        !files.fileExistsAtPath(connectScript.replace(/Connect\.command$/, 'connect.mjs'))) throw Error();
+    connectTask = quietTask('/bin/sh', [connectScript, '--menu', nodePath]);
+    connectTask.launch;
+    connectItem.enabled = false;
+  } catch (_) {
+    connectTask = null;
+    var alert = $.NSAlert.alloc.init;
+    alert.messageText = name;
+    alert.informativeText = strings.helperFailed;
+    alert.addButtonWithTitle(strings.ok);
+    alert.runModal;
+  }
+}
+
 function copyConnectionCode() {
   if (!current || current.connected !== true) return;
   if (copyTimer) { copyTimer.invalidate; clearCopy(); }
@@ -197,14 +254,19 @@ function refresh() {
   } catch (_) { /* The menu can still be used without Launch Services. */ }
   syncLanguage();
   try { current = localRequest(false); } catch (_) { current = null; }
-  webAddress = current ? webURL(current.hub) : '';
+  if (current) sourceRoot = null;
+  if (sourceRoot && startupPending) startSourceAgent();
+  startupPending = true;
+  webAddress = current && current.configured !== false ? webURL(current.hub) : '';
   openItem.enabled = Boolean(webAddress);
   renderStatus();
 }
 
 function renderStatus() {
-  statusLine.title = current ? (current.connected ? strings.connected : strings.connecting) : strings.waiting;
+  statusLine.title = !current ? (sourceRoot ? strings.starting : strings.waiting)
+    : current.connected ? strings.connected : current.configured === false ? strings.setup : strings.connecting;
   modeLine.title = current ? String(current.name || name).slice(0, 48) + ' · ' + (strings.modes[current.mode] || strings.unknown) : strings.offline;
+  connectItem.enabled = !!current && (!connectTask || !connectTask.isRunning);
   copyItem.enabled = !!current && current.connected === true;
   copyItem.title = copyTimer ? strings.copied : strings.copy;
   statusItem.button.toolTip = name + ' · ' + (copyTimer ? strings.copied : ObjC.unwrap(statusLine.title));
@@ -215,6 +277,12 @@ function run(argv) {
     ObjC.bindFunction('getppid', ['int', []]);
     agentParent = Number(argv[1]);
     if (!agentParent || $.getppid() !== agentParent) return;
+    nodePath = argv[2];
+    connectScript = argv[3];
+  } else if (argv[0] === '--installed') {
+    nodePath = argv[1];
+    connectScript = argv[2];
+    sourceRoot = argv[3];
   }
   nativeApp = $.NSApplication.sharedApplication;
   nativeApp.setActivationPolicy(1); // Accessory: no Dock window or focus steal.
@@ -223,6 +291,7 @@ function run(argv) {
     superclass: 'NSObject',
     methods: {
       'update:': { types: ['void', ['id']], implementation: function () { refresh(); } },
+      'connectToServer:': { types: ['void', ['id']], implementation: connectToServer },
       'copyConnectionCode:': { types: ['void', ['id']], implementation: copyConnectionCode },
       'clearCopy:': { types: ['void', ['id']], implementation: clearCopy },
       'chooseLanguage:': { types: ['void', ['id']], implementation: chooseLanguage },
@@ -250,6 +319,7 @@ function run(argv) {
   statusLine = item('');
   modeLine = item('');
   menu.addItem($.NSMenuItem.separatorItem);
+  connectItem = item('', 'connectToServer:');
   openItem = item('', 'openConsole:');
   copyItem = item('', 'copyConnectionCode:');
   copyWarning = item('');

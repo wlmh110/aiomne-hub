@@ -227,6 +227,12 @@
     return 'offline';
   }
 
+  // A reachable local API can accept settings before the first Hub connection.
+  // An older agent or a temporary network failure must not trigger setup.
+  function needsSetup(state) {
+    return state?.phase === 'connected' && state.status?.configured === false;
+  }
+
   function modeBlurb(mode) {
     var labels = { plan: 'readOnly', edit: 'allowWrite', bypass: 'unrestricted' };
     return labels[mode] ? t(mode) + ' (' + t(labels[mode]) + ')' : '—';
@@ -274,6 +280,14 @@
         label: t('resume'), onClick: function () { setPaused(false); },
       });
       setBanner('settings-banner', 'warn', t('localPaused'), t('pauseSettings'));
+    } else if (needsSetup(state)) {
+      setBanner('overview-banner', 'info', t('setupTitle'), t('setupHint'), {
+        label: t('setupAction'), onClick: function () {
+          showPage('settings');
+          $('f-connect-code')?.focus();
+        },
+      });
+      hideBanner('settings-banner');
     } else if (state.phase === 'connected') {
       hideBanner('overview-banner');
       hideBanner('settings-banner');
@@ -297,8 +311,9 @@
 
     var pill = $('conn-pill');
     var label = phaseLabel(state);
+    var setup = needsSetup(state);
     if (pill) pill.dataset.phase = label;
-    setText('conn-label', t(label));
+    setText('conn-label', t(setup && !state.paused ? 'localReady' : label));
 
     renderBanners(state);
 
@@ -306,8 +321,8 @@
     setText('agent-name', status && status.name ? status.name : '—');
     setText('agent-id', status && status.id ? status.id : '—');
     setText('mode-text', status ? modeBlurb(status.mode) : '—');
-    setText('hub-url', status && status.hub ? status.hub : '—');
-    setText('hub-room', status && status.room ? status.room : '—');
+    setText('hub-url', !setup && status && status.hub ? status.hub : '—');
+    setText('hub-room', !setup && status && status.room ? status.room : '—');
     setText('local-api', state.port ? '127.0.0.1:' + state.port : state.phase === 'not_installed' ? t('unavailable') : '—');
 
     var badge = $('mode-badge');
@@ -318,7 +333,10 @@
 
     var hubPill = $('hub-pill');
     if (hubPill) {
-      if (status) {
+      if (setup) {
+        hubPill.dataset.state = 'unknown';
+        hubPill.textContent = t('unconfigured');
+      } else if (status) {
         hubPill.dataset.state = status.connected ? 'online' : 'offline';
         hubPill.textContent = t(status.connected ? 'hubOnline' : 'hubOffline');
       } else {
@@ -329,6 +347,13 @@
 
     var saveBtn = $('save-btn');
     if (saveBtn) saveBtn.disabled = !status || state.phase !== 'connected' || saving;
+    setText('save-btn', t(setup ? 'saveLocal' : 'save'));
+    var tokenInput = $('f-token');
+    if (tokenInput) tokenInput.placeholder = t(setup ? 'firstTokenHint' : 'tokenHint');
+    var codeHint = document.querySelector('[data-i18n="codeHint"]');
+    if (codeHint) codeHint.textContent = t(setup ? 'firstCodeHint' : 'codeHint');
+    var settingsHint = document.querySelector('[data-i18n="settingsHint"]');
+    if (settingsHint) settingsHint.textContent = t(setup ? 'firstSettingsHint' : 'settingsHint');
 
     var autoBox = $('f-autostart');
     if (autoBox) {
@@ -775,9 +800,10 @@
     e2eDirty = false;
     markInvalid('f-e2e', false);
     configLoaded = false;
-    setFormStatus('reconnecting', 'ok');
+    var localOnly = res.config?.hasToken === false || (needsSetup(latestState) && !token.trim());
+    setFormStatus(localOnly ? 'savedLocal' : 'reconnecting', 'ok');
     var savedMode = selectedMode;
-    showToast(res.modeApplied ? 'savedMode' : 'saved', 'ok', () => t(savedMode));
+    showToast(localOnly ? 'savedLocal' : res.modeApplied ? 'savedMode' : 'saved', 'ok', () => t(savedMode));
     await refreshState();
     await loadConfigForm(true);
   }
@@ -902,7 +928,7 @@
     var token = (url.searchParams.get('token') || '').trim();
     var e2e = (url.searchParams.get('e2e') || '').trim();
     if (!room) throw new Error('codeRoom');
-    if (!token) throw new Error('codeToken');
+    if (!token || /^\*+$/.test(token)) throw new Error('codeToken');
     if (e2e.length > 0 && e2e.length < E2E_MIN_LENGTH) {
       throw new Error('codeKey');
     }

@@ -52,7 +52,7 @@
     <install>\agent\agent-config.json and re-run install-agent.ps1 (or install with the
     NSIS setup to pass a config at install time).
   install-agent.ps1 normalizes the chosen config into <install>\agent\agent-config.json and
-  registers (and, when a token is configured, starts) the scheduled task "AIOmne-Agent".
+  registers and starts "AIOmne-Agent" even before desktop setup.
 
   Unsigned build (default):
       powershell -NoProfile -File packaging\windows\build-tauri-installer.ps1

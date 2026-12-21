@@ -12,7 +12,9 @@ if [ -f ./language.sh ] && [ ! -L ./language.sh ]; then . ./language.sh; fi
 }
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 export PATH
-if ! command -v node >/dev/null; then
+node_path=$(command -v node || true)
+if [ "${1-}" = --menu ]; then node_path=${2-}; fi
+if [ ! -x "$node_path" ]; then
   message 'Node.js was not found. Run this script from the terminal that starts the AIOmne agent.' \
     '找不到 Node.js，请从运行 AIOmne 后台程序的终端执行此脚本。' \
     '找不到 Node.js，請在啟動 AIOmne 背景程式的終端機執行此指令稿。'
@@ -26,4 +28,4 @@ cancel=$(message 'Cancel' '取消' '取消')
 connect=$(message 'Connect' '连接' '連線')
 /usr/bin/osascript -e 'on run argv' \
   -e 'return text returned of (display dialog (item 1 of argv) default answer "" with hidden answer with title (item 2 of argv) buttons {item 3 of argv, item 4 of argv} default button 2 cancel button 1)' \
-  -e 'end run' "$prompt" "$title" "$cancel" "$connect" | node ./connect.mjs "$ui_language"
+  -e 'end run' "$prompt" "$title" "$cancel" "$connect" 2>/dev/null | "$node_path" ./connect.mjs "$ui_language" "${1-}"

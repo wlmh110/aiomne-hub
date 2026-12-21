@@ -75,10 +75,13 @@ function die(msg: string): never {
 
 const HELP = `aiomne-agent — one per machine
 
-Usage: aiomne-agent --hub ws://host:8787 --token <secret> [options]
+Usage: aiomne-agent [--hub ws://host:8787] [--token <secret>] [options]
+
+Without a saved or supplied token, the local desktop API stays available for
+setup. The agent does not contact the hub until a token is configured.
 
   --hub <url>     hub websocket (default ws://127.0.0.1:8787, env AIOMNE_HUB)
-  --token <s>     shared secret (required, env AIOMNE_TOKEN)
+  --token <s>     shared secret for connecting to a hub (env AIOMNE_TOKEN)
   --room <name>   room to join (default main)
   --name <n>      display name (default hostname; id persisted in ~/.aiomne/agent.json)
   --tags a,b      free-form tags for filtering in UIs
@@ -135,7 +138,8 @@ function parseArgs(argv: string[]): Config {
       die(`unknown argument "${a}" (try --help)`);
     }
   }
-  if (!cfg.token) die('--token is required (or AIOMNE_TOKEN)');
+  if (!cfg.token.trim() || isMaskedToken(cfg.token.trim())) cfg.token = '';
+  if (!cfg.token && !cfg.hub.trim()) cfg.hub = DEFAULT_HUB;
   if (!isAgentMode(cfg.mode)) die('mode must be plan|edit|bypass');
   if (!/^wss?:\/\//i.test(cfg.hub) && !/^https?:\/\//i.test(cfg.hub)) die(`invalid hub URL "${cfg.hub}"`);
   return cfg;
@@ -242,6 +246,12 @@ let connectionAttempt = 0;
 async function connect(): Promise<void> {
   if (shuttingDown) return;
   const attempt = ++connectionAttempt;
+  // First launch still serves authenticated local settings. A mode change or
+  // partial save must not trigger a credential-free hello or a retry loop.
+  if (!cfg.token) {
+    console.log('[agent] waiting for connection settings from the local desktop');
+    return;
+  }
   // Never advertise the former offline or model-turn operations.
   const dictation = e2eEnabled() && mode !== 'plan' && await codexSpeechAvailable();
   if (attempt !== connectionAttempt || shuttingDown) return;
@@ -318,7 +328,7 @@ function reconnectNow(reason: string): void {
     }
   }
   backoff = 500;
-  console.log(`[agent] reconnecting (${reason})`);
+  if (cfg.token) console.log(`[agent] reconnecting (${reason})`);
   connect();
 }
 
@@ -479,6 +489,7 @@ const localRuntime: LocalApiRuntime = {
     mode,
     hub: cfg.hub,
     room: cfg.room,
+    configured: Boolean(cfg.token),
     connected: hubReady(),
     peers,
     caps,

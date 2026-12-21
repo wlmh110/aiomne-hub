@@ -204,12 +204,17 @@ It is not part of the peer protocol and is never exposed remotely. Auth: header
 `x-aiomne-token`, value from `~/.aiomne/local-token.json`
 (`{ "port": 8791, "token": "…" }`, created 0600 on first start).
 
+Without a room token the local API still requires its own token. The agent waits
+with `configured: false` and `connected: false`, without opening a Hub socket.
+Saving valid settings starts the connection. Only a Hub acknowledgement sets
+`connected: true`. Older agents omit `configured`.
+
 | method | path | body |
 |---|---|---|
-| GET | `/status` | `{ ok, version, id, name, mode, hub, room, connected, peers, caps }` |
+| GET | `/status` | `{ ok, pid, version, id, name, mode, hub, room, configured, connected, peers, caps }` |
 | GET | `/config` | `{ ok, config: { id, hub, token: "********", hasToken, room, name, tags, mode } }` |
 | POST | `/connection-code` | `{}` → `{ ok: true, code }` for the authenticated Hub connection, native clients only |
-| POST | `/config` | same config fields; persists and reconnects → `{ ok, config, reconnecting }` |
+| POST | `/config` | saves locally and connects when configured → `{ ok, config, reconnecting }` |
 | POST | `/mode` | `{ mode: "plan"\|"edit"\|"bypass" }` → `{ ok, mode }` |
 | GET | `/metrics` | `{ ok, metrics: MetricsSample }` |
 

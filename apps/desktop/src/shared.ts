@@ -39,12 +39,15 @@ export interface AgentStatus {
   room: string;
   mode: AgentMode;
   connected: boolean;
+  /** False while waiting for initial setup. Older agents omit this field. */
+  configured?: boolean;
 }
 
 /** `GET /config` — the token is masked (write-only) in the response. */
 export interface AgentConfig {
   hub: string;
   room: string;
+  hasToken?: boolean;
   name: string;
   tags: string[];
   mode: AgentMode;

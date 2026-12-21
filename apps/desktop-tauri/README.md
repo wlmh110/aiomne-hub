@@ -138,11 +138,10 @@ precedence:
 4. the bundled default (`<install>\agent\agent-config.json`:
    `ws://127.0.0.1:8787`, room `main`, mode `plan`, empty token)
 
-The MSI always uses the bundled default config (no `--config` switch); edit
-`<install>\agent\agent-config.json` and re-run `install-agent.ps1` afterwards (or
-install with the NSIS setup to pass a config at install time).
-`install-agent.ps1` normalizes the chosen file into `<install>\agent\agent-config.json`,
-registers the task and starts it when a token is configured.
+The MSI uses the bundled default config. Both installers start the local agent
+even without a room token. Open Settings and paste a connection code when ready.
+An empty installer template preserves existing settings in `~/.aiomne/agent.json`.
+Use NSIS to provision a connection at install time.
 
 ## How it works
 

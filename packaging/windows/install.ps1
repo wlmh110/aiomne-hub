@@ -1,11 +1,13 @@
 # AIOmne agent installer for Windows.
 # Registers a hidden, auto-starting scheduled task that runs the agent daemon.
 #
+#   powershell -ExecutionPolicy Bypass -File install.ps1
 #   powershell -ExecutionPolicy Bypass -File install.ps1 `
 #       -Hub ws://127.0.0.1:8787 -Token <room-token> [-Room main] [-Mode plan] `
 #       [-Name <display name>] [-Repo <repository-root>] [-DryRun]
 #
-# Upgrade an existing source install without rewriting settings: -UseSavedConfig
+# Without a token, reuse saved settings or wait for setup in the desktop app.
+# -UseSavedConfig also rejects accidental connection overrides during an upgrade.
 # Uninstall: same script with -Uninstall
 
 param(
@@ -33,12 +35,6 @@ if ($UseSavedConfig) {
     foreach ($key in 'Hub','Room','Token','Mode','Name','E2e','Uninstall') {
         if ($PSBoundParameters.ContainsKey($key)) { throw "-UseSavedConfig cannot be combined with -$key." }
     }
-    try {
-        $saved = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    } catch { throw 'aiomne: cannot read the saved agent settings.' }
-    if (!$saved.token -or $saved.hub -notmatch '^(wss?|https?)://') {
-        throw 'aiomne: the saved connection is incomplete.'
-    }
 }
 
 function Write-Step($msg) { Write-Host "[aiomne] $msg" }
@@ -60,7 +56,16 @@ if ($Uninstall) {
 }
 
 # ---------------------------------------------------------------- validate
-if (!$UseSavedConfig -and !$Token) { throw 'aiomne: -Token is required (the room secret from the hub).' }
+# Do not apply defaults or mix a new hub URL with a previously saved token.
+if ([string]::IsNullOrWhiteSpace($Token)) { $UseSavedConfig = $true }
+if ($UseSavedConfig -and (Test-Path -LiteralPath $configPath)) {
+    try {
+        $saved = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch { throw 'aiomne: cannot read the saved agent settings.' }
+    if ($saved.hub -and $saved.hub -notmatch '^(wss?|https?)://') {
+        throw 'aiomne: the saved hub address is invalid.'
+    }
+}
 if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) {
     throw "aiomne: agent not found under $Repo (pass -Repo <path to the aiomne checkout>)."
 }
@@ -75,7 +80,7 @@ if ([Uri]::TryCreate($Hub, [UriKind]::Absolute, [ref]$hubUri) -and $hubUri.Host)
 }
 Write-Step "repo:  $Repo"
 if ($UseSavedConfig) {
-    Write-Step 'keeping saved settings and device identity'
+    Write-Step 'using saved settings if available. Set up a new connection in the desktop app.'
 } else {
     Write-Step "hub:   $hubOrigin (room '$Room')"
     Write-Step "mode:  $Mode   name: $Name"
@@ -175,8 +180,11 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Se
     -Description 'AIOmne agent - connects this machine to your hub' | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 
-if (Wait-AIOmneAgentReady -Entry $entry) {
+$configured = $null
+if (Wait-AIOmneAgentReady -Entry $entry -Configured ([ref]$configured)) {
     Write-Step 'local control API ready and connected to the hub'
+} elseif ($configured -eq $false) {
+    Write-Step 'local control API ready. Paste a connection code in the desktop app to connect.'
 } else {
     Write-Step 'local control API ready, waiting for the hub connection'
 }

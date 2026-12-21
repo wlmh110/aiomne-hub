@@ -1,6 +1,8 @@
 #!/bin/sh
-# Install the current user's menu bar item. The Agent has its own lifecycle.
+# Install the current user's menu bar item. A complete checkout can also start
+# its own Agent in the absence of another installation.
 set -eu
+node_path=$(command -v node 2>/dev/null || true)
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 unset CDPATH
 umask 077
@@ -90,6 +92,28 @@ plutil -insert ProgramArguments.0 -string /usr/bin/osascript "$new"
 plutil -insert ProgramArguments.1 -string '-l' "$new"
 plutil -insert ProgramArguments.2 -string JavaScript "$new"
 plutil -insert ProgramArguments.3 -string "$script" "$new"
+# Only paths go into launchd. The Agent reads the user's saved settings.
+case "$node_path" in /*) ;; *) node_path='' ;; esac
+if [ ! -x "$node_path" ]; then
+  for candidate in /opt/homebrew/bin/node /usr/local/bin/node; do
+    if [ -x "$candidate" ]; then node_path=$candidate; break; fi
+  done
+fi
+root=$(cd -P "$source_dir/../.." && pwd)
+if [ -x "$node_path" ]; then
+  plutil -insert ProgramArguments.4 -string '--installed' "$new"
+  plutil -insert ProgramArguments.5 -string "$node_path" "$new"
+  plutil -insert ProgramArguments.6 -string "$source_dir/Connect.command" "$new"
+  # Keep standalone menu archives and existing Agent login jobs independent.
+  if [ "$source_dir" = "$root/packaging/macos" ] &&
+      [ -f "$root/packages/agent/src/index.ts" ] && [ -f "$root/packages/agent/package.json" ] &&
+      [ -f "$root/node_modules/tsx/package.json" ] && [ -f "$root/node_modules/ws/package.json" ] &&
+      ! launchctl list | grep -Eiq 'aiomne.*agent|agent.*aiomne'; then
+    plutil -insert ProgramArguments.7 -string "$root" "$new"
+    # Quitting the menu must leave the background connection running.
+    plutil -insert AbandonProcessGroup -bool YES "$new"
+  fi
+fi
 plutil -insert EnvironmentVariables -dictionary "$new"
 plutil -insert EnvironmentVariables.AIOMNE_MENUBAR_CKSUM -string "$(cksum < "$stage/menu.js")" "$new"
 plutil -insert LimitLoadToSessionType -string Aqua "$new"
@@ -109,4 +133,4 @@ sleep 2
 launchctl print "$service" 2>/dev/null | grep -Eq '^[[:space:]]*pid = [0-9]+' ||
   { launchctl bootout "$service" 2>/dev/null || true; fail 'The menu exited early. Undoing installation.' '菜单栏进程未能保持运行，将撤销本次安装。' '選單列程式提前結束，正在還原安裝。'; }
 rollback=no
-message 'Installed the AIOmne menu. It will appear at sign-in. The agent is unchanged.' '已安装 AIOmne 菜单栏，登录时会自动显示。未更改后台连接程序。' '已安裝 AIOmne 選單列，登入時會自動顯示。未變更背景連線程式。'
+message 'Installed the AIOmne menu. It will appear at sign-in.' '已安装 AIOmne 菜单栏，登录时会自动显示。' '已安裝 AIOmne 選單列，登入時會自動顯示。'

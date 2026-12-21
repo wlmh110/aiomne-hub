@@ -162,13 +162,14 @@ come from `agent-config.json`; the defaults are `ws://127.0.0.1:8787`, room `mai
    powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\AIOmne\resources\agent\install-agent.ps1"
    ```
 
-`install-agent.ps1` keeps the existing `~/.aiomne` identity, re-registers the task and - if
-a token is configured - starts it. Agent output goes to
+`install-agent.ps1` keeps the existing `~/.aiomne` identity, registers the task
+and starts it even with no connection settings. Agent output goes to
 `%LOCALAPPDATA%\AIOmne\logs\agent.log`. The desktop app (Start menu / desktop shortcut)
 reads the agent status from its loopback control API; open the tray icon -> "Open AIOmne".
 
-If no `token` is configured the task is registered but not started; the installer stays
-fully usable and the token can be added later.
+For first-time setup, open Settings and paste a connection code. The agent waits
+locally until you configure a server and saves your settings in `~/.aiomne/agent.json`.
+An empty installation template leaves those settings intact.
 
 ### Runtime requirements for the agent
 

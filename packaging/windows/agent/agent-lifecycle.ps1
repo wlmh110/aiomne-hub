@@ -63,7 +63,7 @@ function Stop-AIOmneAgentTask([string]$TaskName, [string]$Entry) {
     if (Get-AIOmneAgentProcess $Entry) { throw 'The previous AIOmne agent is still running.' }
 }
 
-function Wait-AIOmneAgentReady([string]$Entry) {
+function Wait-AIOmneAgentReady([string]$Entry, [ref]$Configured) {
     $file = Join-Path $env:USERPROFILE '.aiomne\local-token.json'
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     do {
@@ -92,7 +92,10 @@ function Wait-AIOmneAgentReady([string]$Entry) {
                 finally { $reader.Dispose() }
             }
             finally { $response.Dispose() }
-            if ($status.ok -and $status.pid -eq $listener.OwningProcess) { return [bool]$status.connected }
+            if ($status.ok -and $status.pid -eq $listener.OwningProcess) {
+                if ($null -ne $Configured) { $Configured.Value = $status.configured }
+                return [bool]$status.connected
+            }
         }
         catch { } # Token write or local API startup still in progress.
     } while ([DateTime]::UtcNow -lt $deadline)

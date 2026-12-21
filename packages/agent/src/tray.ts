@@ -17,7 +17,8 @@ export function startMacMenu(): void {
     if (existsSync(path.join(home, 'Library/LaunchAgents/dev.aiomne.menubar.plist'))) return;
     const menu = path.resolve(path.dirname(process.argv[1]), '../../../packaging/macos/menu.js');
     if (!existsSync(menu)) return;
-    const child = spawn('/usr/bin/osascript', ['-l', 'JavaScript', menu, '--agent', String(process.pid)], {
+    const helper = path.join(path.dirname(menu), 'Connect.command');
+    const child = spawn('/usr/bin/osascript', ['-l', 'JavaScript', menu, '--agent', String(process.pid), process.execPath, helper], {
       stdio: 'ignore',
       env: { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
     });

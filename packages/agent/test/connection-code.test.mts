@@ -7,6 +7,7 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
 import { buildConnectionCode } from '../src/connection-code.js';
 
@@ -68,8 +69,9 @@ test('native export requires local auth and a hello_ok for the active socket', {
     'const listen = http.Server.prototype.listen;',
     'http.Server.prototype.listen = function(port, host, done) {',
     "  if (host !== '127.0.0.1') throw Error('expected loopback');",
-    "  this.once('listening', () => process.send(this.address().port));",
-    '  return listen.call(this, Number(process.env.TEST_BIND_PORT), host, done);',
+    '  return listen.call(this, Number(process.env.TEST_BIND_PORT), host, () => {',
+    '    done(); process.send(this.address().port);',
+    '  });',
     '};',
     'await import(' + JSON.stringify(new URL('../src/index.ts', import.meta.url).href) + ');',
   ].join('\n');
@@ -78,37 +80,59 @@ test('native export requires local auth and a hello_ok for the active socket', {
     env: {
       SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOME: home, USERPROFILE: home,
       LOCALAPPDATA: home, APPDATA: home, AIOMNE_TRAY: '0', AIOMNE_CODEX_DISABLE: '1',
-      TEST_BIND_PORT: String(port), AIOMNE_MODE: 'plan', AIOMNE_HUB: hub, AIOMNE_TOKEN: token,
-      AIOMNE_ROOM: 'initial', AIOMNE_E2E: port ? '' : e2e, // Duplicate must also be safe with no async key derivation.
+      TEST_BIND_PORT: String(port),
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true, timeout: port ? 10000 : 0,
   });
-  const firstHello = nextHello();
-  const child = startAgent();
+  let child = startAgent();
   let log = '';
   for (const stream of [child.stdout, child.stderr]) stream?.on('data', chunk => { log += chunk; });
-  t.after(async () => {
+  const stopAgent = async () => {
     if (child.exitCode === null && child.signalCode === null) {
       const exit = once(child, 'exit');
       child.kill();
       await exit;
     }
+  };
+  t.after(async () => {
+    await stopAgent();
     for (const socket of server.clients) socket.terminate();
     server.close();
     rmSync(home, { recursive: true, force: true });
     for (const value of [token, e2e, next]) assert.ok(!log.includes(value));
   });
 
-  const [[port], first] = await Promise.all([once(child, 'message'), firstHello]);
+  let [port] = await once(child, 'message');
   const tokenFile = join(home, '.aiomne', 'local-token.json');
   const localToken = JSON.parse(readFileSync(tokenFile, 'utf8')).token;
-  const endpoint = 'http://127.0.0.1:' + port;
-  const request = (method: string, path = '/connection-code', headers = {}, body?: object) => fetch(endpoint + path, {
+  const request = (method: string, path = '/connection-code', headers = {}, body?: object) => fetch('http://127.0.0.1:' + port + path, {
     method, headers: { 'x-aiomne-token': localToken, ...headers }, body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(4000),
   });
   const state = async () => (await request('GET', '/status')).json();
   assert.equal((await state()).pid, child.pid);
+  const initial = await state();
+  await t.test('an empty profile waits for setup and never connects with missing credentials', async () => {
+    assert.equal(initial.configured, false);
+    assert.equal(initial.connected, false);
+    assert.equal(initial.mode, 'plan');
+    assert.equal((await request('POST')).status, 409);
+    assert.equal((await request('POST', '/config', { 'x-aiomne-token': '' }, { hub, token })).status, 401);
+    const config = (await (await request('GET', '/config')).json()).config;
+    assert.equal(config.hasToken, false);
+    assert.equal(config.token, '');
+    const partial = await request('POST', '/config', {}, { hub, room: 'initial', token: '********' });
+    assert.equal((await partial.json()).reconnecting, false);
+    await wait(150);
+    assert.equal(server.clients.size, 0);
+    assert.equal((await state()).configured, false);
+  });
+  const firstHello = nextHello();
+  const paired = await request('POST', '/config', {}, { hub, token, e2e, room: 'initial' });
+  assert.equal((await paired.json()).reconnecting, true);
+  const first = await firstHello;
+  assert.equal(first.hello.token, token);
+  assert.equal((await state()).configured, true);
   assert.equal((await state()).connected, false);
   assert.equal((await request('POST')).status, 409);
   await accept(first);
@@ -128,6 +152,20 @@ test('native export requires local auth and a hello_ok for the active socket', {
     const data = await (await request('GET', path)).text();
     assert.ok(!data.includes(token) && !data.includes('aiomne://'));
   }
+  await t.test('a restart without arguments restores the device, connection and encryption', async () => {
+    await stopAgent();
+    const nextConnection = nextHello();
+    child = startAgent();
+    for (const stream of [child.stdout, child.stderr]) stream?.on('data', chunk => { log += chunk; });
+    [port] = await once(child, 'message');
+    const restored = await nextConnection;
+    assert.equal(restored.hello.agent.id, initial.id);
+    assert.equal(restored.hello.room, 'initial');
+    assert.equal(restored.hello.token, token);
+    await accept(restored);
+    assert.equal((await state()).connected, true);
+    assert.equal((await (await request('POST')).json()).code, buildConnectionCode({ hub, room: 'initial', token, e2e }));
+  });
   const secondHello = nextHello();
   const update = await request('POST', '/config', {}, { room: 'changed', token: next, e2e: '' });
   assert.equal(update.status, 200);

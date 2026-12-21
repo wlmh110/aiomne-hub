@@ -90,7 +90,7 @@
   ${EndIf}
 
   ; The node/electron runtime is resolved by install-agent.ps1; it registers the scheduled
-  ; task, writes agent-runtime.json and starts the task when a token is configured.
+  ; task, writes agent-runtime.json and starts the task even before setup.
   ${If} ${FileExists} "${AIOMNE_AGENT_DIR}\install-agent.ps1"
     DetailPrint "AIOmne: registering per-user scheduled task 'AIOmne-Agent'..."
     nsExec::ExecToLog `"${AIOMNE_POWERSHELL}" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${AIOMNE_AGENT_DIR}\install-agent.ps1" -Config "${AIOMNE_AGENT_DIR}\agent-config.json"`
