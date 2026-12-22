@@ -9,7 +9,7 @@ const ts = require('typescript');
 
 function startMenu(args = [], system = 'zh-CN', preference) {
   const state = { parent: 42, actions: {}, requests: [], opened: [], button: {}, items: [], system, preference, writes: [],
-    alerts: [], launches: [], clipboard: 'unchanged' };
+    alerts: [], launches: [], clipboard: 'unchanged', appCounts: {} };
   const app = { setActivationPolicy: p => assert.equal(p, 1), terminate() { state.quit = true; } };
   function makeMenu(title) {
     const items = title === 'AIOmne' ? state.items : [];
@@ -56,7 +56,7 @@ function startMenu(args = [], system = 'zh-CN', preference) {
         isExecutableFileAtPath: file => !!file && !state.missing,
         createDirectoryAtPathWithIntermediateDirectoriesAttributesError: dir => dir === '/test/.aiomne',
       } },
-      NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count: state.packaged ? 1 : 0 }) },
+      NSRunningApplication: { runningApplicationsWithBundleIdentifier: id => ({ count: state.appCounts[id] ?? 0 }) },
       NSString: {
         stringWithContentsOfFileEncodingError: file => file === '/test/.aiomne/language.txt' ? state.preference : JSON.stringify(state.config),
         alloc: { initWithDataEncoding: data => data },
@@ -427,14 +427,33 @@ test('menu survives a missing Agent, recovers, and opens only the public origin'
 
 test('an installed menu yields to the full app and can be closed independently', () => {
   const ui = startMenu();
-  ui.packaged = true;
+  ui.appCounts['com.aiomne.desktop'] = 1;
   ui.refresh();
   assert.equal(ui.visible, false);
-  ui.packaged = false;
+  ui.appCounts['com.aiomne.desktop'] = 0;
   ui.refresh();
   assert.equal(ui.visible, true);
   ui.actions['closeMenu:']();
   assert.equal(ui.quit, true);
+});
+
+test('JXA string counts keep setup visible unless a desktop app is running', () => {
+  const ui = startMenu(['--agent', '42']);
+  ui.config = { token: 'a'.repeat(64), port: 8791 };
+  ui.status = { ok: true, configured: false, connected: false };
+  ui.appCounts = { 'com.aiomne.desktop': '0', 'dev.aiomne.desktop': '0' };
+  ui.refresh();
+  assert.equal(ui.visible, true);
+  assert.equal(ui.connectItem.hidden, false);
+  assert.equal(ui.connectItem.enabled, true);
+  for (const id of Object.keys(ui.appCounts)) {
+    ui.appCounts[id] = '1';
+    ui.refresh();
+    assert.equal(ui.visible, false, id + ' is running');
+    ui.appCounts[id] = '0';
+    ui.refresh();
+    assert.equal(ui.visible, true, id + ' exited');
+  }
 });
 
 test('source menu follows its parent and yields to the login item', () => {

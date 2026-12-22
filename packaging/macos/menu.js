@@ -254,9 +254,10 @@ function refresh() {
   }
   // Leave the full client's own icon in charge while it is running.
   try {
-    var packaged = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.aiomne.desktop').count ||
-      $.NSRunningApplication.runningApplicationsWithBundleIdentifier('dev.aiomne.desktop').count;
-    if (Boolean(statusItem.visible) !== !packaged) statusItem.visible = !packaged;
+    // JXA can return the count as a string, including the truthy value "0".
+    var packaged = Number($.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.aiomne.desktop').count) > 0 ||
+      Number($.NSRunningApplication.runningApplicationsWithBundleIdentifier('dev.aiomne.desktop').count) > 0;
+    if (statusItem.visible !== !packaged) statusItem.visible = !packaged;
   } catch (_) { /* The menu can still be used without Launch Services. */ }
   syncLanguage();
   try { current = localRequest(false); } catch (_) { current = null; }
