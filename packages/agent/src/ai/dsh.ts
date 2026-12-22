@@ -819,7 +819,9 @@ export class DshAdapter implements AiProviderAdapter {
           const sandbox = val('sandboxMode');
           const approval = asRecord(val('approvalState'));
           const modelSelection = asRecord(val('modelSelection'));
-          const inbox = asRecord(val('inbox'));
+          const inboxState = asRecord(val('inbox'));
+          // DSH 0.3 stores pending queues beside separate claim metadata.
+          const inbox = asRecord(inboxState?.queues) ?? inboxState;
           map.set(id, {
             size: stat.size,
             mtimeMs: stat.mtimeMs,
@@ -1944,7 +1946,7 @@ export class DshAdapter implements AiProviderAdapter {
     if (approvalPolicy !== undefined && !/^(ask|never)$/.test(approvalPolicy)) {
       throw new AgentError('BAD_REQUEST', 'ai.send: approvalPolicy must be "ask" or "never"');
     }
-    if (aiControl.get(PROVIDER, id)) {
+    if (aiControl.get(PROVIDER, id) || this.acpRuns.has(id)) {
       throw new AgentError('BUSY', `ai.send: a run is already in flight for session ${id}`, true);
     }
     // The DSH desktop app owns the sessions it has open (agent preset + write
@@ -2007,7 +2009,7 @@ export class DshAdapter implements AiProviderAdapter {
         }
         throw new AgentError(
           'TIMEOUT',
-          `DSH was started but never wrote the message to the session - the session is probably locked by the DSH desktop app.${this.lastBridgeError ? ` (bridge: ${this.lastBridgeError})` : ''}`,
+          'DSH 未确认写入消息。请先核对原会话，再检查桌面端和桥接插件是否正在运行。',
           true,
         );
       }
@@ -2015,22 +2017,7 @@ export class DshAdapter implements AiProviderAdapter {
     return result;
   }
 
-  /* ------------------------------------------------------------- ai.new */
-
-  /**
-   * `ai.send` through the DSH bridge plugin (see `packaging/dsh-bridge`).
-   *
-   * The plugin runs inside the DSH desktop app's host process and hands the text
-   * to the live agent with `followup()`, the same call the chat UI makes. That is
-   * the only channel that can continue a session the app owns: a second
-   * `dsh --profile headless|acp` process is refused by the session's recorded
-   * agent preset and cannot take the write lease.
-   *
-   * Returns null when the bridge is not installed, the session is not live in
-   * the app, or the request fails — the caller then falls back.
-   */
-  /** Last refusal reason reported by the bridge, for the fallback's error. */
-  private lastBridgeError: string | undefined;
+  /* --------------------------------------------------------- DSH bridge */
 
   /** Cached "the bridge plugin is installed" answer (its discovery file). */
   private bridgeReady: { at: number; ok: boolean } | undefined;
@@ -2055,8 +2042,7 @@ export class DshAdapter implements AiProviderAdapter {
   }
 
   private bridgeImageError(): AgentError {
-    return new AgentError('UNSUPPORTED', 'DSH 未确认接收图片，请检查桌面端桥接插件和原会话后再试' +
-      (this.lastBridgeError ? '（' + this.lastBridgeError + '）' : ''));
+    return new AgentError('UNSUPPORTED', 'DSH 未确认接收图片，请检查桌面端桥接插件和原会话后再试。');
   }
 
   private async sendViaBridge(
@@ -2065,61 +2051,31 @@ export class DshAdapter implements AiProviderAdapter {
     mode: 'prompt' | 'queue' | 'steer' = 'prompt',
     attachments?: AiAttachment[],
   ): Promise<AiSendData | null> {
-    interface BridgeState {
-      token?: unknown;
-      port?: unknown;
-      path?: unknown;
+    // Queue and steer must stay with the active local writer, even if a
+    // desktop bridge was installed after the run started.
+    if (this.acpRuns.has(id) || aiControl.get(PROVIDER, id)) return null;
+    const reply = await this.postToBridge({
+      sessionId: id, text, mode,
+      ...(attachments?.length
+        ? { attachments: attachments.map(({ name, mime, dataBase64 }) => ({ name, mime, dataBase64 })) }
+        : {}),
+    });
+    if (!reply) return null;
+    const { result } = reply;
+    if (!reply.ok || result?.ok !== true || result.delivered !== true || result.sessionId !== id ||
+        (attachments?.length && result.images !== attachments.length)) {
+      throw new AgentError('INTERNAL', 'DSH 桌面端未确认接收消息，请先核对原会话，避免重复发送。');
     }
-    this.lastBridgeError = undefined;
-    let info: BridgeState | null = null;
-    try {
-      info = JSON.parse(await fs.promises.readFile(path.join(homedir(), '.aiomne', 'dsh-bridge.json'), 'utf8')) as BridgeState;
-    } catch {
-      return null;
-    }
-    if (typeof info?.token !== 'string' || typeof info.port !== 'number' || typeof info.path !== 'string') return null;
-    try {
-      const res = await fetch(`http://127.0.0.1:${String(info.port)}${info.path}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-aiomne-token': info.token },
-        body: JSON.stringify({
-          sessionId: id,
-          text,
-          mode,
-          ...(attachments?.length
-            ? { attachments: attachments.map((a) => ({ name: a.name, mime: a.mime, dataBase64: a.dataBase64 })) }
-            : {}),
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!res.ok) {
-        // The bridge answered with a refusal: keep the reason so the fallback's
-        // error can say why the session could not be driven.
-        const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
-        this.lastBridgeError = typeof body?.error === 'string' ? body.error : `bridge HTTP ${String(res.status)}`;
-        return null;
-      }
-      const data = (await res.json().catch(() => null)) as { ok?: unknown; images?: number } | null;
-      if (data?.ok !== true || (attachments?.length && data.images !== attachments.length)) return null;
-      this.lastBridgeError = undefined;
-      return {
-        provider: PROVIDER,
-        id,
-        started: true,
-        via: mode === 'prompt' ? 'dsh bridge (host followup)' : `dsh bridge (host ${mode})`,
-      };
-    } catch {
-      return null;
-    }
+    return {
+      provider: PROVIDER, id, started: true,
+      via: mode === 'prompt' ? 'dsh bridge (host followup)' : `dsh bridge (host ${mode})`,
+    };
   }
 
-  /** Use the desktop's Workspace and Session controllers together. ACP uses
-   * a separate model profile and does not register a desktop workspace.
-   * A missing plugin can fall back. Once a request has been submitted, its
-   * outcome may be unknown and a fallback could create a second thread. */
-  private async createOnDesktop(cwd: string, text: string): Promise<AiNewData | undefined> {
-    if (process.env.AIOMNE_DSH_CONTROL === 'headless' ||
-        path.resolve(DSH_HOME) !== path.resolve(homedir(), '.dsh')) return;
+  /** Only fall back before delivery is possible. Once the bridge receives a
+   * request, a lost reply must never trigger a second submission via ACP/CLI. */
+  private async postToBridge(body: Record<string, unknown>) {
+    const creating = body.mode === 'create';
     let info: Record<string, unknown> | undefined;
     try {
       info = asRecord(JSON.parse(await fs.promises.readFile(path.join(homedir(), '.aiomne', 'dsh-bridge.json'), 'utf8')));
@@ -2127,27 +2083,56 @@ export class DshAdapter implements AiProviderAdapter {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
       throw new AgentError('BUSY', '暂时无法读取 DSH 桌面桥接状态，请稍后重试。', true);
     }
-    if (info?.workspaceApi !== 1) return;
-    const { port, token } = info;
+    if (creating && info?.workspaceApi !== 1) return;
+    const { port, token } = info ?? {};
     if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535 ||
-        typeof token !== 'string' || token.length < 32 || info.path !== '/aiomne/prompt') {
+        typeof token !== 'string' || token.length < 32 || info?.path !== '/aiomne/prompt') {
       throw new AgentError('UNSUPPORTED', 'DSH 桌面桥接配置无效，请检查桌面端插件。');
     }
     let response: Response;
-    let result: Record<string, unknown> | undefined;
     try {
       response = await fetch(`http://127.0.0.1:${port}/aiomne/prompt`, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000),
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(creating ? 30_000 : 15_000),
         headers: { 'content-type': 'application/json', 'x-aiomne-token': token },
-        body: JSON.stringify({ mode: 'create', cwd, text }),
+        body: JSON.stringify(body),
       });
-      result = asRecord(await response.json());
     } catch (error) {
       if ((error as { cause?: NodeJS.ErrnoException }).cause?.code === 'ECONNREFUSED') {
+        if (!creating) return;
         throw new AgentError('BUSY', 'DSH 桌面端未连接。请先在这台电脑上打开 DeepSeek Harness，再新建会话。', true);
       }
-      throw new AgentError('TIMEOUT', '未收到 DSH 桌面端的创建结果。请先刷新会话列表，避免重复创建。');
+      throw new AgentError('TIMEOUT', creating
+        ? '未收到 DSH 桌面端的创建结果。请先刷新会话列表，避免重复创建。'
+        : '未收到 DSH 桌面端的发送结果。请先核对原会话，避免重复发送。');
     }
+    // Host authentication errors can be plain text. Never relay host error
+    // bodies, which can include local paths, credentials or message text.
+    const status = response.status;
+    if (status >= 400 && status < 500 && status !== 408) {
+      void response.body?.cancel().catch(() => {});
+      if (status === 401 || status === 403) {
+        throw new AgentError('INTERNAL', 'DSH 桌面端拒绝了桥接请求，请更新 AIOmne DSH 桥接插件并重启 DSH。');
+      }
+      if (status === 409) {
+        throw new AgentError('BUSY', 'DSH 桌面端无法恢复此会话，请先在桌面端打开原会话。');
+      }
+      if (body.attachments) {
+        throw new AgentError('UNSUPPORTED', `DSH 拒绝接收图片（HTTP ${status}），请检查图片格式和大小。`);
+      }
+      throw new AgentError('BAD_REQUEST', `DSH 桌面端拒绝了请求（HTTP ${status}），请检查会话和桥接插件。`);
+    }
+    // A failed create can still return a usable session ID.
+    return { ok: response.ok, result: asRecord(await response.json().catch(() => null)) };
+  }
+
+  /* ------------------------------------------------------------- ai.new */
+
+  private async createOnDesktop(cwd: string, text: string): Promise<AiNewData | undefined> {
+    if (process.env.AIOMNE_DSH_CONTROL === 'headless' ||
+        path.resolve(DSH_HOME) !== path.resolve(homedir(), '.dsh')) return;
+    const response = await this.postToBridge({ mode: 'create', cwd, text });
+    if (!response) return;
+    const { result } = response;
     const id = str(result?.sessionId);
     if (!id || !/^[A-Za-z0-9._-]{1,200}$/.test(id)) {
       throw new AgentError('INTERNAL', 'DSH 桌面端未确认创建会话。请检查工作目录和桌面端列表，避免重复提交。');

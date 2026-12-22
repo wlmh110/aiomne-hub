@@ -8,7 +8,7 @@
 // live agent with `followup()`, exactly like the chat UI. No second writer, no
 // preset copy, no token to extract from DSH: the token is ours, in
 // `~/.aiomne/dsh-bridge.json` (mode 0600 on POSIX).
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -68,6 +68,19 @@ function send(res, status, payload) {
   const text = JSON.stringify(payload);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   res.end(text);
+}
+
+function bridgeRejection(req, token) {
+  const address = req.socket?.remoteAddress?.toLowerCase();
+  if (address !== '127.0.0.1' && address !== '::1' && address !== '::ffff:127.0.0.1') {
+    return { status: 403, error: 'loopback only' };
+  }
+  if (req.method !== 'POST') return { status: 405, error: 'POST only' };
+  const supplied = req.headers?.['x-aiomne-token'];
+  if (typeof supplied !== 'string' || Buffer.byteLength(supplied) !== Buffer.byteLength(token) ||
+      !timingSafeEqual(Buffer.from(supplied), Buffer.from(token))) {
+    return { status: 401, error: 'unauthorized' };
+  }
 }
 
 function userMessage(content) {
@@ -161,19 +174,13 @@ export function apply(ctx) {
     const dispose = ctx.webServer.register({
       kind: 'exact',
       path: PATH,
+      // DSH 0.3 defaults to a browser Peer before dispatch. Only a request
+      // authenticated by this bridge can use this route without that Peer.
+      auth: req => bridgeRejection(req, token) ? 'deny' : 'anonymous',
       handler: async (req, res) => {
-        const address = req.socket?.remoteAddress?.toLowerCase();
-        if (address !== '127.0.0.1' && address !== '::1' && address !== '::ffff:127.0.0.1') {
-          return send(res, 403, { ok: false, error: 'loopback only' });
-        }
-        if (req.method !== 'POST') {
-          send(res, 405, { ok: false, error: 'POST only' });
-          return;
-        }
-        if (req.headers['x-aiomne-token'] !== token) {
-          send(res, 401, { ok: false, error: 'unauthorized' });
-          return;
-        }
+        // Older hosts dispatch directly. Check again before reading any body.
+        const rejected = bridgeRejection(req, token);
+        if (rejected) return send(res, rejected.status, { ok: false, error: rejected.error });
         let payload;
         try {
           payload = await readJson(req);

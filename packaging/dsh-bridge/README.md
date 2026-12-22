@@ -29,8 +29,18 @@ x-aiomne-token: <token from ~/.aiomne/dsh-bridge.json>
 {"sessionId":"session-…","text":"…"}
 ```
 
-The route returns HTTP 403 for non-loopback connections, 401 for an invalid
-token, 405 for methods other than POST and 400 for malformed requests.
+DSH 0.3 checks route admission before calling the plugin. The bridge checks
+the loopback address, POST method and token at admission and again in the
+handler for older hosts. Only a request passing all three checks can use this
+route without a DSH browser session. Host-level denials return HTTP 403.
+Older hosts can also return 401 for an invalid token or 405 for a wrong method.
+
+If sending reports HTTP 401 or 403 after a DSH update, update the installed
+AIOmne bridge and restart DeepSeek Harness when its sessions are idle. The
+desktop sign-in and model API keys do not need to change. An authenticated
+POST of `{}` should return HTTP 400 for missing input without opening a
+session or starting a turn. AIOmne will not replay a refused or unconfirmed
+message through another channel. Check the conversation before resending.
 
 ### Continue a session
 
@@ -86,6 +96,6 @@ Neither workspace mode accepts attachments.
 
 ## Verification
 
-After enabling the bridge in DSH, check that the discovery file exists in the
-current user’s home directory and that the agent reports bridge support.
-Keep the contents of the discovery file private.
+Run the synthetic tests from the repository root with
+`node --import tsx --test packages/agent/test/ai-dsh-bridge.test.mts packages/agent/test/ai-dsh-delivery.test.mts`.
+They use temporary homes and mock services. DSH can remain closed.
