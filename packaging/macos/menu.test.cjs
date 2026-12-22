@@ -9,8 +9,21 @@ const ts = require('typescript');
 
 function startMenu(args = [], system = 'zh-CN', preference) {
   const state = { parent: 42, actions: {}, requests: [], opened: [], button: {}, items: [], system, preference, writes: [],
-    alerts: [], launches: [], clipboard: 'unchanged', appCounts: {} };
-  const app = { setActivationPolicy: p => assert.equal(p, 1), terminate() { state.quit = true; } };
+    alerts: [], launches: [], clipboard: 'unchanged', appCounts: {}, windows: [] };
+  const app = { setActivationPolicy: p => assert.equal(p, 1), activateIgnoringOtherApps() {}, terminate() { state.quit = true; } };
+  function makeWindow() {
+    const views = [];
+    const win = {
+      contentView: { addSubview: view => views.push(view) },
+      makeKeyAndOrderFront() { this.visible = true; },
+      close() { this.visible = false; this.onClose?.(); },
+      text: () => views.map(view => view.stringValue).join('\n'),
+      toolTips: () => views.map(view => view.toolTip).join('\n'),
+      button: action => views.find(view => view.action === action),
+    };
+    state.windows.push(win);
+    return win;
+  }
   function makeMenu(title) {
     const items = title === 'AIOmne' ? state.items : [];
     return { title, items, addItem: entry => items.push(entry) };
@@ -35,7 +48,17 @@ function startMenu(args = [], system = 'zh-CN', preference) {
       NSHomeDirectory: () => '/test', getppid: () => state.parent,
       NSLocale: { get preferredLanguages() { return { firstObject: state.system }; } },
       NSApplication: { sharedApplication: app }, AIOMenuActions: { alloc: { init: {} } },
-      NSStatusBar: { systemStatusBar: { statusItemWithLength: () => state } },
+      NSStatusBar: { systemStatusBar: { statusItemWithLength() { state.hasTray = true; return state; } } },
+      NSWindow: { alloc: { initWithContentRectStyleMaskBackingDefer: makeWindow } },
+      NSWindowWillCloseNotification: 'close',
+      NSNotificationCenter: { defaultCenter: { addObserverSelectorNameObject(_, action, event, win) {
+        if (event === 'close') win.onClose = state.actions[action];
+      } } },
+      NSMakeRect: (x, y, w, h) => ({ x, y, w, h }),
+      NSTextField: { labelWithString: stringValue => ({ stringValue }) },
+      NSFont: { systemFontOfSize() {}, boldSystemFontOfSize() {} }, NSColor: {},
+      NSBox: { alloc: { initWithFrame: () => ({}) } },
+      NSButton: { buttonWithTitleTargetAction: (title, target, action) => ({ title, action }) },
       NSImage: { imageWithSystemSymbolNameAccessibilityDescription: () => ({ isValid: true }) },
       NSAlert: { alloc: { get init() {
         return { addButtonWithTitle() {}, get runModal() { state.alerts.push(this.informativeText); } };
@@ -96,6 +119,8 @@ function startMenu(args = [], system = 'zh-CN', preference) {
   state.open = state.actions['openConsole:'];
   state.copy = state.actions['copyConnectionCode:'];
   state.connect = state.actions['connectToServer:'];
+  if (!state.hasTray) return state;
+  state.overviewItem = state.items.find(item => item?.action === 'showOverview:');
   state.connectItem = state.items.find(item => item?.action === 'connectToServer:');
   state.server = state.items.find(item => item?.submenu?.items.some(child => child?.action === 'copyConnectionCode:'));
   state.copyItem = state.server.submenu.items.find(item => item?.action === 'copyConnectionCode:');
@@ -106,6 +131,82 @@ function startMenu(args = [], system = 'zh-CN', preference) {
 }
 
 const installedArgs = ['--installed', '/opt/homebrew/bin/node', '/My Project/packaging/macos/Connect.command', '/My Project'];
+
+test('the local overview reopens one window and refreshes without exporting credentials', () => {
+  const ui = startMenu(['--agent', '42', ...installedArgs.slice(1, 3)]);
+  assert.equal(ui.windows.length, 0);
+  assert.equal(ui.overviewItem.title, '本机概览');
+  const show = ui.actions[ui.overviewItem.action];
+  show();
+  const [win] = ui.windows;
+  assert.equal(win.releasedWhenClosed, false);
+  assert.equal(win.button('openConsole:').enabled, false);
+  assert.equal(win.button('connectToServer:').enabled, false);
+  ui.config = { token: 'e'.repeat(64), port: 8791 };
+  ui.status = { ok: true, configured: false, connected: false, hub: 'ws://127.0.0.1:8787' };
+  ui.refresh();
+  assert.match(win.text(), /尚未配置/);
+  assert.doesNotMatch(win.text(), /127\.0\.0\.1/);
+  assert.equal(win.button('connectToServer:').enabled, true);
+  win.close();
+  assert.ok(!ui.quit);
+  show();
+  assert.ok(win.visible && ui.windows.length === 1);
+
+  // Older Agents omit configured. Only the public host and port belong in the UI.
+  ui.status = { ok: true, name: 'Studio', room: 'Lab', version: '1.2.3', connected: false,
+    hub: 'wss://example.org:9000/private?token=secret#fragment', mode: 'plan', caps: { e2e: 1, exec: 1 } };
+  ui.actions[win.button('update:').action]();
+  assert.match(win.text(), /正在连接/);
+  ui.status.connected = true;
+  ui.refresh();
+  for (const value of ['已连接', 'Studio', 'Lab', '1.2.3', 'example.org:9000', '只读', '已开启']) {
+    assert.ok(win.text().includes(value), value);
+  }
+  for (const text of [win.text(), win.toolTips()]) {
+    assert.doesNotMatch(text, /private|secret|fragment/);
+    assert.ok(!text.includes(ui.config.token));
+  }
+  assert.equal(win.button('openConsole:').enabled, true);
+  ui.config = null;
+  ui.refresh();
+  assert.doesNotMatch(win.text() + win.toolTips(), /已连接|Studio|Lab|example\.org|只读|已开启/);
+  assert.equal(win.button('openConsole:').enabled, false);
+  assert.ok(ui.requests.every(req => req.url.endsWith('/status')));
+  assert.deepEqual(ui.launches, []);
+  assert.equal(ui.clipboard, 'unchanged');
+});
+
+test('the overview tracks permission, encryption and language changes', () => {
+  const ui = startMenu();
+  ui.config = { token: 'e'.repeat(64), port: 8791 };
+  ui.status = { ok: true, configured: true, connected: true, caps: { e2e: 0 } };
+  ui.actions[ui.overviewItem.action]();
+  const [win] = ui.windows;
+  for (const [mode, expected] of [['edit', /编辑/], ['bypass', /完全访问/], ['other', /未知权限/]]) {
+    ui.status.mode = mode;
+    ui.refresh();
+    assert.match(win.text(), expected);
+  }
+  assert.match(win.text(), /未开启/);
+  ui.status.mode = 'plan';
+  ui.refresh();
+  ui.choose(2);
+  assert.equal(ui.overviewItem.title, '本機概覽');
+  assert.match(win.text(), /唯讀/);
+  ui.choose(3);
+  assert.equal(ui.overviewItem.title, 'Device overview');
+  assert.match(win.text(), /Read only/);
+});
+
+test('standalone overview exits on close without creating a tray item or starting an Agent', () => {
+  const ui = startMenu(['--overview', ...installedArgs.slice(1, 3)]);
+  ui.refresh();
+  assert.ok(!ui.hasTray && ui.windows[0].visible);
+  assert.deepEqual(ui.launches, []);
+  ui.windows[0].close();
+  assert.equal(ui.quit, true);
+});
 
 test('source install starts one Agent without credentials, and allows setup before the first connection', () => {
   const ui = startMenu(installedArgs);
