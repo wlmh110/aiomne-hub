@@ -60,6 +60,7 @@
     try {
       const res = await call('/status');
       status = res && res.ok === false ? null : res;
+      if (status) status.editRestricted = status.caps?.['mode.editRestricted'] === 1;
       phase = status ? 'connected' : 'unauthorized';
     } catch (err) {
       phase = phaseFor(err);

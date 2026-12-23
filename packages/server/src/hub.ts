@@ -15,6 +15,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
 import {
   PROTOCOL_VERSION,
+  opNeedsFullAccess,
   type AgentInfo,
   type CancelFrame,
   type Capabilities,
@@ -537,6 +538,10 @@ export class Hub {
     if (op.startsWith('share.')) return void this.send(ui, this.resultError(id, 'BAD_REQUEST', 'guest only'));
     const target = room.agents.get(to);
     if (!target) return void this.send(ui, this.resultError(id, 'UNKNOWN_AGENT', `unknown agent ${to}`));
+    // Operation names and the machine's declared mode are visible even with E2E.
+    if (target.info.mode !== 'bypass' && opNeedsFullAccess(op)) {
+      return void this.send(ui, this.resultError(id, 'MODE_DENIED', `${op} requires full access (bypass) on this agent`));
+    }
     // Hub-scoped routing id so two UIs can both use "r1".
     const rid = randomUUID();
     this.inFlight.set(rid, { roomKey: room.key, agentId: target.info.id, ui, uiId: id });

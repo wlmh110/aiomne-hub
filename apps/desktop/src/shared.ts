@@ -38,6 +38,8 @@ export interface AgentStatus {
   hub: string;
   room: string;
   mode: AgentMode;
+  /** True only when the running agent enforces the narrower Edit permissions. */
+  editRestricted: boolean;
   connected: boolean;
   /** False while waiting for initial setup. Older agents omit this field. */
   configured?: boolean;

@@ -199,6 +199,31 @@ test('the overview tracks permission, encryption and language changes', () => {
   assert.match(win.text(), /Read only/);
 });
 
+test('the overview describes Edit restrictions only when the agent enforces them', () => {
+  const ui = startMenu();
+  ui.config = { token: 'e'.repeat(64), port: 8791 };
+  ui.status = { ok: true, configured: true, connected: true };
+  ui.actions[ui.overviewItem.action]();
+  const [win] = ui.windows;
+  for (const [locale, legacy, edit, full] of [
+    [1, /更新并重启/, /AI 会话.*删除文件.*不能直接执行命令.*终端.*进程和服务/, /任意命令.*终端.*进程和服务/],
+    [2, /更新並重新啟動/, /AI 對話.*刪除檔案.*無法直接執行指令.*終端機.*程序和服務/, /任意指令.*終端機.*程序和服務/],
+    [3, /Update and restart/, /AI chats.*delete files.*No direct commands.*terminal.*processes and services/, /arbitrary commands.*terminal.*processes and services/],
+  ]) {
+    ui.choose(locale);
+    ui.status.mode = 'edit';
+    delete ui.status.caps;
+    ui.refresh();
+    assert.match(win.text(), legacy);
+    ui.status.caps = { 'mode.editRestricted': 1 };
+    ui.refresh();
+    assert.match(win.text(), edit);
+    ui.status.mode = 'bypass';
+    ui.refresh();
+    assert.match(win.text(), full);
+  }
+});
+
 test('standalone overview exits on close without creating a tray item or starting an Agent', () => {
   const ui = startMenu(['--overview', ...installedArgs.slice(1, 3)]);
   ui.refresh();

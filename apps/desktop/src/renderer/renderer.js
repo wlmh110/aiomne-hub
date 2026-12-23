@@ -216,10 +216,12 @@
   var E2E_MIN_LENGTH = 8;
   var E2E_MAX_LENGTH = 512;
 
-  var MODE_CONFIRM = {
-    edit: { title: 'confirmEdit', body: 'editWarning', label: 'enableEdit' },
-    bypass: { title: 'confirmBypass', body: 'bypassWarning', label: 'enableBypass' },
-  };
+  function modeConfirmation(mode) {
+    if (mode === 'edit') return {
+      title: 'confirmEdit', body: latestState?.status?.editRestricted ? 'editWarning' : 'legacyEditWarning', label: 'enableEdit',
+    };
+    if (mode === 'bypass') return { title: 'confirmBypass', body: 'bypassWarning', label: 'enableBypass' };
+  }
 
   function phaseLabel(state) {
     if (!state) return 'connecting';
@@ -313,8 +315,8 @@
     renderServerPanel();
   }
 
-  function modeBlurb(mode) {
-    var labels = { plan: 'readOnly', edit: 'allowWrite', bypass: 'unrestricted' };
+  function modeBlurb(mode, editAccess) {
+    var labels = { plan: 'readOnly', edit: editAccess, bypass: 'fullAccess' };
     return labels[mode] ? t(mode) + ' (' + t(labels[mode]) + ')' : '—';
   }
 
@@ -401,7 +403,9 @@
     var status = state.status || null;
     setText('agent-name', status && status.name ? status.name : '—');
     setText('agent-id', status && status.id ? status.id : '—');
-    setText('mode-text', status ? modeBlurb(status.mode) : '—');
+    var editAccess = status?.editRestricted ? 'editAccess' : 'legacyEditAccess';
+    setText('edit-access', t(editAccess));
+    setText('mode-text', status ? modeBlurb(status.mode, editAccess) : '—');
     setText('hub-url', setup ? '—' : serverAddress(status?.hub));
     setText('hub-room', !setup && status && status.room ? status.room : '—');
     setText('local-api', state.port ? '127.0.0.1:' + state.port : state.phase === 'not_installed' ? t('unavailable') : '—');
@@ -815,7 +819,7 @@
       setFormStatus('saveMode', '', () => t('plan'));
       return;
     }
-    var copy = MODE_CONFIRM[mode];
+    var copy = modeConfirmation(mode);
     if (!copy) return;
     var confirmed = await openModal({ title: copy.title, body: copy.body, confirmLabel: copy.label, danger: true });
     if (!confirmed) return;
@@ -856,7 +860,7 @@
       }
     }
     if (selectedMode !== 'plan' && selectedMode !== lastKnownMode) {
-      var copy = MODE_CONFIRM[selectedMode];
+      var copy = modeConfirmation(selectedMode);
       if (copy) {
         var ok = await openModal({ title: copy.title, body: copy.body, confirmLabel: copy.label, danger: true });
         if (!ok) return;

@@ -24,8 +24,9 @@ var translations = {
     checked: '上次检查', automatic: '每 5 秒刷新', reload: '刷新',
     access: {
       plan: '远程用户可以查看文件和 AI 会话，无法写入文件、运行命令或发送消息。',
-      edit: '远程用户可以读写文件、运行命令、管理进程和发送消息。',
-      bypass: '远程用户拥有完全访问权限，可执行任意命令、修改或删除本机文件。'
+      edit: '可操作 AI 会话，读写或删除文件。不能直接执行命令、使用终端或控制进程和服务。',
+      legacyEdit: '编辑模式仍可能允许运行命令和控制系统。请更新并重启本机后台程序以启用限制。',
+      bypass: '除编辑权限外，还可执行任意命令、使用终端、控制进程和服务。'
     },
     language: '语言', system: '跟随系统', saveFailed: '无法保存语言设置，请检查文件权限。',
     connected: '已连接服务器', connecting: '正在连接服务器…', waiting: '等待本机客户端启动',
@@ -45,8 +46,9 @@ var translations = {
     checked: '上次檢查', automatic: '每 5 秒重新整理', reload: '重新整理',
     access: {
       plan: '遠端使用者可以查看檔案和 AI 對話，無法寫入檔案、執行指令或傳送訊息。',
-      edit: '遠端使用者可以讀寫檔案、執行指令、管理程序和傳送訊息。',
-      bypass: '遠端使用者擁有完整存取權，可執行任意指令、修改或刪除本機檔案。'
+      edit: '可操作 AI 對話，讀寫或刪除檔案。無法直接執行指令、使用終端機或控制程序和服務。',
+      legacyEdit: '編輯模式仍可能允許執行指令和控制系統。請更新並重新啟動本機背景程式以啟用限制。',
+      bypass: '除編輯權限外，還可執行任意指令、使用終端機、控制程序和服務。'
     },
     language: '語言', system: '跟隨系統', saveFailed: '無法儲存語言設定，請檢查檔案權限。',
     connected: '已連線至伺服器', connecting: '正在連線至伺服器…', waiting: '等待本機用戶端啟動',
@@ -66,8 +68,9 @@ var translations = {
     checked: 'Last checked', automatic: 'Refreshes every 5 seconds', reload: 'Refresh',
     access: {
       plan: 'Remote users can read files and AI sessions. They cannot write files, run commands or send messages.',
-      edit: 'Remote users can read and write files, run commands, manage processes and send messages.',
-      bypass: 'Remote users have full access. They can run arbitrary commands and modify or delete local files.'
+      edit: 'Manage AI chats and read, write or delete files. No direct commands, terminal access or control of processes and services.',
+      legacyEdit: 'Edit may still allow commands and system control. Update and restart the local agent to restrict access.',
+      bypass: 'Full access adds arbitrary commands, terminal access and control of processes and services to Edit.'
     },
     language: 'Language', system: 'Follow system', saveFailed: 'Could not save the language. Check file permissions.',
     connected: 'Connected to server', connecting: 'Connecting to server…', waiting: 'Waiting for the local client',
@@ -362,7 +365,8 @@ function renderOverview(status, canConnect) {
   row('encryption', current && hasServer && current.caps && (current.caps.e2e === 1 ? strings.on : strings.off));
   row('version', current && current.version);
   row('permissions', knownMode ? strings.modes[mode] + ' · ' + mode : current && strings.unknown);
-  ui.detail.stringValue = knownMode ? strings.access[mode] : current ? strings.unknown : strings.offline;
+  var legacyEdit = mode === 'edit' && !(current.caps && current.caps['mode.editRestricted'] === 1);
+  ui.detail.stringValue = knownMode ? strings.access[legacyEdit ? 'legacyEdit' : mode] : current ? strings.unknown : strings.offline;
   ui.reload.title = strings.reload;
   ui.connect.title = hasServer ? strings.change : strings.connect;
   ui.connect.enabled = canConnect;

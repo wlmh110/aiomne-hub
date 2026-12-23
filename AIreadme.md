@@ -100,7 +100,7 @@ hub.example.com {
 node --import tsx packages/agent/src/index.ts --hub ws://127.0.0.1:8787 --room main --mode plan
 ```
 
-连接地址、令牌、房间、权限模式和 E2E 密钥按命令行、环境变量、`~/.aiomne/agent.json` 的顺序取值。临时传参不保证重启后仍生效。`plan` 用于只读验收，发送指令、编辑文件等操作需取得设备所有者授权后启用 `edit`。不要用放宽权限解决连接问题。
+连接地址、令牌、房间、权限模式和 E2E 密钥按命令行、环境变量、`~/.aiomne/agent.json` 的顺序取值。临时传参不保证重启后仍生效。`plan` 用于只读验收，发送 AI 消息、写入和删除文件需取得设备所有者授权后启用 `edit`。直接运行命令、操作终端、结束进程和控制服务需 `bypass`。不要用放宽权限解决连接问题。
 
 **macOS 菜单栏**　用已登录桌面的普通用户启动新版源码客户端，右上角会出现圆环图标。原有脚本仍在运行旧版时，可以单独运行 `sh packaging/macos/AIOmne.command` 安装[菜单栏登录项](packaging/macos/README.md)。它复用本机连接，无需修改原脚本或重新配对。
 

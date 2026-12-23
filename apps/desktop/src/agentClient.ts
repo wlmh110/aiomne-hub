@@ -55,6 +55,7 @@ export interface LocalToken {
 }
 
 interface RawStatus {
+  caps?: unknown;
   configured?: unknown;
   mode?: unknown;
   hub?: unknown;
@@ -118,6 +119,7 @@ function normalizeStatus(raw: RawStatus): AgentStatus {
     hub: asString(raw.hub),
     room: asString(raw.room),
     mode: isAgentMode(raw.mode) ? raw.mode : 'plan',
+    editRestricted: asRecord(raw.caps)?.['mode.editRestricted'] === 1,
     connected: raw.connected === true,
     configured: typeof raw.configured === 'boolean' ? raw.configured : undefined,
   };

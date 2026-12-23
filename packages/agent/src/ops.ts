@@ -8,7 +8,7 @@ import { exec as execCb, spawn as spawnCb, type ExecException, type ExecOptions 
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { opNeedsWrite, type AgentMode, type AiAttachment, type AiEventKind, type CmdFrame, type SysInfo } from '@aiomne/protocol';
+import { opNeedsFullAccess, opNeedsWrite, type AgentMode, type AiAttachment, type AiEventKind, type CmdFrame, type SysInfo } from '@aiomne/protocol';
 import { AI_DEFAULT_LIST, AI_DEFAULT_PAGE, AI_MAX_LIST, AI_MAX_PAGE, isAiEventKind } from '@aiomne/protocol';
 import { AgentError } from './errors.js';
 import type { LogBus } from './logbus.js';
@@ -211,9 +211,10 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
   const op = String(cmd.op || '');
   const args = argsOf(cmd);
 
-  // Plan mode is read-only: everything listed in protocol WRITE_OPS is refused.
-  // (Mode can be changed at runtime through the local control API, hence the
-  // check happens per call rather than by filtering the advertised caps.)
+  // Check the live mode on every call, even for shells started before a downgrade.
+  if (ctx.mode !== 'bypass' && opNeedsFullAccess(op)) {
+    throw new AgentError('MODE_DENIED', `${op} requires full access (bypass) on this agent`);
+  }
   if (opNeedsWrite(op) && ctx.mode === 'plan') {
     throw new AgentError('MODE_DENIED', `mode is "plan" (read-only) on this agent — switch to edit to allow ${op}`);
   }

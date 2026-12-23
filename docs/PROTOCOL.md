@@ -120,6 +120,14 @@ numbers and transient live events do not advance the transcript cursor.
 
 ## 4. Ops
 
+The mode column gives the minimum required access. `plan` allows reads, `edit`
+adds AI actions and file writes (including deletion), and `bypass` also allows
+direct command execution, terminal control, process termination and service
+changes. Both the Hub and Agent check full access before dispatch. An Agent
+advertises `mode.editRestricted: 1` when it enforces this locally. AI tools
+retain their own sandbox and approval rules. File access uses the Agent's OS
+account, so only grant edit access to trusted clients.
+
 ### Host
 
 | op | args | data | mode |
@@ -133,19 +141,19 @@ numbers and transient live events do not advance the transcript cursor.
 | op | args | data | mode |
 |---|---|---|---|
 | `proc.list` | `{ sort?: "cpu"\|"mem", limit? }` | `{ processes: ProcInfo[], total }` | any |
-| `proc.kill` | `{ pid, force? }` | `{ pid, killed }` | edit |
+| `proc.kill` | `{ pid, force? }` | `{ pid, killed }` | bypass |
 | `svc.list` | `{ filter? }` | `{ services: ServiceInfo[] }` | any |
-| `svc.control` | `{ name, action: "start"\|"stop"\|"restart" }` | `{ name, state }` | edit |
+| `svc.control` | `{ name, action: "start"\|"stop"\|"restart" }` | `{ name, state }` | bypass |
 
 ### Shell / terminal
 
 | op | args | data | mode |
 |---|---|---|---|
-| `exec` | `{ command, cwd?, timeoutMs? }` | `{ stdout, stderr, code, durationMs, timedOut }` | edit |
-| `pty.create` | `{ shell?, cwd?, cols?, rows? }` | `{ id }` | edit |
-| `pty.write` | `{ id, data }` | `{}` | edit |
-| `pty.resize` | `{ id, cols, rows }` | `{ supported }` | edit |
-| `pty.kill` | `{ id }` | `{}` | edit |
+| `exec` | `{ command, cwd?, timeoutMs? }` | `{ stdout, stderr, code, durationMs, timedOut }` | bypass |
+| `pty.create` | `{ shell?, cwd?, cols?, rows? }` | `{ id }` | bypass |
+| `pty.write` | `{ id, data }` | `{}` | bypass |
+| `pty.resize` | `{ id, cols, rows }` | `{ supported }` | bypass |
+| `pty.kill` | `{ id }` | `{}` | bypass |
 
 PTY note: the agent uses a **real pseudo-terminal** — `node-pty` (ConPTY on
 Windows, forkpty on POSIX) — so colours, cursor movement, resize and full-screen

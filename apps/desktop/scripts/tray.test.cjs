@@ -149,10 +149,11 @@ test('connection code only reaches the main-process clipboard after an explicit 
 test('connection export uses an authenticated loopback POST and redacts error responses', async t => {
   const { AgentClient } = await import(pathToFileURL(path.join(dist, 'agentClient.js')).href);
   let status = 200;
+  let caps;
   const code = 'ws://[::1]:8787/prefix?room=sample&token=fixture';
   const server = http.createServer(async (req, res) => {
     if (req.url === '/status') {
-      res.writeHead(200).end(JSON.stringify({ ok: true, configured: false, connected: false }));
+      res.writeHead(200).end(JSON.stringify({ ok: true, configured: false, connected: false, caps }));
       return;
     }
     if (req.url === '/config') {
@@ -172,11 +173,49 @@ test('connection export uses an authenticated loopback POST and redacts error re
   t.after(() => server.close());
   const client = new AgentClient();
   client.readToken = async () => ({ port: server.address().port, token: 'local-fixture' });
-  assert.equal((await client.getStatus()).configured, false);
+  const legacy = await client.getStatus();
+  assert.equal(legacy.configured, false);
+  assert.equal(legacy.editRestricted, false);
+  caps = { 'mode.editRestricted': 1 };
+  assert.equal((await client.getStatus()).editRestricted, true);
   assert.equal((await client.getConfig()).hasToken, false);
   assert.equal(await client.getConnectionCode(), code);
   status = 409;
   await assert.rejects(client.getConnectionCode(), err => err.status === 409 && !err.message.includes('fixture'));
+});
+
+test('Edit and full access have distinct localized warnings, including with an older agent', () => {
+  const renderer = fs.readFileSync(path.join(dist, 'renderer/renderer.js'), 'utf8');
+  const i18n = fs.readFileSync(path.join(dist, 'renderer/i18n.js'), 'utf8');
+  for (const [language, edit, legacy, full] of [
+    ['zh-CN', /AI 会话.*删除文件.*不能直接执行命令.*终端.*进程和服务/, /更新并重启/, /任意命令.*终端.*进程和服务/],
+    ['zh-TW', /AI 對話.*刪除檔案.*無法直接執行指令.*終端機.*程序和服務/, /更新並重新啟動/, /任意指令.*終端機.*程序和服務/],
+    ['en', /AI chats.*delete files.*cannot directly run commands.*terminal.*processes and services/, /Update and restart/, /arbitrary commands.*terminal.*processes and services/],
+  ]) {
+    const fields = { modal: {}, 'modal-body': {}, 'edit-access': {}, 'mode-text': {} };
+    const document = {
+      readyState: 'loading', addEventListener: noop, getElementById: id => fields[id],
+      querySelector: noop, querySelectorAll: () => [],
+    };
+    const window = {};
+    const context = vm.createContext({ window, document, navigator: { language }, URL });
+    vm.runInContext(i18n, context);
+    vm.runInContext(renderer.replace('window.aiomneGoPage =',
+      'window.inspect = { applyState, requestMode, closeModal }; window.aiomneGoPage ='), context);
+    const ui = window.inspect;
+    for (const restricted of [false, true]) {
+      ui.applyState({ phase: 'connected', status: { mode: 'edit', editRestricted: restricted } }, true);
+      const label = window.aiomneI18n.t(restricted ? 'editAccess' : 'legacyEditAccess');
+      assert.equal(fields['edit-access'].textContent, label);
+      assert.ok(fields['mode-text'].textContent.includes(label));
+      ui.requestMode('edit');
+      assert.match(fields['modal-body'].textContent, restricted ? edit : legacy);
+      ui.closeModal(false);
+      ui.requestMode('bypass');
+      assert.match(fields['modal-body'].textContent, full);
+      ui.closeModal(false);
+    }
+  }
 });
 
 test('a local-only desktop offers setup without blocking local settings or requiring a Hub connection', async () => {

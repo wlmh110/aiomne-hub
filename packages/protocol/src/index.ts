@@ -437,19 +437,28 @@ export interface SubTopics {
 
 export const DEFAULT_PORT = 8787;
 
-/** Ops that need write access (agent must be in edit/bypass). */
-export const WRITE_OPS = [
+/** Direct host controls require full access, including input to an existing terminal. */
+export const FULL_ACCESS_OPS = [
   'exec',
-  'fs.write',
-  'fs.mkdir',
-  'fs.rm',
-  'fs.mv',
   'proc.kill',
   'svc.control',
   'pty.create',
   'pty.write',
   'pty.resize',
   'pty.kill',
+] as const;
+
+export function opNeedsFullAccess(op: string): boolean {
+  return (FULL_ACCESS_OPS as readonly string[]).includes(op);
+}
+
+/** All writes are denied in plan. Edit permits only the file and AI operations. */
+export const WRITE_OPS = [
+  ...FULL_ACCESS_OPS,
+  'fs.write',
+  'fs.mkdir',
+  'fs.rm',
+  'fs.mv',
   // Sending a message to an AI starts a real provider run, so it is a write.
   'ai.send',
   // Sends audio to the signed-in Codex dictation service.
@@ -483,6 +492,7 @@ export function opNeedsWrite(op: string): boolean {
 /** Capability keys used by agents and UIs (version = 1 unless stated). */
 export const CAPS = {
   sysInfo: 'sys.info',
+  editRestricted: 'mode.editRestricted',
   exec: 'exec',
   fsRead: 'fs.read',
   fsWrite: 'fs.write',

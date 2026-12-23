@@ -85,7 +85,7 @@ setup. The agent does not contact the hub until a token is configured.
   --room <name>   room to join (default main)
   --name <n>      display name (default hostname; id persisted in ~/.aiomne/agent.json)
   --tags a,b      free-form tags for filtering in UIs
-  --mode <m>      plan (read-only) | edit (exec + writes) | bypass  (default plan)
+  --mode <m>      plan (read-only) | edit (AI + files) | bypass (full access)  (default plan)
   --e2e <secret>  encrypt payloads end-to-end (hub only sees ciphertext; optional)
 
 Settings persist in ~/.aiomne/agent.json and the desktop client can change them
@@ -167,6 +167,7 @@ console.log(
 /** v2 capability map: capability -> version. UIs gate their panels on this. */
 const caps: Capabilities = {
   'sys.info': 1,
+  'mode.editRestricted': 1,
   exec: 1,
   'fs.read': 1,
   'fs.write': 1,

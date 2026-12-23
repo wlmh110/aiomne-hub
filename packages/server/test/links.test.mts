@@ -81,6 +81,33 @@ async function server(t: TestContext, linkFile?: string) {
   return { hub, peer, open, stop, socket: () => connect(url) };
 }
 
+for (const mode of ['plan', 'edit', 'bypass']) {
+  test(mode + ' gates direct host controls before forwarding encrypted requests', async t => {
+    const s = await server(t);
+    const agent = await s.peer('agent', 'main', mode);
+    const ui = await s.peer('ui');
+    const controls = ['exec', 'pty.create', 'pty.write', 'pty.resize', 'pty.kill', 'proc.kill', 'svc.control'];
+    const allowed = ['proc.list', 'svc.list', 'ai.session', 'fs.read'];
+    if (mode !== 'plan') allowed.push('ai.send', 'fs.write', 'fs.rm');
+    for (const op of [...controls, ...allowed]) {
+      const args = envelope();
+      ui.send({ type: 'cmd', to: 'machine', id: op, op, args });
+      if (mode !== 'bypass' && controls.includes(op)) {
+        const denied = await ui.next('result');
+        assert.equal(denied.id, op);
+        assert.equal(denied.ok, false);
+        assert.equal((denied.err as Frame).code, 'MODE_DENIED');
+      } else {
+        const forwarded = await agent.next('cmd');
+        assert.equal(forwarded.op, op);
+        assert.deepEqual(forwarded.args, args);
+        agent.send({ type: 'result', id: forwarded.id, ok: true, data: {} });
+        assert.equal((await ui.next('result')).id, op);
+      }
+    }
+  });
+}
+
 function snapshot(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 'aiomne-link-test-'));
   const file = join(directory, 'links.json');
