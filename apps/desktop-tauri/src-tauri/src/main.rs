@@ -11,6 +11,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod connection_code;
+mod desktop_update;
 mod language;
 
 use serde_json::Value;
@@ -100,7 +101,7 @@ fn request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String
     if status.contains(" 401") {
         return Err("unauthorized".to_string());
     }
-    if path == "/connection-code" {
+    if path == "/connection-code" || path == "/updates" {
         match status.split_whitespace().nth(1) {
             Some("200") => {}
             Some("404") => return Err("unsupported".into()),
@@ -117,6 +118,14 @@ fn request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String
 // read there freezes the window (the renderer polls every 2 s), so every command
 // that does IO is async and runs on the blocking pool.
 #[tauri::command]
+async fn desktop_update() -> Option<Value> {
+    tauri::async_runtime::spawn_blocking(desktop_update::read)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[tauri::command]
 async fn agent_get(path: String) -> Result<Value, String> {
     if !matches!(path.as_str(), "/status" | "/config" | "/metrics") {
         return Err("unsupported".into());
@@ -128,8 +137,17 @@ async fn agent_get(path: String) -> Result<Value, String> {
 
 #[tauri::command]
 async fn agent_post(path: String, body: Value) -> Result<Value, String> {
-    if !matches!(path.as_str(), "/config" | "/mode") {
-        return Err("unsupported".into());
+    match path.as_str() {
+        "/config" | "/mode" => {}
+        "/updates" => {
+            let fields = body.as_object().ok_or("invalid update request")?;
+            if fields.len() != 1
+                || !(body["enabled"].is_boolean() || body["check"].as_bool() == Some(true))
+            {
+                return Err("invalid update request".into());
+            }
+        }
+        _ => return Err("unsupported".into()),
     }
     let body = body.to_string();
     tauri::async_runtime::spawn_blocking(move || request("POST", &path, Some(&body)))
@@ -411,6 +429,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            desktop_update,
             agent_get,
             agent_post,
             copy_connection_code,

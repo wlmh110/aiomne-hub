@@ -1,13 +1,14 @@
 // Portable checks for the script-only deployment. No real login items or tokens.
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
 const ts = require('typescript');
 
-function startMenu(args = [], system = 'zh-CN', preference) {
+function startMenu(args = [], system = 'zh-CN', preference, cache) {
   const state = { parent: 42, actions: {}, requests: [], opened: [], button: {}, items: [], system, preference, writes: [],
     alerts: [], launches: [], clipboard: 'unchanged', appCounts: {}, windows: [] };
   const app = { setActivationPolicy: p => assert.equal(p, 1), activateIgnoringOtherApps() {}, terminate() { state.quit = true; } };
@@ -50,6 +51,7 @@ function startMenu(args = [], system = 'zh-CN', preference) {
     },
     $: Object.assign(wrap, {
       NSHomeDirectory: () => '/test', getppid: () => state.parent,
+      NSDictionary: { dictionary: {} },
       NSLocale: { get preferredLanguages() { return { firstObject: state.system }; } },
       NSApplication: { sharedApplication: app }, AIOMenuActions: { alloc: { init: {} } },
       NSStatusBar: { systemStatusBar: { statusItemWithLength() { state.hasTray = true; return state; } } },
@@ -63,7 +65,10 @@ function startMenu(args = [], system = 'zh-CN', preference) {
       NSTextField: { labelWithString: stringValue => ({ stringValue }) },
       NSFont: { systemFontOfSize() {}, boldSystemFontOfSize() {} }, NSColor: {},
       NSBox: { alloc: { initWithFrame: () => ({}) } },
-      NSButton: { buttonWithTitleTargetAction: (title, target, action) => ({ title, action }) },
+      NSButton: {
+        buttonWithTitleTargetAction: (title, target, action) => ({ title, action }),
+        checkboxWithTitleTargetAction: (title, target, action) => ({ title, action }),
+      },
       NSImage: { imageWithSystemSymbolNameAccessibilityDescription: () => ({ isValid: true }) },
       NSAlert: { alloc: { get init() {
         const buttons = [];
@@ -91,7 +96,8 @@ function startMenu(args = [], system = 'zh-CN', preference) {
       NSMenu: { alloc: { initWithTitle: makeMenu } },
       NSMenuItem: { alloc: { initWithTitleActionKeyEquivalent: (title, action) => ({ title, action }) } },
       NSFileManager: { defaultManager: {
-        fileExistsAtPath: file => file.endsWith('.plist') ? state.installed : !state.missing,
+        fileExistsAtPath: file => file === '/test/.aiomne/updates/active.json' ? !!cache :
+          file.endsWith('.plist') ? state.installed : !state.missing,
         isExecutableFileAtPath: file => !!file && !state.missing,
         createDirectoryAtPathWithIntermediateDirectoriesAttributesError: dir => dir === '/test/.aiomne',
       } },
@@ -110,6 +116,13 @@ function startMenu(args = [], system = 'zh-CN', preference) {
         terminationStatus: 0,
         get launch() {
           const args = this.arguments, url = args.at(-1);
+          if (args[0] === '-e') {
+            cache.launches.push({ path: this.launchPath, args: Array.from(args), cwd: this.currentDirectoryPath, env: this.environment });
+            try {
+              this.standardOutput.fileHandleForReading.readDataToEndOfFile = cache.verify(args[1], url);
+            } catch (_) { this.terminationStatus = 1; }
+            return;
+          }
           if (this.launchPath !== '/usr/bin/curl') {
             state.launches.push({ exe: this.launchPath, args: Array.from(args), cwd: this.currentDirectoryPath });
             if (this.launchPath === '/usr/bin/nc') this.terminationStatus = state.busy ? 0 : 1;
@@ -128,6 +141,13 @@ function startMenu(args = [], system = 'zh-CN', preference) {
             reply = { ok: status === 200, mode: body.mode };
             if (reply.ok && !state.ignoreModeWrite) state.status.mode = body.mode;
           }
+          if (url.endsWith('/updates')) {
+            const body = JSON.parse(args[args.indexOf('--data') + 1]);
+            status = state.updateStatus || 200;
+            const updates = { ...state.status.updates, ...(body.check ? { state: 'checking' } : body) };
+            reply = { ok: status === 200, updates };
+            if (reply.ok && !state.ignoreUpdateWrite) state.status.updates = updates;
+          }
           this.standardOutput.fileHandleForReading.readDataToEndOfFile = JSON.stringify(reply) + '\n' + status;
         },
       }; } } },
@@ -136,7 +156,7 @@ function startMenu(args = [], system = 'zh-CN', preference) {
     }),
   });
   vm.runInContext(readFileSync(path.join(__dirname, 'menu.js'), 'utf8'), context);
-  context.run(args);
+  state.startResult = context.run(args);
   state.refresh = state.actions['update:'];
   state.open = state.actions['openConsole:'];
   state.copy = state.actions['copyConnectionCode:'];
@@ -154,6 +174,106 @@ function startMenu(args = [], system = 'zh-CN', preference) {
 
 const installedArgs = ['--installed', '/opt/homebrew/bin/node', '/My Project/packaging/macos/Connect.command', '/My Project'];
 
+// Sign isolated fixtures with a throwaway key. Only the test harness replaces
+// the pinned public key, and it never writes to the actual update directory.
+const keys = crypto.generateKeyPairSync('ed25519');
+const pinnedKey = 'MCowBQYDK2VwAyEA1EiUg7F4S1bSFO3Ti3HnkZkxTfkJX7fjxQs7Li/U1JA=';
+const testKey = keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+const signed = value => {
+  const payload = JSON.stringify(value);
+  const signature = crypto.sign(null, Buffer.from(payload), keys.privateKey).toString('base64');
+  return { payload, signature };
+};
+const menuBundle = {
+  type: 'aiomne-menu-v1', version: '0.1.1',
+  script: 'function run(){throw Error()} function runBundledMenu(argv){return "已验证 · " + argv[0];}',
+};
+const release = (menu = signed(menuBundle), version = menuBundle.version) =>
+  signed({ format: 1, version, agent: 'agent', menu, desktop: {} });
+
+function menuCache(envelope, options = {}) {
+  const bytes = Buffer.from(JSON.stringify(envelope));
+  const cache = { launches: [], reads: 0, opens: 0 };
+  cache.verify = (program, path) => {
+    let result = '', at = 0;
+    const fs = {
+      constants: { O_RDONLY: 0, O_NOFOLLOW: 1, O_NONBLOCK: 2 },
+      openSync(file, flags) {
+        assert.equal(file, '/test/.aiomne/updates/active.json');
+        assert.equal(flags, 3);
+        cache.opens++;
+        return 5;
+      },
+      fstatSync: () => ({ isFile: () => true, size: options.size ?? bytes.length }),
+      readSync(fd, out, offset, count) {
+        cache.reads++;
+        const n = bytes.copy(out, offset, at, at + Math.min(count, 4096));
+        at += n;
+        return n;
+      },
+      closeSync() {},
+    };
+    vm.runInNewContext(options.productionKey ? program : program.replace(pinnedKey, testKey), {
+      require: id => ({ 'node:fs': fs, 'node:crypto': crypto })[id],
+      Buffer, TextDecoder, process: { argv: ['node', path], stdout: { write(s) { result += s; } } },
+    });
+    return result;
+  };
+  return cache;
+}
+
+test('every Mac launcher uses a single verified menu snapshot and skips the nested loader', () => {
+  for (const args of [installedArgs, ['--overview', ...installedArgs.slice(1, 3)], ['--agent', '42', ...installedArgs.slice(1, 3)]]) {
+    const cache = menuCache(release());
+    const ui = startMenu(args, 'zh-CN', undefined, cache);
+    assert.equal(ui.startResult, '已验证 · ' + args[0]);
+    assert.equal(cache.opens, 1);
+    assert.equal(cache.launches.length, 1);
+    const [task] = cache.launches;
+    assert.equal(task.path, installedArgs[1]);
+    assert.equal(task.cwd, '/');
+    assert.deepEqual(task.env, {});
+    assert.equal(task.args.length, 3);
+    assert.ok(task.args[1].includes(pinnedKey));
+    assert.ok(!task.args[1].includes(menuBundle.script));
+    assert.equal(task.args[2], '/test/.aiomne/updates/active.json');
+    assert.deepEqual(ui.writes, []);
+  }
+  const cache = menuCache(release(signed({ ...menuBundle, script: readFileSync(path.join(__dirname, 'menu.js'), 'utf8') })));
+  const menu = startMenu(installedArgs, 'zh-CN', undefined, cache);
+  assert.equal(cache.launches.length, 1);
+  assert.equal(menu.overviewItem.title, '本机概览');
+  assert.equal(menu.hasTray, true);
+});
+
+test('the local menu rejects bad signatures, other bundle types, old versions and invalid scripts', () => {
+  const inner = signed(menuBundle), outer = release(inner);
+  const cases = [
+    menuCache(outer, { productionKey: true }),
+    menuCache({ ...outer, payload: outer.payload + ' ' }),
+    menuCache(release({ ...inner, payload: inner.payload + ' ' })),
+    menuCache(release(signed({ ...menuBundle, type: 'aiomne-desktop-v1' }))),
+    menuCache(release(inner, '0.1.2')),
+    menuCache(release(signed({ ...menuBundle, script: 'function broken(' }))),
+    menuCache(release(signed({ ...menuBundle, script: menuBundle.script + ' '.repeat(512 * 1024) }))),
+    ...['0.0.9', '0.1.0', '0.1.01', '1.0.0-beta'].map(version =>
+      menuCache(release(signed({ ...menuBundle, version }), version))),
+  ];
+  for (const cache of cases) {
+    const ui = startMenu(installedArgs, 'zh-CN', undefined, cache);
+    assert.equal(cache.launches.length, 1);
+    assert.equal(ui.hasTray, true);
+    assert.equal(ui.startResult, undefined);
+    assert.deepEqual(ui.writes, []);
+  }
+  const oversized = menuCache(outer, { size: 16 * 1024 * 1024 + 1 });
+  assert.equal(startMenu(installedArgs, 'zh-CN', undefined, oversized).hasTray, true);
+  assert.equal(oversized.reads, 0);
+  const noNode = menuCache(outer);
+  assert.equal(startMenu(['--installed', 'node'], 'zh-CN', undefined, noNode).hasTray, true);
+  assert.deepEqual(noNode.launches, []);
+});
+
 const modeItems = menu => menu.items.filter(item => item?.action === 'chooseMode:');
 const modeWrites = ui => ui.requests.filter(req => req.url.endsWith('/mode'));
 
@@ -165,6 +285,115 @@ function withAgent(args = []) {
   ui.refresh();
   return ui;
 }
+
+const updateWrites = ui => ui.requests.filter(req => req.url.endsWith('/updates'));
+
+test('update settings in the menu and overview share the Agent state and allow a check while disabled', () => {
+  const ui = withAgent();
+  ui.status.updates = { enabled: true, state: 'idle' };
+  ui.actions['showOverview:']();
+  const [win] = ui.windows;
+  const menu = ui.items.find(item => item?.title === '软件更新').submenu;
+  const toggle = menu.items.find(item => item?.action === 'toggleUpdates:');
+  const check = menu.items.find(item => item?.action === 'checkUpdates:');
+  const checkbox = win.button(toggle.action);
+  const button = win.button(check.action);
+  assert.ok(checkbox.enabled && toggle.enabled && check.enabled && button.enabled);
+  assert.deepEqual([checkbox.state, toggle.state], [1, 1]);
+  assert.equal(updateWrites(ui).length, 0);
+  ui.actions[toggle.action](toggle);
+  assert.deepEqual([checkbox.state, toggle.state], [0, 0]);
+  assert.ok(button.enabled && check.enabled);
+  ui.actions[button.action](button);
+  assert.equal(ui.status.updates.enabled, false);
+  assert.match(win.text(), /正在检查更新/);
+  for (const state of ['checking', 'downloading']) {
+    ui.status.updates.state = state;
+    ui.refresh();
+    assert.ok(!check.enabled && !button.enabled);
+    ui.actions[check.action](check);
+  }
+  ui.status.updates = { enabled: false, state: 'ready', version: '2.0.0', checkedAt: 1700000000000 };
+  ui.status.version = '1.0.0';
+  ui.refresh();
+  assert.match(win.text(), /下次启动时生效.*2\.0\.0/);
+  assert.match(win.text(), /1\.0\.0/);
+  assert.ok(menu.items.some(row => /下次启动时生效.*2\.0\.0/.test(row.title)));
+  assert.match(win.toolTips(), /上次检查/);
+  assert.equal(checkbox.state, 0);
+  ui.actions[checkbox.action](checkbox);
+  assert.deepEqual([checkbox.state, toggle.state], [1, 1]);
+  assert.deepEqual(updateWrites(ui).map(req => {
+    assert.equal(req.url, 'http://127.0.0.1:8791/updates');
+    assert.equal(req.header, 'x-aiomne-token: ' + ui.config.token + '\n');
+    assert.ok(!req.args.join(' ').includes(ui.config.token));
+    return JSON.parse(req.args[req.args.indexOf('--data') + 1]);
+  }), [{ enabled: false }, { check: true }, { enabled: true }]);
+  assert.deepEqual(ui.launches, []);
+  assert.deepEqual(ui.alerts, []);
+});
+
+test('standalone overview supports updates before pairing and rolls back unconfirmed settings', () => {
+  const ui = withAgent(['--overview', ...installedArgs.slice(1, 3)]);
+  const [win] = ui.windows;
+  const toggle = win.button('toggleUpdates:');
+  const check = win.button('checkUpdates:');
+  ui.status.configured = ui.status.connected = false;
+  ui.status.updates = { enabled: true, state: 'current' };
+  ui.refresh();
+  assert.ok(toggle.enabled && check.enabled && !ui.hasTray);
+  assert.match(win.text(), /已是最新版本/);
+  for (const status of [403, 404, 200]) {
+    ui.updateStatus = status;
+    ui.ignoreUpdateWrite = true;
+    toggle.state = 0; // AppKit has already flipped the checkbox at click time.
+    ui.actions[toggle.action](toggle);
+    assert.equal(toggle.state, 1);
+    assert.match(ui.alerts.at(-1), /未能确认/);
+  }
+  ui.ignoreUpdateWrite = false;
+  ui.actions[toggle.action](toggle);
+  assert.equal(toggle.state, 0);
+  ui.actions[check.action](check);
+  assert.equal(ui.status.updates.state, 'checking');
+  assert.equal(ui.status.updates.enabled, false);
+  assert.equal(ui.alerts.length, 3);
+  assert.deepEqual(ui.launches, []);
+});
+
+test('missing and unsupported updaters offer no false switch and changes follow the display language', () => {
+  const ui = withAgent();
+  ui.actions['showOverview:']();
+  const [win] = ui.windows;
+  const menu = ui.items.find(item => item?.title === '软件更新').submenu;
+  const toggle = win.button('toggleUpdates:');
+  const check = win.button('checkUpdates:');
+  for (const info of [undefined, { enabled: true, state: 'unsupported' }, { enabled: 'true', state: 'idle' }]) {
+    ui.status.updates = info;
+    ui.refresh();
+    assert.ok(!toggle.enabled && !check.enabled && !toggle.state);
+    assert.ok(menu.items.every(item => !item.enabled));
+    ui.actions[toggle.action](toggle);
+    ui.actions[check.action](check);
+  }
+  ui.status.updates = { enabled: true, state: 'failed' };
+  ui.refresh();
+  for (const [language, label, action, message] of [
+    [1, '自动更新', '检查更新', /更新失败/],
+    [2, '自動更新', '檢查更新', /更新失敗/],
+    [3, 'Automatic updates', 'Check for updates', /Update failed/],
+  ]) {
+    ui.choose(language);
+    assert.equal(toggle.title, label);
+    assert.equal(check.title, action);
+    assert.ok(menu.items.some(item => item.title === label && item.state === 1));
+    assert.match(win.text(), message);
+  }
+  ui.config = null;
+  ui.refresh();
+  assert.ok(!toggle.enabled && !check.enabled && !toggle.state);
+  assert.deepEqual(updateWrites(ui), []);
+});
 
 test('tray, overview context menu and permission button reflect the live mode', () => {
   const ui = withAgent();

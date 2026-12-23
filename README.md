@@ -26,6 +26,10 @@ Agent 主动连接 Hub，读取本机的会话和运行状态。发送、排队�
 
 Mac 用户可从菜单栏圆环打开 **本机概览**，或双击 [Overview.command](packaging/macos/Overview.command)，查看连接、加密和当前权限。点击 **更改权限…** 或右键点击菜单栏圆环，选择 **本机权限**，即可在本机切换模式。详见[权限设置](packaging/macos/README.md#本机权限)。
 
+## 本机自动更新
+
+默认开启，可在 Windows「设置」或 Mac 菜单栏「软件更新」中关闭，也可手动检查。客户端从 GitHub 稳定版下载并校验签名，等后台下次正常启动再切换，不会强制中断任务。旧版要先升级一次。详见[支持范围、排障与发布步骤](docs/CLIENT-UPDATES.md)。
+
 ## 本机权限
 
 | 模式 | 远程操作 |
@@ -81,6 +85,8 @@ For AI-assisted deployment, start with [AIreadme.md](./AIreadme.md).
 This repository contains the Hub, the outbound agent on each managed machine, the Electron and Tauri desktop control panels, and their packaging tools. The [Web UI](https://github.com/wlmh110/aiomne-webui) is built and published independently. Keep the protocol and SDK in sync across both repositories.
 
 Use Node.js 22 or later and run `npm ci` followed by `npm run build`. Run the Hub and agent in separate terminals as shown above, using the same room token. The end-to-end key is shared between the agent and Web UI. The Hub can optionally serve the external Web UI build through `--static`.
+
+Client updates are on by default. Use Windows Settings or the Mac Software Updates menu to turn them off or check manually. Verified releases take effect at the next agent start. See [client updates](docs/CLIENT-UPDATES.md).
 
 ## License
 

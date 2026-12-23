@@ -5,6 +5,7 @@
 //   POST /connection-code → { ok, code } (native desktop only, after Hub hello_ok)
 //   POST /config   → { ok, config, reconnecting:true }   (hub, token, room, name, tags, mode)
 //   POST /mode     → { ok, mode }
+//   POST /updates  → { ok, updates } (native desktop only)
 //   GET  /metrics  → { ok, metrics: MetricsSample }
 //   errors         → { ok:false, error, code? }
 // Configuration reads only expose the token mask. Credential export is separate.
@@ -21,6 +22,7 @@ import path from 'node:path';
 import type { AgentInfo, AgentMode, Capabilities, MetricsSample } from '@aiomne/protocol';
 import { AGENT_MODES, isAgentMode } from './config.js';
 import { AgentError, toFleetError } from './errors.js';
+import type { UpdateStatus, UpdateRequest } from './updates.js';
 
 export const LOCAL_API_HOST = '127.0.0.1';
 export const LOCAL_API_PORT = 8791;
@@ -29,6 +31,7 @@ const MAX_BODY_BYTES = 64 * 1024;
 
 export interface LocalStatus {
   version: string;
+  updates?: UpdateStatus;
   id: string;
   name: string;
   mode: AgentMode;
@@ -77,6 +80,7 @@ export interface LocalConfigPatch {
 /** What the local API needs from the agent runtime (implemented in index.ts). */
 export interface LocalApiRuntime {
   status(): LocalStatus;
+  update?(request: UpdateRequest): UpdateStatus;
   config(): LocalConfig;
   /** Return null until the current connection is authenticated. */
   connectionCode(): string | null;
@@ -237,9 +241,10 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   res.setHeader('cache-control', 'no-store');
   const url = new URL(req.url || '/', `http://${LOCAL_API_HOST}`);
   const exporting = url.pathname === '/connection-code';
-  if (exporting) {
+  const updates = url.pathname === '/updates';
+  if (exporting || updates) {
     // The local desktop uses native IPC. Never grant a web origin access to
-    // the reusable credentials, including opaque origins and preflights.
+    // credentials or updates, including opaque origins and preflights.
     if (req.headers.origin !== undefined) {
       sendJson(res, 403, { ok: false, code: 'LOCAL_ONLY', error: 'Native desktop only' });
       return;
@@ -254,6 +259,15 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   }
   if (!tokenMatches(headerValue(req, 'x-aiomne-token'), token)) {
     sendJson(res, 401, { ok: false, error: 'unauthorized: missing or wrong x-aiomne-token' });
+    return;
+  }
+  if (updates && req.method === 'POST' && runtime.update) {
+    const body = await readJson(req);
+    if (Object.keys(body).length !== 1 || (typeof body.enabled !== 'boolean' && body.check !== true)) {
+      throw new AgentError('BAD_REQUEST', 'Expected {enabled: boolean} or {check: true}');
+    }
+    const request = typeof body.enabled === 'boolean' ? { enabled: body.enabled } : { check: true as const };
+    sendJson(res, 200, { ok: true, updates: runtime.update(request) });
     return;
   }
   if (exporting && req.method === 'POST') {

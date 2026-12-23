@@ -43,12 +43,15 @@ declare const window: { dispatchEvent(event: Event): void };
 electron.ipcRenderer.on('aiomne:languageChanged', () => window.dispatchEvent(new Event('languagechange')));
 
 const bridge: Record<string, unknown> = {
+  desktopUpdate: (): Promise<unknown> => invoke('aiomne:desktopUpdate'),
   getLanguage: (): Promise<unknown> => invoke('aiomne:getLanguage'),
   setLanguage: (preference: string): Promise<unknown> => invoke('aiomne:setLanguage', preference),
   /** Full state snapshot: phase, paused, autostart, status, versions. */
   getState: (): Promise<unknown> => invoke('aiomne:getState'),
   /** GET /status of the local agent control API. */
   getStatus: (): Promise<unknown> => invoke('aiomne:getStatus'),
+  /** Change the local update preference or check once. */
+  updateClient: (request: { enabled: boolean } | { check: true }): Promise<unknown> => invoke('aiomne:updateClient', request),
   /** GET /config (token masked). */
   getConfig: (): Promise<unknown> => invoke('aiomne:getConfig'),
   /** POST /config (token only sent when non-empty; e2e cleared with ''). */

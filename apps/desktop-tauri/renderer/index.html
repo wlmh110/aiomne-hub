@@ -156,6 +156,24 @@
             </div>
           </div>
 
+          <section class="panel panel--updates" aria-labelledby="updates-title">
+            <header class="panel-head panel-head--row">
+              <div>
+                <h2 id="updates-title" data-i18n="updatesTitle">AIOmne on this device</h2>
+                <p id="updates-meta"></p>
+              </div>
+              <div class="updates-controls">
+                <label class="toggle">
+                  <input type="checkbox" id="f-updates" disabled aria-describedby="updates-note" />
+                  <span data-i18n="updatesAuto">Automatic updates</span>
+                </label>
+                <button type="button" class="btn" id="updates-check" disabled aria-describedby="updates-note" data-i18n="updatesCheck">Check for updates</button>
+              </div>
+            </header>
+            <p class="inline-status" id="updates-status" role="status" aria-live="polite"></p>
+            <p class="hint" id="updates-note" data-i18n="updatesNote">Checks download available updates for the next launch. Running tasks continue uninterrupted.</p>
+          </section>
+
           <div class="panel">
             <header class="panel-head">
               <h2 data-i18n="agentSettings">Agent settings</h2>
@@ -296,8 +314,7 @@
 
     <div class="toast" id="toast" hidden></div>
 
-    <script src="i18n.js"></script>
     <script src="tauri-bridge.js"></script>
-    <script src="renderer.js"></script>
+    <script src="update-loader.js"></script>
   </body>
 </html>

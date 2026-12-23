@@ -66,6 +66,8 @@ test('native export requires local auth and a hello_ok for the active socket', {
   const bootstrap = [
     "import http from 'node:http'; import os from 'node:os';",
     "if (os.homedir() !== process.env.HOME) throw Error('test home not isolated');",
+    // The manual update check sees no published releases. Never access an external host.
+    "globalThis.fetch = async () => new Response(null, { status: 404 });",
     'const listen = http.Server.prototype.listen;',
     'http.Server.prototype.listen = function(port, host, done) {',
     "  if (host !== '127.0.0.1') throw Error('expected loopback');",
@@ -105,13 +107,37 @@ test('native export requires local auth and a hello_ok for the active socket', {
   let [port] = await once(child, 'message');
   const tokenFile = join(home, '.aiomne', 'local-token.json');
   const localToken = JSON.parse(readFileSync(tokenFile, 'utf8')).token;
-  const request = (method: string, path = '/connection-code', headers = {}, body?: object) => fetch('http://127.0.0.1:' + port + path, {
-    method, headers: { 'x-aiomne-token': localToken, ...headers }, body: body ? JSON.stringify(body) : undefined,
+  const request = (method: string, path = '/connection-code', headers = {}, body?: unknown) => fetch('http://127.0.0.1:' + port + path, {
+    method, headers: { 'x-aiomne-token': localToken, ...headers }, body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(4000),
   });
   const state = async () => (await request('GET', '/status')).json();
   assert.equal((await state()).pid, child.pid);
   const initial = await state();
+  await t.test('updates default on and require a native, authenticated, single-action request', async () => {
+    assert.deepEqual(initial.updates, { enabled: true, state: 'idle' });
+    assert.equal((await request('GET', '/updates')).status, 404);
+    for (const wrong of ['', 'wrong']) {
+      assert.equal((await request('POST', '/updates', { 'x-aiomne-token': wrong }, { enabled: false })).status, 401);
+    }
+    for (const origin of ['null', 'https://example.org']) {
+      for (const method of ['POST', 'OPTIONS']) {
+        const denied = await request(method, '/updates', { origin }, method === 'POST' ? { enabled: false } : undefined);
+        assert.equal(denied.status, 403);
+        assert.equal(denied.headers.has('access-control-allow-origin'), false);
+        assert.equal((await denied.json()).code, 'LOCAL_ONLY');
+      }
+    }
+    for (const body of [undefined, null, true, [], {}, { enabled: 'false' }, { enabled: 0 }, { check: false },
+      { check: 1 }, { enabled: false, check: true }, { enabled: false, mode: 'bypass' }, { check: true, url: 'ignored' }]) {
+      const rejected = await request('POST', '/updates', {}, body);
+      assert.equal(rejected.status, 400, JSON.stringify(body));
+      assert.equal((await rejected.json()).code, 'BAD_REQUEST');
+    }
+    const unchanged = await state();
+    assert.deepEqual(unchanged.updates, initial.updates);
+    assert.equal(unchanged.mode, 'plan');
+  });
   await t.test('an empty profile waits for setup and never connects with missing credentials', async () => {
     assert.equal(initial.configured, false);
     assert.equal(initial.connected, false);
@@ -152,7 +178,21 @@ test('native export requires local auth and a hello_ok for the active socket', {
     const data = await (await request('GET', path)).text();
     assert.ok(!data.includes(token) && !data.includes('aiomne://'));
   }
-  await t.test('a local mode change survives restart and can be reverted without losing the connection settings', async () => {
+  await t.test('disabling updates retains the active connection and permissions', async () => {
+    const reply = await request('POST', '/updates', {}, { enabled: false });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.headers.get('cache-control'), 'no-store');
+    assert.equal(reply.headers.has('access-control-allow-origin'), false);
+    const disabled = { enabled: false, state: 'idle' };
+    assert.deepEqual(await reply.json(), { ok: true, updates: disabled });
+    const status = await state();
+    assert.deepEqual(status.updates, disabled);
+    assert.equal(status.mode, 'plan');
+    assert.equal(status.connected, true);
+    assert.equal(first.ws.readyState, WebSocket.OPEN);
+    assert.equal(server.clients.size, 1);
+  });
+  await t.test('a local mode change survives restart and can be reverted without losing the connection settings', async (modeTest) => {
     assert.equal((await request('POST', '/mode', { 'x-aiomne-token': '' }, { mode: 'edit' })).status, 401);
     assert.equal((await request('POST', '/mode', {}, { mode: 'invalid' })).status, 400);
     assert.equal((await state()).mode, 'plan');
@@ -186,6 +226,24 @@ test('native export requires local auth and a hello_ok for the active socket', {
     await accept(restored);
     assert.equal((await state()).connected, true);
     assert.equal((await state()).mode, 'edit');
+    await modeTest.test('the update preference survives restart and a manual check does not re-enable it', async () => {
+      assert.deepEqual((await state()).updates, { enabled: false, state: 'idle' });
+      const check = await request('POST', '/updates', {}, { check: true });
+      assert.deepEqual(await check.json(), { ok: true, updates: { enabled: false, state: 'checking' } });
+      // The child uses a synthetic 404 response for the release feed.
+      const checked = (await state()).updates;
+      assert.equal(checked.state, 'current');
+      assert.equal(checked.enabled, false);
+      assert.ok(Number.isFinite(checked.checkedAt));
+      const enabled = await request('POST', '/updates', {}, { enabled: true });
+      assert.equal((await enabled.json()).updates.enabled, true);
+      const status = await state();
+      assert.equal(status.updates.enabled, true);
+      assert.equal(status.mode, 'edit');
+      assert.equal(status.connected, true);
+      assert.equal(restored.ws.readyState, WebSocket.OPEN);
+      assert.equal(server.clients.size, 1);
+    });
     await changeMode('plan');
     assert.equal((await (await request('POST')).json()).code, buildConnectionCode({ hub, room: 'initial', token, e2e }));
   });

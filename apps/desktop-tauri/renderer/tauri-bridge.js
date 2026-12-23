@@ -103,6 +103,13 @@
   }
 
   const api = {
+    desktopUpdate: async function () {
+      try {
+        return invoke ? await invoke('desktop_update') : null;
+      } catch (_) {
+        return null;
+      }
+    },
     copyConnectionCode: async function () {
       if (!invoke) return { ok: false, error: { kind: 'unsupported' } };
       try {
@@ -125,6 +132,13 @@
         return await call('/status');
       } catch (err) {
         return fail(err);
+      }
+    },
+    updateClient: async function (request) {
+      try {
+        return await post('/updates', request);
+      } catch (err) {
+        return { ok: false, error: { kind: err === 'unsupported' ? 'unsupported' : 'unavailable' } };
       }
     },
     getConfig: async function () {

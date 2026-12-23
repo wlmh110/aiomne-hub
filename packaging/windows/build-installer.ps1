@@ -219,6 +219,7 @@ $esbuildArgs = @(
     '--bundle',
     '--platform=node',
     '--format=cjs',
+    '--define:import.meta.url=__filename',
     '--target=node20',
     "--outfile=$agentBundle",
     '--external:bufferutil',

@@ -26,6 +26,14 @@ export interface DesktopLanguage {
   locale: DesktopLocale;
 }
 
+export type UpdateRequest = { enabled: boolean } | { check: true };
+export interface ClientUpdates {
+  enabled: boolean;
+  state: 'idle' | 'checking' | 'current' | 'downloading' | 'ready' | 'failed' | 'unsupported';
+  version?: string;
+  checkedAt?: number;
+}
+
 /**
  * `GET /status` of the agent's localhost control API
  * (`docs/PROTOCOL.md` §6), plus tolerant defaults so a slightly different
@@ -41,6 +49,9 @@ export interface AgentStatus {
   /** True only when the running agent enforces the narrower Edit permissions. */
   editRestricted: boolean;
   connected: boolean;
+  version?: string;
+  /** Absent on agents that predate local client updates. */
+  updates?: ClientUpdates;
   /** False while waiting for initial setup. Older agents omit this field. */
   configured?: boolean;
 }
@@ -150,6 +161,7 @@ export interface GetStateResult {
 }
 
 export type GetStatusResult = ApiResult<{ status: AgentStatus | null }>;
+export type UpdateResult = ApiResult<{ updates: ClientUpdates }>;
 export type GetConfigResult = ApiResult<{ config: AgentConfig | null }>;
 export type SaveConfigResult = ApiResult<{ config: AgentConfig | null; modeApplied: boolean }>;
 export type SetModeResult = ApiResult<{ mode: AgentMode }>;
@@ -172,10 +184,12 @@ export type CopyConnectionCodeResult =
  * renderer.
  */
 export interface AIOmneApi {
+  desktopUpdate(): Promise<{ payload: string; signature: string } | null>;
   getLanguage(): Promise<DesktopLanguage>;
   setLanguage(preference: LanguagePreference): Promise<DesktopLanguage>;
   getState(): Promise<GetStateResult>;
   getStatus(): Promise<GetStatusResult>;
+  updateClient(request: UpdateRequest): Promise<UpdateResult>;
   getConfig(): Promise<GetConfigResult>;
   saveConfig(cfg: ConfigUpdate): Promise<SaveConfigResult>;
   setMode(mode: AgentMode): Promise<SetModeResult>;

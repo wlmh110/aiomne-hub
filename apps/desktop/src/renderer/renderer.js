@@ -213,6 +213,7 @@
   var applyingCode = false;
   var copyingCode = false;
   var copyResult = '';
+  var updateRequest = null;
   var E2E_MIN_LENGTH = 8;
   var E2E_MAX_LENGTH = 512;
 
@@ -391,6 +392,7 @@
     latestState = state;
     renderCodeCopy();
     renderServerPanel();
+    renderUpdates();
 
     var pill = $('conn-pill');
     var label = phaseLabel(state);
@@ -1099,6 +1101,61 @@
     await loadConfigForm(true);
   }
 
+  // Updates belong to the local agent. They are independent of the Hub
+  // connection and the settings form, including any unsaved server edits.
+  var updateLabels = {
+    idle: 'updatesIdle', checking: 'updatesChecking', current: 'updatesCurrent',
+    downloading: 'updatesDownloading', ready: 'updatesReady', failed: 'updatesFailed',
+    unsupported: 'updatesUnsupported',
+  };
+
+  function validUpdates(value) {
+    return value && typeof value.enabled === 'boolean' && typeof value.state === 'string' &&
+      Object.hasOwn(updateLabels, value.state);
+  }
+
+  function renderUpdates() {
+    var box = $('f-updates'), check = $('updates-check'), message = $('updates-status');
+    if (!box || !check || !message) return;
+    var status = latestState?.status;
+    var updates = status?.updates;
+    var supported = agentConnected() && typeof api?.updateClient === 'function' && validUpdates(updates);
+    var active = updates?.state === 'checking' || updates?.state === 'downloading';
+    box.disabled = !supported || !!updateRequest;
+    box.indeterminate = !supported;
+    box.checked = updateRequest?.enabled ?? (supported && updates.enabled);
+    check.disabled = box.disabled || active || updates.state === 'unsupported';
+    var at = updates?.checkedAt;
+    var last = Number.isFinite(at) && at > 0 && at <= 8.64e15
+      ? new Date(at).toLocaleString(document.documentElement.lang, { dateStyle: 'short', timeStyle: 'short' }) : '—';
+    setText('updates-meta', t('updatesMeta', status?.version || '—', last));
+    var key = !agentConnected() ? 'agentOffline' : !supported ? 'updatesLegacy'
+      : updateRequest?.check ? 'updatesChecking'
+      : updates.state === 'idle' && !updates.enabled ? 'updatesOff' : updateLabels[updates.state];
+    var version = typeof updates?.version === 'string' && updates.version ? ' ' + updates.version : '';
+    var text = t(key, version);
+    if (message.textContent !== text) message.textContent = text;
+    message.dataset.kind = key === 'updatesFailed' ? 'bad' :
+      key === 'updatesCurrent' || key === 'updatesReady' ? 'ok' : '';
+    $('updates-note').hidden = !supported || updates.state === 'unsupported';
+  }
+
+  async function requestUpdate(request) {
+    if (updateRequest || !agentConnected() || !validUpdates(latestState.status?.updates)) return;
+    updateRequest = request;
+    renderUpdates();
+    var result = await agentRequest('updateClient', request);
+    updateRequest = null;
+    if (result?.ok && validUpdates(result.updates) && latestState.status &&
+        (request.check || request.enabled === result.updates.enabled)) {
+      latestState = { ...latestState, status: { ...latestState.status, updates: result.updates } };
+    } else {
+      showToast(result?.error?.kind === 'unsupported' ? 'updatesLegacy'
+        : request.check ? 'updatesFailed' : 'updatesSaveFailed', 'bad');
+    }
+    renderUpdates();
+  }
+
   async function onAutostartChange() {
     if (!api) return;
     var box = $('f-autostart');
@@ -1228,6 +1285,15 @@
         });
       })(modeButtons[m]);
     }
+
+    var updateBox = $('f-updates');
+    if (updateBox) updateBox.addEventListener('change', function () {
+      void requestUpdate({ enabled: updateBox.checked });
+    });
+    var checkUpdates = $('updates-check');
+    if (checkUpdates) checkUpdates.addEventListener('click', function () {
+      void requestUpdate({ check: true });
+    });
 
     var autoBox = $('f-autostart');
     if (autoBox) autoBox.addEventListener('change', function () {

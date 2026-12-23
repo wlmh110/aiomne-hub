@@ -19,7 +19,7 @@ const preferencePath = path.join(agentDir, 'language.txt');
 async function start(platform, {
   args = [], login = false, packaged = false, lock = true, failTray = false,
   locale = 'en-US', files = new Map(), readOnly = false,
-  clipboard = {}, getConnectionCode, connected = true,
+  clipboard = {}, getConnectionCode, updateClient, getStatus, connected = true,
 } = {}) {
   const windows = [], trays = [], handlers = {}, sent = [];
   let tick;
@@ -76,8 +76,9 @@ async function start(platform, {
     './agentClient.js': {
       AgentClient: class {
         tokenFile = path.join(agentDir, 'local-token.json');
-        async getStatus() { return { name: 'test', connected }; }
+        async getStatus() { return getStatus ? getStatus() : { name: 'test', connected }; }
         getConnectionCode = getConnectionCode;
+        updateClient = updateClient;
         async readToken() { return { port: 1 }; }
       },
       LocalAgentError: Error, phaseFromError: () => 'offline', toApiError: e => ({ message: e.message }),
@@ -85,6 +86,13 @@ async function start(platform, {
     './shared.js': { APP_ID: 'test', WINDOW_TITLE: 'test', LOG_RING_SIZE: 10, isAgentMode: () => false },
     'node:fs': {
       existsSync: fs.existsSync,
+      promises: {
+        async lstat(file) {
+          if (!files.has(file)) throw Error('missing file');
+          return { isFile: () => true, size: Buffer.byteLength(files.get(file)) };
+        },
+      },
+      async *createReadStream(file, { end }) { yield Buffer.from(files.get(file)).subarray(0, end + 1); },
       readFileSync(file) {
         if (!files.has(file)) throw Error('missing file');
         return files.get(file);
@@ -100,7 +108,7 @@ async function start(platform, {
     'node:path': path, 'node:url': require('node:url'),
   };
   const context = vm.createContext({
-    Buffer, console, setTimeout: callback => { tick = callback; }, clearTimeout: noop,
+    Buffer, TextDecoder, console, setTimeout: callback => { tick = callback; }, clearTimeout: noop,
     process: Object.assign(new EventEmitter(), { platform, versions: {}, pid: 42, argv: ['electron', ...args], execPath: 'electron' }),
   });
   const mod = new vm.SourceTextModule(fs.readFileSync(main, 'utf8'), {
@@ -113,6 +121,68 @@ async function start(platform, {
   await new Promise(setImmediate);
   return { app, windows, trays, handlers, sent, poll: async () => { tick(); await new Promise(setImmediate); } };
 }
+
+test('a fixed desktop envelope exposes only bounded payload and signature fields', async () => {
+  const active = path.join(agentDir, 'updates', 'active.json');
+  const files = new Map();
+  const { handlers } = await start('win32', { files });
+  const read = handlers['aiomne:desktopUpdate'];
+  const save = (payload, signature) => {
+    const desktop = { payload, signature, other: 'private' };
+    const release = { format: 1, version: '1.0.0', agent: 'private', menu: {}, desktop };
+    files.set(active, JSON.stringify({ payload: JSON.stringify(release), signature: 'YQ==' }));
+  };
+  assert.equal(await read(), null);
+  save('client', 'YQ==');
+  assert.deepEqual({ ...await read(null, 'other.json') }, { payload: 'client', signature: 'YQ==' });
+  for (const sig of ['!!!', 'A', 'A'.repeat(104)]) {
+    save('client', sig);
+    assert.equal(await read(), null);
+  }
+  save('字'.repeat(350_000), 'YQ==');
+  assert.equal(await read(), null);
+  files.set(active, Buffer.alloc(16 * 1024 * 1024 + 1));
+  assert.equal(await read(), null);
+});
+
+test('update IPC sends only local preferences and one-shot checks, including when the Hub is offline', async () => {
+  const requests = [];
+  const { handlers } = await start('win32', {
+    connected: false,
+    updateClient: async request => {
+      requests.push(request);
+      if (request.enabled) throw new Error('private failure');
+      return { enabled: false, state: request.check ? 'checking' : 'idle' };
+    },
+  });
+  const send = handlers['aiomne:updateClient'];
+  assert.equal((await send(null, { enabled: false })).updates.enabled, false);
+  assert.equal((await send(null, { check: true })).updates.state, 'checking');
+  assert.equal(handlers['aiomne:getState']().state.status.updates.enabled, false);
+  const error = await send(null, { enabled: true });
+  assert.equal(error.ok, false);
+  assert.doesNotMatch(JSON.stringify(error), /private/);
+  assert.deepEqual(requests, [{ enabled: false }, { check: true }, { enabled: true }]);
+});
+
+test('a manual check completes while dashboard polling is paused', async () => {
+  let reads = 0;
+  const { handlers, poll } = await start('win32', {
+    getStatus: () => ({ name: 'device ' + (++reads), updates: { enabled: false, state: 'current' } }),
+    updateClient: async () => ({ enabled: false, state: 'checking' }),
+  });
+  const status = () => handlers['aiomne:getState']().state.status;
+  const before = status();
+  handlers['aiomne:setPause'](null, true);
+  await handlers['aiomne:updateClient'](null, { check: true });
+  assert.equal(status().updates.state, 'checking');
+  await poll();
+  assert.equal(status().updates.state, 'current');
+  assert.equal(status().name, before.name);
+  const count = reads;
+  await poll();
+  assert.equal(reads, count);
+});
 
 test('connection code only reaches the main-process clipboard after an explicit request', async () => {
   const code = 'aiomne://example.org/base?room=test&token=fixture';
@@ -182,6 +252,127 @@ test('connection export uses an authenticated loopback POST and redacts error re
   assert.equal(await client.getConnectionCode(), code);
   status = 409;
   await assert.rejects(client.getConnectionCode(), err => err.status === 409 && !err.message.includes('fixture'));
+});
+
+test('the local update API validates requests, responses and the running version separately', async t => {
+  const { AgentClient } = await import(pathToFileURL(path.join(dist, 'agentClient.js')).href);
+  let updates = { enabled: true, state: 'ready', version: '1.2.0', checkedAt: Date.now() };
+  const received = [];
+  const server = http.createServer(async (req, res) => {
+    assert.equal(req.headers['x-aiomne-token'], 'test-only');
+    if (req.url === '/status') return res.end(JSON.stringify({ ok: true, version: '1.1.0', updates }));
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/updates');
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    received.push(JSON.parse(text));
+    res.end(JSON.stringify({ ok: true, updates }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const client = new AgentClient();
+  client.readToken = async () => ({ port: server.address().port, token: 'test-only' });
+  const status = await client.getStatus();
+  assert.equal(status.version, '1.1.0');
+  assert.deepEqual(status.updates, updates);
+  for (const invalid of [{}, { enabled: 'false' }, { check: false }, { check: true, enabled: true }, { url: 'example' }]) {
+    await assert.rejects(client.updateClient(invalid));
+  }
+  updates = { ...updates, enabled: false };
+  assert.deepEqual(await client.updateClient({ enabled: false }), updates);
+  assert.deepEqual(await client.updateClient({ check: true }), updates);
+  assert.deepEqual(received, [{ enabled: false }, { check: true }]);
+  updates = undefined;
+  assert.equal((await client.getStatus()).updates, undefined);
+  await assert.rejects(client.updateClient({ check: true }));
+});
+
+test('desktop settings check once when disabled and show only confirmed update state', async () => {
+  const renderer = fs.readFileSync(path.join(dist, 'renderer/renderer.js'), 'utf8');
+  const i18n = fs.readFileSync(path.join(dist, 'renderer/i18n.js'), 'utf8');
+  for (const [language, upgrade, ready] of [
+    ['zh-CN', /升级并重启/, /下次启动/],
+    ['zh-TW', /升級並重新啟動/, /下次啟動/],
+    ['en', /Update and restart/, /next launch/],
+  ]) {
+    const fields = {}, requests = [];
+    for (const key of ['f-updates', 'updates-status', 'updates-meta', 'updates-note', 'updates-check', 'toast']) {
+      fields[key] = { dataset: {}, addEventListener(name, fn) { this[name] = fn; } };
+    }
+    const document = {
+      readyState: 'loading', documentElement: { lang: language }, addEventListener: noop,
+      getElementById: id => fields[id], querySelector: noop, querySelectorAll: () => [],
+    };
+    let response;
+    const window = {
+      addEventListener: noop,
+      aiomne: { async updateClient(body) { requests.push({ ...body }); return response; } },
+    };
+    const context = vm.createContext({ window, document, navigator: { language }, URL, setTimeout: noop });
+    vm.runInContext(i18n, context);
+    vm.runInContext(renderer.replace('window.aiomneGoPage =',
+      'window.inspect = { applyState, wireEvents }; window.aiomneGoPage ='), context);
+    window.inspect.wireEvents();
+    const paint = updates => window.inspect.applyState({
+      phase: 'connected', status: Object.freeze({ version: '1.0.0', connected: false, updates }),
+    }, true);
+    const box = fields['f-updates'], button = fields['updates-check'], message = fields['updates-status'];
+    paint(undefined);
+    assert.ok(box.disabled && button.disabled);
+    assert.match(message.textContent, upgrade);
+    paint({ enabled: true, state: 'idle' });
+    assert.ok(box.checked && !box.disabled);
+    response = { ok: true, updates: { enabled: false, state: 'idle' } };
+    box.checked = false;
+    box.change();
+    assert.ok(box.disabled && button.disabled);
+    await new Promise(setImmediate);
+    assert.ok(!box.checked && !button.disabled);
+    response = { ok: true, updates: { enabled: false, state: 'checking' } };
+    button.click();
+    button.click();
+    await new Promise(setImmediate);
+    assert.deepEqual(requests, [{ enabled: false }, { check: true }]);
+    assert.ok(!box.checked && button.disabled);
+    const pending = { enabled: false, version: '1.2.0', checkedAt: Date.now() };
+    paint({ ...pending, state: 'downloading' });
+    assert.match(message.textContent, /1\.2\.0/);
+    assert.equal(button.disabled, true);
+    paint({ ...pending, state: 'ready' });
+    assert.equal(button.disabled, false);
+    assert.match(fields['updates-meta'].textContent, /1\.0\.0/);
+    assert.doesNotMatch(fields['updates-meta'].textContent, /—/);
+    assert.match(message.textContent, ready);
+    assert.equal(box.checked, false);
+    response = { ok: false };
+    box.checked = true;
+    box.change();
+    await new Promise(setImmediate);
+    assert.equal(box.checked, false);
+    assert.equal(fields.toast.dataset.kind, 'bad');
+    paint({ enabled: true, state: 'unsupported' });
+    assert.equal(button.disabled, true);
+  }
+});
+
+test('Tauri only requests the local desktop envelope and update endpoints', async () => {
+  const seen = [];
+  const window = { __TAURI__: { core: { async invoke(name, args) {
+    if (name === 'agent_get') return { ok: true };
+    if (name === 'agent_post' || name === 'desktop_update') seen.push([name, args]);
+    if (name === 'desktop_update') return { payload: 'desktop', signature: 'YQ==' };
+    return { ok: true, updates: { enabled: false, state: 'checking' } };
+  } } } };
+  const code = fs.readFileSync(path.join(dist, '../../desktop-tauri/renderer/tauri-bridge.js'), 'utf8');
+  vm.runInNewContext(code, { window, document: {}, setInterval: noop, setTimeout, clearTimeout });
+  assert.equal((await window.aiomne.desktopUpdate()).payload, 'desktop');
+  await window.aiomne.updateClient({ enabled: false });
+  await window.aiomne.updateClient({ check: true });
+  assert.deepEqual(structuredClone(seen), [
+    ['desktop_update', undefined],
+    ['agent_post', { path: '/updates', body: { enabled: false } }],
+    ['agent_post', { path: '/updates', body: { check: true } }],
+  ]);
 });
 
 test('Edit and full access have distinct localized warnings, including with an older agent', () => {
@@ -523,6 +714,8 @@ test('sandbox preload exposes only language methods and relays the browser event
     require: () => electron, window: { dispatchEvent: event => events.push(event.type) }, Event,
   });
   assert.deepEqual(await api.getLanguage(), ['aiomne:getLanguage']);
+  assert.deepEqual(await api.desktopUpdate(), ['aiomne:desktopUpdate']);
+  assert.deepEqual(await api.updateClient({ check: true }), ['aiomne:updateClient', { check: true }]);
   assert.deepEqual(await api.setLanguage('zh-TW'), ['aiomne:setLanguage', 'zh-TW']);
   callbacks['aiomne:languageChanged']();
   assert.deepEqual(events, ['languagechange']);

@@ -581,6 +581,28 @@ code,
   color: var(--bad);
 }
 
+.panel--updates .panel-head {
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 8px;
+  gap: 10px;
+}
+
+.updates-controls {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.updates-controls .toggle {
+  grid-template-rows: auto;
+}
+
+#updates-meta {
+  overflow-wrap: anywhere;
+}
+
 .panel-head--row {
   display: flex;
   align-items: flex-start;

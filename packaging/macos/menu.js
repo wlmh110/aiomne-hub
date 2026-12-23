@@ -15,6 +15,7 @@ var serverItem, serverMenu, serverHost, switchItem, hasServer = false;
 var languageItem, languageMenu, languageWarning, languageChoices = [];
 var overviewItem, overview, overviewOnly, lastCheck;
 var permissionsItem, trayModes, changingMode = false;
+var updatesItem, updatesMenu, updatesLine, autoItem, checkItem;
 var modes = ['plan', 'edit', 'bypass'];
 var preference, locale, strings;
 var languageFile = home + '/.aiomne/language.txt';
@@ -29,6 +30,14 @@ var translations = {
     modeChanged: '设备、服务器或权限已经变化。请核对当前状态后重试。',
     modeFailed: '无法确认权限已切换。请刷新本机概览，核对当前权限。',
     checked: '上次检查', automatic: '每 5 秒刷新', reload: '刷新',
+    updates: '软件更新', autoUpdate: '自动更新', checkUpdate: '检查更新',
+    updateFailed: '未能确认更新操作。请刷新本机概览后重试。',
+    updateStates: {
+      idle: '尚未检查更新', checking: '正在检查更新…', current: '已是最新版本',
+      downloading: '正在下载更新…', ready: '更新已就绪，下次启动时生效',
+      failed: '更新失败，请重试', unsupported: '当前安装不支持自动更新',
+      missing: '请更新本机后台程序以使用软件更新'
+    },
     access: {
       plan: '远程用户可以查看文件和 AI 会话，无法写入文件、运行命令或发送消息。',
       edit: '可操作 AI 会话，读写或删除文件。不能直接执行命令、使用终端或控制进程和服务。',
@@ -56,6 +65,14 @@ var translations = {
     modeChanged: '裝置、伺服器或權限已變更。請核對目前狀態後再試。',
     modeFailed: '無法確認權限已切換。請重新整理本機概覽，查看目前的權限。',
     checked: '上次檢查', automatic: '每 5 秒重新整理', reload: '重新整理',
+    updates: '軟體更新', autoUpdate: '自動更新', checkUpdate: '檢查更新',
+    updateFailed: '無法確認更新操作。請重新整理本機概覽後再試。',
+    updateStates: {
+      idle: '尚未檢查更新', checking: '正在檢查更新…', current: '已是最新版本',
+      downloading: '正在下載更新…', ready: '更新已就緒，下次啟動時生效',
+      failed: '更新失敗，請重試', unsupported: '目前安裝不支援自動更新',
+      missing: '請更新本機背景程式以使用軟體更新'
+    },
     access: {
       plan: '遠端使用者可以查看檔案和 AI 對話，無法寫入檔案、執行指令或傳送訊息。',
       edit: '可操作 AI 對話，讀寫或刪除檔案。無法直接執行指令、使用終端機或控制程序和服務。',
@@ -83,6 +100,14 @@ var translations = {
     modeChanged: 'The device, server or permissions changed. Check the current status and try again.',
     modeFailed: 'Could not confirm the change. Refresh the device overview to check the current permissions.',
     checked: 'Last checked', automatic: 'Refreshes every 5 seconds', reload: 'Refresh',
+    updates: 'Software updates', autoUpdate: 'Automatic updates', checkUpdate: 'Check for updates',
+    updateFailed: 'Could not confirm the update request. Refresh the device overview and try again.',
+    updateStates: {
+      idle: 'No update check yet', checking: 'Checking for updates…', current: 'Up to date',
+      downloading: 'Downloading update…', ready: 'Update ready for the next launch',
+      failed: 'Update failed. Try again.', unsupported: 'Automatic updates unavailable for this installation',
+      missing: 'Update the local agent to manage software updates'
+    },
     access: {
       plan: 'Remote users can read files and AI sessions. They cannot write files, run commands or send messages.',
       edit: 'Manage AI chats and read, write or delete files. No direct commands, terminal access or control of processes and services.',
@@ -170,9 +195,17 @@ function chooseLanguage(sender) {
   }
 }
 
-function localRequest(operation, mode) {
-  if (operation === 'mode' && modes.indexOf(mode) < 0) return null;
-  if (['status', 'connection-code', 'mode'].indexOf(operation) < 0) return null;
+function localRequest(operation, value) {
+  if (['status', 'connection-code', 'mode', 'updates'].indexOf(operation) < 0) return null;
+  var body = {};
+  if (operation === 'mode') {
+    if (modes.indexOf(value) < 0) return null;
+    body.mode = value;
+  } else if (operation === 'updates') {
+    if (value === 'check') body.check = true;
+    else if (typeof value === 'boolean') body.enabled = value;
+    else return null;
+  }
   // Keep the local token out of argv. Ignore curl config and proxies, never
   // follow redirects, and keep the response exclusively in a private pipe.
   var file = home + '/.aiomne/local-token.json';
@@ -183,8 +216,7 @@ function localRequest(operation, mode) {
   var args = ['-q', '--silent', '--noproxy', '*', '--max-redirs', '0', '--max-time', '2',
     '--header', '@-', '--write-out', '\n%{http_code}'];
   if (operation !== 'status') {
-    args.push('--header', 'Content-Type: application/json', '--data',
-      operation === 'mode' ? JSON.stringify({ mode: mode }) : '{}');
+    args.push('--header', 'Content-Type: application/json', '--data', JSON.stringify(body));
   }
   args.push('http://127.0.0.1:' + config.port + '/' + operation);
   var task = $.NSTask.alloc.init;
@@ -394,11 +426,74 @@ function showModes(sender) {
   overview.modes.menu.popUpMenuPositioningItemAtLocationInView(overview.modes.heading, $.NSMakePoint(0, 0), sender);
 }
 
+function updateInfo(status) {
+  var info = status && status.updates;
+  if (!info || typeof info.enabled !== 'boolean' ||
+      ['idle', 'checking', 'current', 'downloading', 'ready', 'failed', 'unsupported'].indexOf(info.state) < 0) return null;
+  return info;
+}
+
+function canCheck(info) {
+  return !!info && ['checking', 'downloading', 'unsupported'].indexOf(info.state) < 0;
+}
+
+function requestUpdate(check) {
+  var info = updateInfo(current);
+  if (!info || info.state === 'unsupported' || (check && !canCheck(info))) return;
+  var value = check ? 'check' : !info.enabled;
+  var confirmed;
+  try {
+    confirmed = updateInfo(localRequest('updates', value));
+  } catch (_) { /* Reload the actual settings on failure. */ }
+  // NSButton toggles itself before firing. Always restore the Agent's reported state.
+  refresh();
+  var latest = updateInfo(current);
+  if (!confirmed || confirmed.state === 'unsupported' ||
+      (!check && (confirmed.enabled !== value || !latest || latest.enabled !== value))) {
+    var alert = $.NSAlert.alloc.init;
+    alert.messageText = strings.updates;
+    alert.informativeText = strings.updateFailed;
+    alert.addButtonWithTitle(strings.ok);
+    alert.runModal;
+  }
+}
+
+function renderUpdates() {
+  var info = updateInfo(current);
+  var supported = !!info && info.state !== 'unsupported';
+  var summary = !current ? strings.offline : strings.updateStates[info ? info.state : 'missing'];
+  if (info && typeof info.version === 'string' && /^[a-zA-Z0-9._+-]{1,48}$/.test(info.version)) {
+    summary += ' · ' + info.version;
+  }
+  var details = summary;
+  if (info && typeof info.checkedAt === 'number' && info.checkedAt > 0 && info.checkedAt < 8640000000000000) {
+    details += '\n' + strings.checked + ' ' + new Date(info.checkedAt).toLocaleString(locale);
+  }
+  function controls(toggle, check) {
+    toggle.title = strings.autoUpdate;
+    toggle.enabled = supported;
+    toggle.state = supported && info.enabled ? 1 : 0;
+    check.title = strings.checkUpdate;
+    check.enabled = canCheck(info);
+  }
+  if (overview) {
+    controls(overview.autoUpdate, overview.checkUpdate);
+    overview.updates.stringValue = summary;
+    overview.updates.toolTip = details;
+  }
+  if (!overviewOnly) {
+    updatesItem.title = updatesMenu.title = strings.updates;
+    updatesLine.title = summary;
+    updatesLine.toolTip = details;
+    controls(autoItem, checkItem);
+  }
+}
+
 // The menu helper is also distributed as a single script. Use AppKit directly
 // and reuse the existing /status snapshot, never /config or the connection code.
 function createOverview() {
   var win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(
-    $.NSMakeRect(0, 0, 544, 430), 7, 2, false); // titled, closable, miniaturizable
+    $.NSMakeRect(0, 0, 544, 510), 7, 2, false); // titled, closable, miniaturizable
   win.releasedWhenClosed = false;
   win.center;
   var view = win.contentView;
@@ -425,29 +520,35 @@ function createOverview() {
   var panel = {
     window: win, rows: {},
     modes: createModeMenu(true),
-    changeMode: button(342, 115, 180, 'showModes:'),
-    dot: label(26, 380, 24, 27, 17, true),
-    status: label(52, 376, 346, 33, 22, true),
-    time: label(53, 354, 450, 20, 12, false),
-    reload: button(416, 370, 106, 'update:'),
+    changeMode: button(342, 195, 180, 'showModes:'),
+    autoUpdate: $.NSButton.checkboxWithTitleTargetAction('', actions, 'toggleUpdates:'),
+    checkUpdate: button(338, 95, 184, 'checkUpdates:'),
+    updates: label(26, 69, 492, 22, 13, false),
+    dot: label(26, 460, 24, 27, 17, true),
+    status: label(52, 456, 346, 33, 22, true),
+    time: label(53, 434, 450, 20, 12, false),
+    reload: button(416, 450, 106, 'update:'),
     connect: button(192, 16, 180, 'connectToServer:'),
     open: button(378, 16, 144, 'openConsole:')
   };
+  panel.autoUpdate.frame = $.NSMakeRect(26, 97, 290, 28);
+  view.addSubview(panel.autoUpdate);
   view.menu = panel.modes.menu;
   panel.dot.stringValue = '●';
-  separator(339);
+  separator(419);
   ['device', 'hub', 'room', 'encryption', 'version', 'permissions'].forEach(function (key, i) {
-    var y = key === 'permissions' ? 119 : 303 - i * 33;
+    var y = key === 'permissions' ? 199 : 383 - i * 33;
     panel.rows[key] = {
       title: label(26, y, 160, 22, 13, false),
       value: label(190, y, key === 'permissions' ? 150 : 328, 22, 14, true)
     };
   });
-  separator(153);
-  panel.detail = label(26, 67, 492, 44, 13, false);
+  separator(233);
+  panel.detail = label(26, 147, 492, 44, 13, false);
   panel.detail.lineBreakMode = 0; // word wrapping
   panel.detail.maximumNumberOfLines = 2;
   panel.detail.usesSingleLineMode = false;
+  separator(141);
   separator(61);
   return panel;
 }
@@ -527,6 +628,7 @@ function renderStatus() {
   var status = !current ? (sourceRoot ? strings.starting : strings.waiting)
     : current.connected ? strings.connected : current.configured === false ? strings.setup : strings.connecting;
   var canConnect = !!current && (!connectTask || !connectTask.isRunning);
+  renderUpdates();
   if (overview) renderOverview(status, canConnect);
   if (overviewOnly) return;
   permissionsItem.title = strings.permissions;
@@ -547,7 +649,94 @@ function renderStatus() {
   statusItem.button.toolTip = name + ' · ' + (copyTimer ? strings.copied : ObjC.unwrap(statusLine.title));
 }
 
+// This self-contained verifier runs in Node because JXA has no Ed25519 API.
+// Its only argument is the fixed active cache path. No staged or remote data
+// participates in the command line, key selection or program construction.
+function verifyMenuBundle() {
+  var fs = require('node:fs');
+  var crypto = require('node:crypto');
+  var publicKey = crypto.createPublicKey({
+    key: Buffer.from('MCowBQYDK2VwAyEA1EiUg7F4S1bSFO3Ti3HnkZkxTfkJX7fjxQs7Li/U1JA=', 'base64'),
+    format: 'der', type: 'spki'
+  });
+  var maxFile = 16 * 1024 * 1024, maxMenu = 512 * 1024;
+  function verified(envelope, limit) {
+    if (!envelope || typeof envelope.payload !== 'string' || Buffer.byteLength(envelope.payload) > limit ||
+        typeof envelope.signature !== 'string' || envelope.signature.length !== 88) throw Error();
+    var signature = Buffer.from(envelope.signature, 'base64');
+    var bytes = Buffer.from(envelope.payload, 'utf8');
+    if (signature.length !== 64 || signature.toString('base64') !== envelope.signature ||
+        bytes.toString('utf8') !== envelope.payload || !crypto.verify(null, bytes, publicKey, signature)) throw Error();
+    return JSON.parse(envelope.payload);
+  }
+  function versionParts(version) {
+    if (typeof version !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) throw Error();
+    var parts = version.split('.').map(Number);
+    if (!parts.every(Number.isSafeInteger)) throw Error();
+    return parts;
+  }
+  // A single descriptor pins this snapshot across an atomic replacement.
+  var fd = fs.openSync(process.argv[1], fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  var data;
+  try {
+    var stat = fs.fstatSync(fd);
+    if (!stat.isFile() || !stat.size || stat.size > maxFile) return;
+    data = Buffer.alloc(stat.size);
+    for (var at = 0; at < data.length;) {
+      var n = fs.readSync(fd, data, at, data.length - at, null);
+      if (!n) return;
+      at += n;
+    }
+    if (fs.readSync(fd, Buffer.alloc(1), 0, 1, null)) return;
+  } finally {
+    fs.closeSync(fd);
+  }
+  var release = verified(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)), maxFile);
+  if (!release || release.format !== 1) return;
+  var bundle = verified(release.menu, maxMenu);
+  if (!bundle || bundle.type !== 'aiomne-menu-v1' || bundle.version !== release.version ||
+      typeof bundle.script !== 'string' || !bundle.script || bundle.script.indexOf('\0') >= 0 ||
+      Buffer.from(bundle.script, 'utf8').toString('utf8') !== bundle.script) return;
+  var next = versionParts(bundle.version), embedded = versionParts('0.1.0');
+  for (var i = 0; i < next.length; i++) {
+    if (next[i] > embedded[i]) return process.stdout.write(bundle.script, 'utf8');
+    if (next[i] < embedded[i]) return;
+  }
+}
+
+function loadActiveMenu(node) {
+  var file = home + '/.aiomne/updates/active.json';
+  var files = $.NSFileManager.defaultManager;
+  if (typeof node !== 'string' || node.charAt(0) !== '/' || !files.fileExistsAtPath(file) ||
+      !files.isExecutableFileAtPath(node)) return null;
+  var task = quietTask(node, ['-e', '(' + verifyMenuBundle.toString() + ')()', file]);
+  // Do not inherit Node preload hooks or search paths from the launcher.
+  task.environment = $.NSDictionary.dictionary;
+  task.currentDirectoryPath = '/';
+  var output = $.NSPipe.pipe;
+  task.standardOutput = output;
+  task.launch;
+  var data = output.fileHandleForReading.readDataToEndOfFile;
+  task.waitUntilExit;
+  if (Number(task.terminationStatus) !== 0 || !data || !data.length || data.length > 512 * 1024) return null;
+  return ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
+}
+
 function run(argv) {
+  var node = argv[0] === '--agent' ? argv[2] :
+    argv[0] === '--installed' || argv[0] === '--overview' ? argv[1] : null;
+  try {
+    var script = loadActiveMenu(node);
+    if (typeof script === 'string' && script) {
+      // Never reopen a filename after verification. Enter the signed menu
+      // directly, skipping its own update loader and keeping its globals local.
+      return new Function('argv', 'var runBundledMenu;\n' + script + '\nreturn runBundledMenu(argv);')(argv);
+    }
+  } catch (_) { /* An absent, damaged or incompatible cache leaves the built-in menu available. */ }
+  return runBundledMenu(argv);
+}
+
+function runBundledMenu(argv) {
   overviewOnly = argv[0] === '--overview';
   if (argv[0] === '--agent') {
     ObjC.bindFunction('getppid', ['int', []]);
@@ -569,6 +758,8 @@ function run(argv) {
       'showOverview:': { types: ['void', ['id']], implementation: showOverview },
       'showModes:': { types: ['void', ['id']], implementation: showModes },
       'chooseMode:': { types: ['void', ['id']], implementation: chooseMode },
+      'toggleUpdates:': { types: ['void', ['id']], implementation: function () { requestUpdate(false); } },
+      'checkUpdates:': { types: ['void', ['id']], implementation: function () { requestUpdate(true); } },
       'update:': { types: ['void', ['id']], implementation: function () { refresh(); } },
       'connectToServer:': { types: ['void', ['id']], implementation: connectToServer },
       'copyConnectionCode:': { types: ['void', ['id']], implementation: copyConnectionCode },
@@ -615,6 +806,14 @@ function createMenu() {
   permissionsItem = item('');
   trayModes = createModeMenu(false);
   permissionsItem.submenu = trayModes.menu;
+  updatesItem = item('');
+  updatesItem.enabled = true;
+  updatesMenu = $.NSMenu.alloc.initWithTitle('');
+  updatesMenu.autoenablesItems = false;
+  updatesItem.submenu = updatesMenu;
+  updatesLine = item('', null, updatesMenu);
+  autoItem = item('', 'toggleUpdates:', updatesMenu);
+  checkItem = item('', 'checkUpdates:', updatesMenu);
   connectItem = item('', 'connectToServer:');
   serverItem = item('');
   serverMenu = $.NSMenu.alloc.initWithTitle('');

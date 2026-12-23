@@ -23,7 +23,7 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import type { AgentConfig, AgentMode, AgentStatus, ConfigUpdate, MetricsSample } from './shared.js';
+import type { AgentConfig, AgentMode, AgentStatus, ClientUpdates, ConfigUpdate, MetricsSample, UpdateRequest } from './shared.js';
 import { DEFAULT_LOCAL_PORT, isAgentMode } from './shared.js';
 
 /** `~/.aiomne/local-token.json` on the current machine. */
@@ -56,6 +56,8 @@ export interface LocalToken {
 
 interface RawStatus {
   caps?: unknown;
+  version?: unknown;
+  updates?: unknown;
   configured?: unknown;
   mode?: unknown;
   hub?: unknown;
@@ -112,10 +114,24 @@ function looksLikeConfig(value: unknown): boolean {
 }
 
 
+function normalizeUpdates(value: unknown): ClientUpdates | undefined {
+  const raw = asRecord(value);
+  if (!raw || typeof raw.enabled !== 'boolean' || typeof raw.state !== 'string' ||
+      !['idle', 'checking', 'current', 'downloading', 'ready', 'failed', 'unsupported'].includes(raw.state)) return;
+  return {
+    enabled: raw.enabled,
+    state: raw.state as ClientUpdates['state'],
+    version: asString(raw.version) || undefined,
+    checkedAt: typeof raw.checkedAt === 'number' && Number.isFinite(raw.checkedAt) ? raw.checkedAt : undefined,
+  };
+}
+
 function normalizeStatus(raw: RawStatus): AgentStatus {
   return {
     id: asString(raw.id),
     name: asString(raw.name),
+    version: asString(raw.version) || undefined,
+    updates: normalizeUpdates(raw.updates),
     hub: asString(raw.hub),
     room: asString(raw.room),
     mode: isAgentMode(raw.mode) ? raw.mode : 'plan',
@@ -325,6 +341,23 @@ export class AgentClient {
     const { port, token } = await this.readToken();
     const raw = await requestJson<unknown>({ port, token, method: 'GET', pathname: '/status', timeoutMs: 3000 });
     return normalizeStatus(unwrapPayload<RawStatus>(raw, ['status']) as RawStatus);
+  }
+
+  /** Only the agent selects and downloads a release. The renderer never supplies a URL or a path. */
+  async updateClient(request: unknown): Promise<ClientUpdates> {
+    const input = asRecord(request);
+    const keys = Object.keys(input ?? {});
+    let body: UpdateRequest;
+    if (keys.length === 1 && keys[0] === 'enabled' && typeof input?.enabled === 'boolean') body = { enabled: input.enabled };
+    else if (keys.length === 1 && keys[0] === 'check' && input?.check === true) body = { check: true };
+    else throw new LocalAgentError('invalid', 'Invalid client update request');
+    const { port, token } = await this.readToken();
+    const response = await requestJson<{ ok?: boolean; updates?: unknown }>({
+      port, token, method: 'POST', pathname: '/updates', body, timeoutMs: 8000,
+    });
+    const updates = response?.ok === true && normalizeUpdates(response.updates);
+    if (!updates) throw new LocalAgentError('invalid', 'Invalid client update status');
+    return updates;
   }
 
   /** Only called when the user explicitly requests a clipboard copy. */

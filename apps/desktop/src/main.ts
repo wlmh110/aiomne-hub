@@ -41,6 +41,7 @@ import type {
   SetAutostartResult,
   SetModeResult,
   SetPauseResult,
+  UpdateResult,
 } from './shared.js';
 import { APP_ID, LOG_RING_SIZE, WINDOW_TITLE, isAgentMode } from './shared.js';
 
@@ -217,7 +218,22 @@ function broadcastState(): void {
 
 /** Probe the local agent once and fold the result into the shared state. */
 async function refreshState(reason = 'poll'): Promise<LocalState> {
-  if (paused) return currentState();
+  if (paused) {
+    // A manual update check can outlive the dashboard polling loop. Only
+    // refresh its result while monitoring of the machine remains paused.
+    const prior = state;
+    const progress = prior?.status?.updates?.state;
+    if (prior?.status && (progress === 'checking' || progress === 'downloading')) {
+      try {
+        const { updates } = await agent.getStatus();
+        if (paused && state === prior) {
+          state = { ...prior, status: { ...prior.status, updates } };
+          broadcastState();
+        }
+      } catch { /* Try again on the next tick. */ }
+    }
+    return currentState();
+  }
   const previous = currentState();
 
   try {
@@ -527,7 +543,39 @@ function sanitizeConfigUpdate(raw: unknown): {
   return cfg;
 }
 
+// Read the fixed local envelope only. The renderer's loader must independently
+// authenticate the desktop payload before using it. Never forward other fields.
+async function desktopUpdate(): Promise<{ payload: string; signature: string } | null> {
+  const file = path.join(path.dirname(agent.tokenFile), 'updates', 'active.json');
+  const limit = 16 * 1024 * 1024;
+  const signatureText = (s: unknown): s is string =>
+    typeof s === 'string' && s.length <= 100 && s.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(s);
+  try {
+    const info = await fs.promises.lstat(file);
+    if (!info.isFile() || info.size > limit) return null;
+    // The file can be replaced between stat and open; cap the actual read too.
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of fs.createReadStream(file, { end: limit })) {
+      if ((size += chunk.length) > limit) return null;
+      chunks.push(chunk);
+    }
+    const envelope = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+    if (typeof envelope?.payload !== 'string' || !signatureText(envelope.signature)) return null;
+    const release = JSON.parse(envelope.payload);
+    if (release?.format !== 1 || typeof release.version !== 'string' || typeof release.agent !== 'string' ||
+        !release.menu || typeof release.menu !== 'object' || Array.isArray(release.menu)) return null;
+    const desktop = release.desktop;
+    if (typeof desktop?.payload !== 'string' || !desktop.payload || Buffer.byteLength(desktop.payload) > 1024 * 1024 ||
+        !signatureText(desktop.signature)) return null;
+    return { payload: desktop.payload, signature: desktop.signature };
+  } catch {
+    return null;
+  }
+}
+
 function registerIpc(): void {
+  ipcMain.handle('aiomne:desktopUpdate', desktopUpdate);
   ipcMain.handle('aiomne:getLanguage', () => applyLanguage(readPreference()));
   ipcMain.handle('aiomne:setLanguage', (_event, raw: unknown) => saveLanguage(raw));
   ipcMain.handle('aiomne:getState', (): GetStateResult => ({ ok: true, state: currentState() }));
@@ -537,6 +585,20 @@ function registerIpc(): void {
       return { ok: true, status: await agent.getStatus() };
     } catch (err) {
       return { ok: false, error: toApiError(err) };
+    }
+  });
+
+  ipcMain.handle('aiomne:updateClient', async (_event, request: unknown): Promise<UpdateResult> => {
+    try {
+      const updates = await agent.updateClient(request);
+      if (state?.status) {
+        state = { ...state, status: { ...state.status, updates } };
+        broadcastState();
+      }
+      return { ok: true, updates };
+    } catch (err) {
+      const kind = err instanceof LocalAgentError && err.status === 404 ? 'unsupported' : 'unavailable';
+      return { ok: false, error: { kind, message: 'Client updates unavailable' } };
     }
   });
 
