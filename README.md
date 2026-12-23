@@ -24,7 +24,7 @@ Agent 主动连接 Hub，读取本机的会话和运行状态。发送、排队�
 
 没有连接码也可以先打开客户端。Windows 安装后打开「设置连接」。Mac 使用完整源码时，安装下方依赖后双击 [AIOmne.command](packaging/macos/AIOmne.command)，从菜单栏选择「粘贴连接码…」。连接前只在本机等待，连接后会自动保存设置。详见 [Mac 菜单栏说明](packaging/macos/README.md)。
 
-Mac 用户可从菜单栏圆环打开 **本机概览**，或双击 [Overview.command](packaging/macos/Overview.command)，查看本机连接状态、服务器、房间、端到端加密和当前权限。
+Mac 用户可从菜单栏圆环打开 **本机概览**，或双击 [Overview.command](packaging/macos/Overview.command)，查看连接、加密和当前权限。点击 **更改权限…** 或右键点击菜单栏圆环，选择 **本机权限**，即可在本机切换模式。详见[权限设置](packaging/macos/README.md#本机权限)。
 
 ## 本机权限
 

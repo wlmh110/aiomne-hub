@@ -14,6 +14,8 @@ var nodePath, connectScript, sourceRoot, connectItem, connectTask, startupPendin
 var serverItem, serverMenu, serverHost, switchItem, hasServer = false;
 var languageItem, languageMenu, languageWarning, languageChoices = [];
 var overviewItem, overview, overviewOnly, lastCheck;
+var permissionsItem, trayModes, changingMode = false;
+var modes = ['plan', 'edit', 'bypass'];
 var preference, locale, strings;
 var languageFile = home + '/.aiomne/language.txt';
 var languages = ['system', 'zh-CN', 'zh-TW', 'en'];
@@ -21,6 +23,11 @@ var translations = {
   'zh-CN': {
     overview: '本机概览', device: '设备名称', hub: '服务器', room: '房间', version: 'Agent 版本',
     permissions: '本机权限', encryption: '端到端加密', on: '已开启', off: '未开启',
+    changeMode: '更改权限…', cancel: '取消', applyMode: '确认切换',
+    confirmMode: '切换到“{mode}”吗？',
+    modeNotice: 'AI 工具仍按自身权限执行任务。请仅在信任此房间的所有用户时启用。选择会保存到本机，已配置的 Agent 将重新连接。',
+    modeChanged: '设备、服务器或权限已经变化。请核对当前状态后重试。',
+    modeFailed: '无法确认权限已切换。请刷新本机概览，核对当前权限。',
     checked: '上次检查', automatic: '每 5 秒刷新', reload: '刷新',
     access: {
       plan: '远程用户可以查看文件和 AI 会话，无法写入文件、运行命令或发送消息。',
@@ -43,6 +50,11 @@ var translations = {
   'zh-TW': {
     overview: '本機概覽', device: '裝置名稱', hub: '伺服器', room: '房間', version: 'Agent 版本',
     permissions: '本機權限', encryption: '端對端加密', on: '已開啟', off: '未開啟',
+    changeMode: '更改權限…', cancel: '取消', applyMode: '確認切換',
+    confirmMode: '切換到「{mode}」嗎？',
+    modeNotice: 'AI 工具仍會依自身權限執行任務。請僅在信任此房間的所有使用者時啟用。選擇會儲存在本機，已設定的 Agent 將重新連線。',
+    modeChanged: '裝置、伺服器或權限已變更。請核對目前狀態後再試。',
+    modeFailed: '無法確認權限已切換。請重新整理本機概覽，查看目前的權限。',
     checked: '上次檢查', automatic: '每 5 秒重新整理', reload: '重新整理',
     access: {
       plan: '遠端使用者可以查看檔案和 AI 對話，無法寫入檔案、執行指令或傳送訊息。',
@@ -65,6 +77,11 @@ var translations = {
   en: {
     overview: 'Device overview', device: 'Device name', hub: 'Server', room: 'Room', version: 'Agent version',
     permissions: 'Local permissions', encryption: 'End-to-end encryption', on: 'Enabled', off: 'Disabled',
+    changeMode: 'Change permissions…', cancel: 'Cancel', applyMode: 'Switch mode',
+    confirmMode: 'Switch to {mode}?',
+    modeNotice: 'AI tools retain their own permissions. Only proceed if you trust everyone in this room. The Agent saves this choice locally and reconnects if configured.',
+    modeChanged: 'The device, server or permissions changed. Check the current status and try again.',
+    modeFailed: 'Could not confirm the change. Refresh the device overview to check the current permissions.',
     checked: 'Last checked', automatic: 'Refreshes every 5 seconds', reload: 'Refresh',
     access: {
       plan: 'Remote users can read files and AI sessions. They cannot write files, run commands or send messages.',
@@ -153,7 +170,9 @@ function chooseLanguage(sender) {
   }
 }
 
-function localRequest(exportCode) {
+function localRequest(operation, mode) {
+  if (operation === 'mode' && modes.indexOf(mode) < 0) return null;
+  if (['status', 'connection-code', 'mode'].indexOf(operation) < 0) return null;
   // Keep the local token out of argv. Ignore curl config and proxies, never
   // follow redirects, and keep the response exclusively in a private pipe.
   var file = home + '/.aiomne/local-token.json';
@@ -163,8 +182,11 @@ function localRequest(exportCode) {
       !Number.isInteger(config.port) || config.port < 1 || config.port > 65535) return null;
   var args = ['-q', '--silent', '--noproxy', '*', '--max-redirs', '0', '--max-time', '2',
     '--header', '@-', '--write-out', '\n%{http_code}'];
-  if (exportCode) args.push('--header', 'Content-Type: application/json', '--data', '{}');
-  args.push('http://127.0.0.1:' + config.port + (exportCode ? '/connection-code' : '/status'));
+  if (operation !== 'status') {
+    args.push('--header', 'Content-Type: application/json', '--data',
+      operation === 'mode' ? JSON.stringify({ mode: mode }) : '{}');
+  }
+  args.push('http://127.0.0.1:' + config.port + '/' + operation);
   var task = $.NSTask.alloc.init;
   var input = $.NSPipe.pipe, output = $.NSPipe.pipe;
   task.launchPath = '/usr/bin/curl';
@@ -181,7 +203,7 @@ function localRequest(exportCode) {
   if (task.terminationStatus !== 0 || !data || !data.length) return null;
   var raw = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
   var status = raw.slice(-3);
-  if (exportCode && (status === '404' || status === '405' || status === '501')) return { unsupported: true };
+  if (operation === 'connection-code' && (status === '404' || status === '405' || status === '501')) return { unsupported: true };
   if (status !== '200') return null;
   var response = JSON.parse(raw.slice(0, -4));
   return response.ok === true ? response : null;
@@ -240,7 +262,7 @@ function copyConnectionCode() {
   if (copyTimer) { copyTimer.invalidate; clearCopy(); }
   var failure = strings.copyFailed;
   try {
-    var reply = localRequest(true);
+    var reply = localRequest('connection-code');
     if (reply && reply.unsupported) failure = strings.upgrade;
     if (!reply || !reply.ok || typeof reply.code !== 'string' ||
         !/^(?:aiomne|wss?):\/\/[^\s/?#@\\]+(?:\/[^\s?#\\]*)?\?[^\s#]+$/.test(reply.code) ||
@@ -281,6 +303,97 @@ function serverLabel() {
   return webAddress ? webAddress.replace(/^https?:\/\//, '').slice(0, -1) : '';
 }
 
+function createModeMenu(context) {
+  var popup = $.NSMenu.alloc.initWithTitle('');
+  popup.autoenablesItems = false;
+  var heading = context ? item('', null, popup) : null;
+  var choices = modes.map(function (mode, index) {
+    var choice = item('', 'chooseMode:', popup);
+    choice.tag = index;
+    return choice;
+  });
+  return { menu: popup, heading: heading, choices: choices };
+}
+
+function canChangeMode() {
+  return !!current && modes.indexOf(current.mode) >= 0 && !changingMode &&
+    (!connectTask || !connectTask.isRunning);
+}
+
+function restrictsEdit(status) {
+  return !!(status && status.caps && status.caps['mode.editRestricted'] === 1);
+}
+
+function modeDescription(mode) {
+  return strings.access[mode === 'edit' && !restrictsEdit(current) ? 'legacyEdit' : mode];
+}
+
+function renderModes(group) {
+  var allowed = canChangeMode();
+  group.menu.title = strings.permissions;
+  if (group.heading) group.heading.title = strings.permissions;
+  group.choices.forEach(function (choice, i) {
+    var mode = modes[i];
+    choice.title = strings.modes[mode];
+    choice.toolTip = modeDescription(mode);
+    choice.state = current && current.mode === mode ? 1 : 0;
+    choice.enabled = allowed;
+  });
+}
+
+function confirmMode(mode) {
+  var prompt = $.NSAlert.alloc.init;
+  prompt.messageText = strings.confirmMode.replace('{mode}', strings.modes[mode]);
+  var host = serverLabel();
+  var context = host ? host + ' · ' + String(current.room || '').replace(/[\r\n\t]/g, ' ') : strings.setup;
+  prompt.informativeText = context + '\n\n' + modeDescription(mode) + '\n\n' + strings.modeNotice;
+  // Make the default response safe for Return, Escape and dismissed dialogs.
+  prompt.addButtonWithTitle(strings.cancel);
+  prompt.addButtonWithTitle(strings.applyMode);
+  nativeApp.activateIgnoringOtherApps(true);
+  return Number(prompt.runModal) === 1001; // NSAlertSecondButtonReturn
+}
+
+function chooseMode(sender) {
+  var next = modes[Number(sender.tag)];
+  if (!next || !canChangeMode() || next === current.mode) return;
+  var before = current;
+  var failure;
+  changingMode = true;
+  try {
+    if (next !== 'plan' && !confirmMode(next)) return;
+    // A second overview or desktop client can change the target during a prompt.
+    var latest = localRequest('status');
+    if (!latest || (next === 'edit' && restrictsEdit(before) !== restrictsEdit(latest)) ||
+        ['id', 'pid', 'configured', 'hub', 'room', 'mode'].some(function (key) {
+      return before[key] !== latest[key];
+    })) {
+      failure = strings.modeChanged;
+    } else {
+      var reply = localRequest('mode', next);
+      if (!reply || reply.mode !== next) failure = strings.modeFailed;
+    }
+  } catch (_) {
+    failure = strings.modeFailed;
+  } finally {
+    changingMode = false;
+    refresh();
+  }
+  // Never move the checkmark optimistically. Show only the reported mode.
+  if (failure || !current || current.mode !== next) {
+    var alert = $.NSAlert.alloc.init;
+    alert.messageText = strings.permissions;
+    alert.informativeText = failure || strings.modeFailed;
+    alert.addButtonWithTitle(strings.ok);
+    alert.runModal;
+  }
+}
+
+function showModes(sender) {
+  if (!overview || !canChangeMode()) return;
+  overview.modes.menu.popUpMenuPositioningItemAtLocationInView(overview.modes.heading, $.NSMakePoint(0, 0), sender);
+}
+
 // The menu helper is also distributed as a single script. Use AppKit directly
 // and reuse the existing /status snapshot, never /config or the connection code.
 function createOverview() {
@@ -311,6 +424,8 @@ function createOverview() {
   }
   var panel = {
     window: win, rows: {},
+    modes: createModeMenu(true),
+    changeMode: button(342, 115, 180, 'showModes:'),
     dot: label(26, 380, 24, 27, 17, true),
     status: label(52, 376, 346, 33, 22, true),
     time: label(53, 354, 450, 20, 12, false),
@@ -318,13 +433,14 @@ function createOverview() {
     connect: button(192, 16, 180, 'connectToServer:'),
     open: button(378, 16, 144, 'openConsole:')
   };
+  view.menu = panel.modes.menu;
   panel.dot.stringValue = '●';
   separator(339);
   ['device', 'hub', 'room', 'encryption', 'version', 'permissions'].forEach(function (key, i) {
     var y = key === 'permissions' ? 119 : 303 - i * 33;
     panel.rows[key] = {
       title: label(26, y, 160, 22, 13, false),
-      value: label(190, y, 328, 22, 14, true)
+      value: label(190, y, key === 'permissions' ? 150 : 328, 22, 14, true)
     };
   });
   separator(153);
@@ -358,15 +474,17 @@ function renderOverview(status, canConnect) {
     fields.value.toolTip = text;
   }
   var mode = current && current.mode;
-  var knownMode = ['plan', 'edit', 'bypass'].indexOf(mode) !== -1;
+  var knownMode = modes.indexOf(mode) !== -1;
   row('device', current && current.name);
   row('hub', serverLabel());
   row('room', current && hasServer && current.room);
   row('encryption', current && hasServer && current.caps && (current.caps.e2e === 1 ? strings.on : strings.off));
   row('version', current && current.version);
   row('permissions', knownMode ? strings.modes[mode] + ' · ' + mode : current && strings.unknown);
-  var legacyEdit = mode === 'edit' && !(current.caps && current.caps['mode.editRestricted'] === 1);
-  ui.detail.stringValue = knownMode ? strings.access[legacyEdit ? 'legacyEdit' : mode] : current ? strings.unknown : strings.offline;
+  renderModes(ui.modes);
+  ui.changeMode.title = strings.changeMode;
+  ui.changeMode.enabled = canChangeMode();
+  ui.detail.stringValue = knownMode ? modeDescription(mode) : current ? strings.unknown : strings.offline;
   ui.reload.title = strings.reload;
   ui.connect.title = hasServer ? strings.change : strings.connect;
   ui.connect.enabled = canConnect;
@@ -391,7 +509,7 @@ function refresh() {
   }
   if (!overviewOnly) syncMenuVisibility();
   syncLanguage();
-  try { current = localRequest(false); } catch (_) { current = null; }
+  try { current = localRequest('status'); } catch (_) { current = null; }
   lastCheck = new Date().toTimeString().slice(0, 8);
   if (current) {
     sourceRoot = null;
@@ -411,6 +529,9 @@ function renderStatus() {
   var canConnect = !!current && (!connectTask || !connectTask.isRunning);
   if (overview) renderOverview(status, canConnect);
   if (overviewOnly) return;
+  permissionsItem.title = strings.permissions;
+  permissionsItem.enabled = canChangeMode();
+  renderModes(trayModes);
   openItem.enabled = Boolean(webAddress);
   statusLine.title = status;
   modeLine.title = current ? String(current.name || name).slice(0, 48) + ' · ' + (strings.modes[current.mode] || strings.unknown) : strings.offline;
@@ -446,6 +567,8 @@ function run(argv) {
     superclass: 'NSObject',
     methods: {
       'showOverview:': { types: ['void', ['id']], implementation: showOverview },
+      'showModes:': { types: ['void', ['id']], implementation: showModes },
+      'chooseMode:': { types: ['void', ['id']], implementation: chooseMode },
       'update:': { types: ['void', ['id']], implementation: function () { refresh(); } },
       'connectToServer:': { types: ['void', ['id']], implementation: connectToServer },
       'copyConnectionCode:': { types: ['void', ['id']], implementation: copyConnectionCode },
@@ -489,6 +612,9 @@ function createMenu() {
   modeLine = item('');
   menu.addItem($.NSMenuItem.separatorItem);
   overviewItem = item('', 'showOverview:');
+  permissionsItem = item('');
+  trayModes = createModeMenu(false);
+  permissionsItem.submenu = trayModes.menu;
   connectItem = item('', 'connectToServer:');
   serverItem = item('');
   serverMenu = $.NSMenu.alloc.initWithTitle('');
@@ -516,4 +642,5 @@ function createMenu() {
   menu.addItem($.NSMenuItem.separatorItem);
   quitItem = item('', 'closeMenu:');
   statusItem.menu = menu;
+  statusItem.button.menu = menu;
 }
