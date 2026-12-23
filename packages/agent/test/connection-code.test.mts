@@ -152,7 +152,25 @@ test('native export requires local auth and a hello_ok for the active socket', {
     const data = await (await request('GET', path)).text();
     assert.ok(!data.includes(token) && !data.includes('aiomne://'));
   }
-  await t.test('a restart without arguments restores the device, connection and encryption', async () => {
+  await t.test('a local mode change survives restart and can be reverted without losing the connection settings', async () => {
+    assert.equal((await request('POST', '/mode', { 'x-aiomne-token': '' }, { mode: 'edit' })).status, 401);
+    assert.equal((await request('POST', '/mode', {}, { mode: 'invalid' })).status, 400);
+    assert.equal((await state()).mode, 'plan');
+
+    const changeMode = async (mode: 'edit' | 'plan') => {
+      const reconnect = nextHello();
+      const reply = await request('POST', '/mode', {}, { mode });
+      assert.deepEqual(await reply.json(), { ok: true, mode });
+      const connection = await reconnect;
+      assert.equal(connection.hello.agent.mode, mode);
+      assert.equal(connection.hello.agent.id, initial.id);
+      await accept(connection);
+      const status = await state();
+      assert.equal(status.connected, true);
+      assert.equal(status.mode, mode);
+      assert.equal(status.caps.e2e, 1);
+    };
+    await changeMode('edit');
     await stopAgent();
     const nextConnection = nextHello();
     child = startAgent();
@@ -160,10 +178,13 @@ test('native export requires local auth and a hello_ok for the active socket', {
     [port] = await once(child, 'message');
     const restored = await nextConnection;
     assert.equal(restored.hello.agent.id, initial.id);
+    assert.equal(restored.hello.agent.mode, 'edit');
     assert.equal(restored.hello.room, 'initial');
     assert.equal(restored.hello.token, token);
     await accept(restored);
     assert.equal((await state()).connected, true);
+    assert.equal((await state()).mode, 'edit');
+    await changeMode('plan');
     assert.equal((await (await request('POST')).json()).code, buildConnectionCode({ hub, room: 'initial', token, e2e }));
   });
   const secondHello = nextHello();

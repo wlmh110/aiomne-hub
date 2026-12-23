@@ -26,7 +26,11 @@ function startMenu(args = [], system = 'zh-CN', preference) {
   }
   function makeMenu(title) {
     const items = title === 'AIOmne' ? state.items : [];
-    return { title, items, addItem: entry => items.push(entry) };
+    return { title, items, addItem: entry => items.push(entry),
+      popUpMenuPositioningItemAtLocationInView(anchor, _point, sender) {
+        assert.ok(items.includes(anchor), 'JXA requires a real item from this menu as the anchor');
+        state.popup = { menu: this, sender };
+      } };
   }
   const wrap = text => ({
     dataUsingEncoding: () => text,
@@ -55,13 +59,25 @@ function startMenu(args = [], system = 'zh-CN', preference) {
         if (event === 'close') win.onClose = state.actions[action];
       } } },
       NSMakeRect: (x, y, w, h) => ({ x, y, w, h }),
+      NSMakePoint: (x, y) => ({ x, y }),
       NSTextField: { labelWithString: stringValue => ({ stringValue }) },
       NSFont: { systemFontOfSize() {}, boldSystemFontOfSize() {} }, NSColor: {},
       NSBox: { alloc: { initWithFrame: () => ({}) } },
       NSButton: { buttonWithTitleTargetAction: (title, target, action) => ({ title, action }) },
       NSImage: { imageWithSystemSymbolNameAccessibilityDescription: () => ({ isValid: true }) },
       NSAlert: { alloc: { get init() {
-        return { addButtonWithTitle() {}, get runModal() { state.alerts.push(this.informativeText); } };
+        const buttons = [];
+        return {
+          addButtonWithTitle(title) { buttons.push(title); return {}; },
+          get runModal() {
+            state.alerts.push(this.informativeText);
+            if (buttons.length > 1) {
+              state.confirmButtons = buttons;
+              state.duringConfirm?.();
+            }
+            return state.confirm ? '1001' : '1000'; // JXA may return a string.
+          },
+        };
       } } },
       NSPasteboardTypeString: 'public.utf8-plain-text',
       NSPasteboard: { generalPasteboard: {
@@ -104,9 +120,15 @@ function startMenu(args = [], system = 'zh-CN', preference) {
           state.requests.push(req);
           this.standardInput.fileHandleForWriting.writeData = header => { req.header = header; };
           const copy = url.endsWith('/connection-code');
-          const status = copy ? state.exportStatus || 200 : 200;
-          this.standardOutput.fileHandleForReading.readDataToEndOfFile =
-            JSON.stringify(copy ? state.reply : state.status) + '\n' + status;
+          let status = copy ? state.exportStatus || 200 : 200;
+          let reply = copy ? state.reply : state.status;
+          if (url.endsWith('/mode')) {
+            status = state.modeStatus || 200;
+            const body = JSON.parse(args[args.indexOf('--data') + 1]);
+            reply = { ok: status === 200, mode: body.mode };
+            if (reply.ok && !state.ignoreModeWrite) state.status.mode = body.mode;
+          }
+          this.standardOutput.fileHandleForReading.readDataToEndOfFile = JSON.stringify(reply) + '\n' + status;
         },
       }; } } },
       NSWorkspace: { sharedWorkspace: { openURL: url => state.opened.push(url) } },
@@ -131,6 +153,104 @@ function startMenu(args = [], system = 'zh-CN', preference) {
 }
 
 const installedArgs = ['--installed', '/opt/homebrew/bin/node', '/My Project/packaging/macos/Connect.command', '/My Project'];
+
+const modeItems = menu => menu.items.filter(item => item?.action === 'chooseMode:');
+const modeWrites = ui => ui.requests.filter(req => req.url.endsWith('/mode'));
+
+function withAgent(args = []) {
+  const ui = startMenu(args);
+  ui.config = { token: 'a'.repeat(64), port: 8791 };
+  ui.status = { ok: true, id: 'mac', pid: 42, mode: 'plan', configured: true, connected: true,
+    hub: 'wss://example.org/private?token=secret', room: 'main', name: 'Studio' };
+  ui.refresh();
+  return ui;
+}
+
+test('tray, overview context menu and permission button reflect the live mode', () => {
+  const ui = withAgent();
+  assert.equal(ui.button.menu, ui.menu);
+  const permissions = ui.button.menu.items.find(item => item?.title === '本机权限');
+  ui.actions['showOverview:']();
+  const [win] = ui.windows;
+  const button = win.button('showModes:');
+  assert.ok(button.enabled);
+  ui.actions[button.action](button);
+  assert.equal(ui.popup.sender, button);
+  assert.equal(ui.popup.menu, win.contentView.menu);
+  const menus = [permissions.submenu, win.contentView.menu];
+  for (const menu of menus) {
+    assert.deepEqual(modeItems(menu).map(item => item.tag), [0, 1, 2]);
+    assert.deepEqual(modeItems(menu).map(item => item.state), [1, 0, 0]);
+  }
+  ui.actions['chooseMode:'](modeItems(permissions.submenu)[0]);
+  ui.status.mode = 'edit';
+  ui.refresh();
+  ui.choose(3);
+  assert.equal(button.title, 'Change permissions…');
+  for (const menu of menus) {
+    assert.deepEqual(modeItems(menu).map(item => item.state), [0, 1, 0]);
+    assert.match(modeItems(menu)[1].title, /Edit/);
+  }
+  ui.status.mode = 'unknown';
+  ui.refresh();
+  assert.equal(button.enabled, false);
+  ui.config = null;
+  ui.refresh();
+  assert.equal(button.enabled, false);
+  ui.actions['chooseMode:'](modeItems(win.contentView.menu)[2]);
+  assert.deepEqual(ui.alerts, []);
+  assert.deepEqual(modeWrites(ui), []);
+});
+
+test('edit and bypass require confirmation, then only the selected mode is posted locally', () => {
+  const ui = withAgent(['--overview', ...installedArgs.slice(1, 3)]);
+  const [win] = ui.windows;
+  const items = modeItems(win.contentView.menu);
+  const choose = ui.actions['chooseMode:'];
+  for (const tag of [1, 2]) {
+    choose(items[tag]);
+    assert.deepEqual(ui.confirmButtons, ['取消', '确认切换']);
+    assert.equal(ui.status.mode, 'plan');
+    assert.equal(modeWrites(ui).length, 0);
+  }
+  assert.equal(ui.alerts.length, 2);
+  ui.confirm = true;
+  for (const [tag, mode] of [[1, 'edit'], [2, 'bypass'], [0, 'plan']]) {
+    choose(items[tag]);
+    const req = modeWrites(ui).at(-1);
+    assert.equal(req.url, 'http://127.0.0.1:8791/mode');
+    assert.equal(req.header, 'x-aiomne-token: ' + ui.config.token + '\n');
+    assert.deepEqual(JSON.parse(req.args[req.args.indexOf('--data') + 1]), { mode });
+    assert.equal(items[tag].state, 1);
+    assert.ok(win.text().includes(mode));
+  }
+  assert.equal(modeWrites(ui).length, 3);
+  assert.ok(ui.requests.every(req => /\/(status|mode)$/.test(req.url)));
+  assert.ok(!JSON.stringify(ui.requests.map(req => req.args)).includes(ui.config.token));
+  assert.doesNotMatch(JSON.stringify(ui.alerts), /private|secret/);
+});
+
+test('changed targets and failed permission writes never select the requested mode', () => {
+  for (const patch of [{ id: 'another' }, { pid: 43 }, { configured: false }, { hub: 'wss://other.org' }, { room: 'dev' }, { mode: 'edit' }]) {
+    const ui = withAgent();
+    ui.confirm = true;
+    ui.duringConfirm = () => Object.assign(ui.status, patch);
+    const tray = ui.items.find(item => item?.title === '本机权限');
+    ui.actions['chooseMode:'](modeItems(tray.submenu)[2]);
+    assert.match(ui.alerts.at(-1), /变化/);
+    assert.deepEqual(modeWrites(ui), [], JSON.stringify(patch));
+  }
+  for (const failure of [{ modeStatus: 403 }, { ignoreModeWrite: true }]) {
+    const ui = withAgent(['--overview', ...installedArgs.slice(1, 3)]);
+    const items = modeItems(ui.windows[0].contentView.menu);
+    Object.assign(ui, failure, { confirm: true });
+    ui.actions['chooseMode:'](items[1]);
+    assert.equal(modeWrites(ui).length, 1);
+    assert.match(ui.alerts.at(-1), /无法确认/);
+    assert.deepEqual(items.map(item => item.state), [1, 0, 0]);
+    assert.match(ui.windows[0].text(), /只读/);
+  }
+});
 
 test('the local overview reopens one window and refreshes without exporting credentials', () => {
   const ui = startMenu(['--agent', '42', ...installedArgs.slice(1, 3)]);
