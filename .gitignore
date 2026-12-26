@@ -55,3 +55,7 @@ apps/desktop-tauri/src-tauri/gen/
 *.keychain
 *.kdbx
 *.sqlite*
+
+# Local credentials and private authorization snapshots
+**/links-v1.json
+**/links-v1.json.tmp

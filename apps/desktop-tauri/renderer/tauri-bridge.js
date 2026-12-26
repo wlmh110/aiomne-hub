@@ -60,7 +60,10 @@
     try {
       const res = await call('/status');
       status = res && res.ok === false ? null : res;
-      if (status) status.editRestricted = status.caps?.['mode.editRestricted'] === 1;
+      if (status) {
+        status.editRestricted = status.caps?.['mode.editRestricted'] === 1;
+        status.encrypted = status.caps?.e2e === 1;
+      }
       phase = status ? 'connected' : 'unauthorized';
     } catch (err) {
       phase = phaseFor(err);
@@ -116,6 +119,20 @@
         return await invoke('copy_connection_code');
       } catch (_) {
         return { ok: false, error: { kind: 'unavailable' } };
+      }
+    },
+    copyText: async function (text) {
+      try {
+        return await invoke('copy_text', { text });
+      } catch (_) {
+        return { ok: false, error: { kind: 'clipboard' } };
+      }
+    },
+    manageDevices: async function (request) {
+      try {
+        return await post('/devices', request);
+      } catch (err) {
+        return { ok: false, error: { kind: err === 'unsupported' ? 'unsupported' : 'unavailable' } };
       }
     },
     getLanguage: function () {

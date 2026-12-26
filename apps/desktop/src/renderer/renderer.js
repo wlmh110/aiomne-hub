@@ -393,6 +393,7 @@
     renderCodeCopy();
     renderServerPanel();
     renderUpdates();
+    if (currentPage === 'devices') syncPairing(repaintOnly);
 
     var pill = $('conn-pill');
     var label = phaseLabel(state);
@@ -642,9 +643,9 @@
   function openModal(options) {
     var modal = $('modal');
     if (!modal) return Promise.resolve(false);
-    bind($('modal-title'), options.title || 'confirm');
+    bind($('modal-title'), options.title || 'confirm', options.subject);
     var body = $('modal-body');
-    bind(body, options.body);
+    bind(body, options.body, options.subject);
     var confirmBtn = $('modal-confirm');
     if (confirmBtn) {
       bind(confirmBtn, options.confirmLabel || 'confirm');
@@ -796,7 +797,8 @@
   /* ------------------------------------------------------------- page nav */
 
   function showPage(name) {
-    if (name !== 'overview' && name !== 'settings' && name !== 'logs') return;
+    if (!['overview', 'devices', 'settings', 'logs'].includes(name)) return;
+    if (currentPage === 'devices' && name !== 'devices') resetPairing();
     currentPage = name;
     var tabs = document.querySelectorAll('.tab');
     for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle('is-active', tabs[i].dataset.page === name);
@@ -804,6 +806,7 @@
     for (var p = 0; p < pages.length; p++) pages[p].classList.toggle('is-active', pages[p].id === 'page-' + name);
     if (name === 'settings' && !settingsDirty && !configLoaded) void loadConfigForm(false);
     if (name === 'logs') void refreshLogs();
+    if (name === 'devices') syncPairing();
   }
 
   function onFieldInput() {
@@ -1101,6 +1104,220 @@
     await loadConfigForm(true);
   }
 
+  /* ---------------------------------------------- desktop device pairing */
+  // Only keep the invitation in this view. The list endpoint never returns
+  // an old secret, even for a pending device.
+  var pairing = null;
+  var invitation = null;
+  var inviteTimer;
+
+  function hideInvitation() {
+    invitation = null;
+    clearTimeout(inviteTimer);
+    $('pair-invite').hidden = true;
+    $('pair-qr').removeAttribute('src');
+    setText('pair-expiry', '');
+  }
+
+  function resetPairing() {
+    pairing = null;
+    hideInvitation();
+    $('pair-devices').replaceChildren();
+    setInputValue('pair-web', '');
+    setInputValue('pair-name', '');
+    setInputValue('pair-mode', 'plan');
+    setInlineStatus('pair-status', '');
+  }
+
+  function webAddress(value) {
+    try {
+      var url = new URL(value);
+      var local = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+      if (url.username || url.password || /[?#]/.test(url.href) ||
+          (url.protocol !== 'https:' && !(url.protocol === 'http:' && local))) return '';
+      return url.href;
+    } catch (_) { return ''; }
+  }
+
+  function syncPairing(repaintOnly) {
+    var status = latestState?.status;
+    var hub = webAddress((status?.hub || '').replace(/^ws/, 'http'));
+    var disabled = !agentConnected() || latestState.paused || !status?.connected ? 'pairOffline'
+      : !status.encrypted ? 'pairEncryption' : typeof api?.manageDevices !== 'function' ? 'pairUpgrade' : '';
+    var scope = JSON.stringify([status?.hub, status?.room, status?.id]);
+    if (pairing && (scope !== pairing.scope || disabled)) resetPairing();
+    var defaultWeb = hub ? new URL(hub).origin + '/' : '';
+    $('pair-web').placeholder = defaultWeb;
+    $('pair-enable').hidden = disabled !== 'pairEncryption' || !api?.manageDevices;
+    setText('pair-server', !status?.configured && !status?.connected ? ''
+      : t('serverSummary', serverAddress(status.hub), status.room));
+    if (disabled) {
+      $('pair-fields').disabled = $('pair-refresh').disabled = true;
+      setInlineStatus('pair-status', disabled, 'warn');
+      return;
+    }
+    if (!pairing) {
+      pairing = { scope, defaultWeb, devices: [], busy: false };
+      void deviceAction({ action: 'list' });
+    } else if (repaintOnly) {
+      renderDevices();
+    }
+  }
+
+  function deviceTime(ms) {
+    return new Date(ms).toLocaleString(document.documentElement.lang, { dateStyle: 'short', timeStyle: 'short' });
+  }
+
+  function renderDevices() {
+    var list = $('pair-devices');
+    list.replaceChildren();
+    if (!pairing) return;
+    if (invitation) {
+      var pending = pairing.devices.find(d => d.id === invitation.id && !d.pairedAt);
+      if (!pending || invitation.expiresAt <= Date.now()) hideInvitation();
+      else setText('pair-expiry', t('pairExpiry', invitation.web, deviceTime(invitation.expiresAt)));
+    }
+    if (!pairing.devices.length) list.textContent = t('pairEmpty');
+    pairing.devices.forEach(function (device) {
+      var row = document.createElement('div');
+      row.className = 'pair-row';
+      var label = document.createElement('div');
+      var title = document.createElement('strong');
+      var name = (device.name || t('pairUnnamed')) + ' · ' + device.id.slice(0, 6);
+      title.textContent = name;
+      var detail = document.createElement('small');
+      detail.textContent = device.pairedAt
+        ? t('pairReady', t(device.online ? 'connected' : 'offline'), deviceTime(device.pairedAt))
+        : t('pairPending', deviceTime(device.expiresAt));
+      label.append(title, detail);
+      var mode = $('pair-mode').cloneNode(true);
+      mode.removeAttribute('id');
+      mode.setAttribute('aria-label', name + ' · ' + t('pairMode'));
+      mode.value = device.mode;
+      mode.addEventListener('change', function () {
+        var selected = mode.value;
+        mode.value = device.mode;
+        if (selected !== device.mode) void deviceAction({ action: 'update', id: device.id, mode: selected });
+      });
+      var revoke = document.createElement('button');
+      revoke.type = 'button';
+      revoke.className = 'btn btn--danger';
+      revoke.textContent = t('pairRevoke');
+      revoke.addEventListener('click', function () {
+        void deviceAction({ action: 'revoke', id: device.id }, name);
+      });
+      row.append(label, mode, revoke);
+      list.appendChild(row);
+    });
+  }
+
+  function showInvitation(reply, web) {
+    var match = typeof reply.url === 'string' && /^([^#]+)#connect\/([\w-]{22})\.[\w-]{43}(?:\/[\w%!.~*'()-]+)?$/.exec(reply.url);
+    if (!match || match[1] !== web || !/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(reply.qr) ||
+        !Number.isSafeInteger(reply.expiresAt) || reply.expiresAt <= Date.now() ||
+        !pairing.devices.some(d => d.id === match[2] && !d.pairedAt) || document.visibilityState === 'hidden') return false;
+    hideInvitation();
+    invitation = { id: match[2], url: reply.url, web, expiresAt: reply.expiresAt };
+    $('pair-qr').src = reply.qr;
+    $('pair-invite').hidden = false;
+    inviteTimer = setTimeout(function () {
+      hideInvitation();
+      setInlineStatus('pair-status', 'pairExpired', 'warn');
+      void deviceAction({ action: 'list' }, '', true);
+    }, Math.min(600000, reply.expiresAt - Date.now()));
+    return true;
+  }
+
+  async function deviceAction(request, name, background) {
+    var state = pairing;
+    if (!state || (state.busy && (!state.polling || background))) return;
+    var creating = request.action === 'create';
+    var revoking = request.action === 'revoke';
+    var web = request.webUrl || state.defaultWeb;
+    // A user action always takes priority over a background list refresh.
+    state.busy = request;
+    state.polling = background;
+    if (!background) {
+      $('pair-fields').disabled = $('pair-refresh').disabled = true;
+      $('pair-devices').inert = true;
+    }
+    try {
+      if (creating && (!web || !state.defaultWeb)) {
+        setInlineStatus('pair-status', 'pairInvalid', 'bad');
+        return;
+      }
+      if (creating && web !== state.defaultWeb && !await openModal({
+        title: 'pairTrusted', body: 'pairTrustHint', subject: web, danger: true,
+      })) return;
+      if (pairing !== state) return;
+      if (revoking && !await openModal({
+        title: 'pairRemove', body: 'pairRemoveHint', subject: name, confirmLabel: 'pairRevoke', danger: true,
+      })) return;
+      if (request.mode && request.mode !== 'plan' && !await openModal({
+        title: request.mode === 'bypass' ? 'confirmBypass' : 'confirmEdit',
+        body: request.mode === 'bypass' ? 'bypassWarning' : 'editWarning', danger: true,
+      })) return;
+      if (pairing !== state) return;
+      if (creating) hideInvitation();
+      if (!background) setInlineStatus('pair-status', 'pairWait');
+      var result = await agentRequest('manageDevices', request);
+      if (pairing !== state || state.busy !== request) return;
+      if (!result?.ok || !Array.isArray(result.devices)) {
+        setInlineStatus('pair-status', result?.error?.kind === 'unsupported' ? 'pairUpgrade' : 'pairFailure', 'bad');
+        return;
+      }
+      var changed = JSON.stringify(state.devices) !== JSON.stringify(result.devices);
+      state.devices = result.devices;
+      if (creating) {
+        if (showInvitation(result, web)) {
+          setInputValue('pair-name', '');
+          setInputValue('pair-mode', 'plan');
+          setInlineStatus('pair-status', '');
+        } else setInlineStatus('pair-status', 'pairFailure', 'bad');
+      } else if (!background) {
+        setInlineStatus('pair-status', revoking ? 'pairRevoked' : request.action === 'update' ? 'pairSuccess' : '', 'ok');
+      }
+      if (!background || changed) renderDevices();
+    } finally {
+      if (state.busy === request) state.busy = false;
+      if (!background && pairing === state) {
+        $('pair-fields').disabled = $('pair-refresh').disabled = false;
+        $('pair-devices').inert = false;
+      }
+    }
+  }
+
+  function createInvitation() {
+    var address = inputValue('pair-web').trim();
+    var webUrl = address && webAddress(address);
+    if (address && !webUrl) return setInlineStatus('pair-status', 'pairInvalid', 'bad');
+    void deviceAction({
+      action: 'create', name: inputValue('pair-name').trim(), mode: inputValue('pair-mode'), webUrl,
+    });
+  }
+
+  async function enablePairingEncryption() {
+    var status = latestState?.status;
+    if (!status?.connected || status.encrypted || $('pair-enable').disabled) return;
+    if (!await openModal({ title: 'pairEnable', body: 'pairEnableHint', confirmLabel: 'pairEnable' })) return;
+    $('pair-enable').disabled = true;
+    try {
+      var result = await agentRequest('manageDevices', {
+        action: 'enableEncryption', hub: status.hub, room: status.room,
+      });
+      if (!result?.ok) showToast('pairFailure', 'bad');
+      else { configLoaded = false; await refreshState(); }
+    } finally {
+      $('pair-enable').disabled = false;
+    }
+  }
+
+  async function copyInvitation() {
+    if (!invitation || invitation.expiresAt <= Date.now()) return hideInvitation();
+    var result = await agentRequest('copyText', invitation.url);
+    showToast(result?.ok ? 'pairCopied' : 'clipboardFailed', result?.ok ? 'ok' : 'bad');
+  }
+
   // Updates belong to the local agent. They are independent of the Hub
   // connection and the settings form, including any unsaved server edits.
   var updateLabels = {
@@ -1201,6 +1418,12 @@
     if (goLogs) goLogs.addEventListener('click', function () {
       showPage('logs');
     });
+
+    $('pair-create')?.addEventListener('click', createInvitation);
+    $('pair-enable')?.addEventListener('click', enablePairingEncryption);
+    $('pair-copy')?.addEventListener('click', copyInvitation);
+    $('pair-hide')?.addEventListener('click', hideInvitation);
+    $('pair-refresh')?.addEventListener('click', function () { void deviceAction({ action: 'list' }); });
 
     var form = $('settings-form');
     if (form) form.addEventListener('submit', onSave);
@@ -1341,6 +1564,7 @@
     });
 
     document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'hidden' && invitation) hideInvitation();
       if (document.visibilityState === 'visible') {
         void refreshState();
         void pollMetrics();
@@ -1391,7 +1615,7 @@
     repaintLanguage();
 
     var initialPage = (window.location.hash || '').replace(/^#\/?/, '');
-    if (initialPage === 'settings' || initialPage === 'logs' || initialPage === 'overview') showPage(initialPage);
+    showPage(initialPage);
 
     if (!api) return;
 
@@ -1411,6 +1635,7 @@
     }, 2000));
     timers.push(setInterval(function () {
       void refreshLogs();
+      if (invitation && document.visibilityState === 'visible') void deviceAction({ action: 'list' }, '', true);
     }, 5000));
   }
 

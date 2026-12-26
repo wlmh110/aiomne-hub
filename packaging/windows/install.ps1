@@ -136,7 +136,7 @@ if (!$UseSavedConfig) {
     $stored['e2e'] = $E2e
     $secretFile = Join-Path $configDir 'e2e-secret.txt'
     [System.IO.File]::WriteAllText($secretFile, $E2e + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
-    Write-Step "E2E secret saved to $secretFile. Keep it private and enter it in the Web UI login."
+    Write-Step "E2E secret saved to $secretFile. Keep it private. Use Device pairing in the desktop app for Web UI access."
     [System.IO.File]::WriteAllText($configPath, (($stored | ConvertTo-Json -Depth 5) + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
     Write-Step "config written to $configPath (hub/room/token/mode; the desktop UI edits this file)"
 }

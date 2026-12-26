@@ -19,7 +19,7 @@ const preferencePath = path.join(agentDir, 'language.txt');
 async function start(platform, {
   args = [], login = false, packaged = false, lock = true, failTray = false,
   locale = 'en-US', files = new Map(), readOnly = false,
-  clipboard = {}, getConnectionCode, updateClient, getStatus, connected = true,
+  clipboard = {}, getConnectionCode, updateClient, manageDevices, getStatus, connected = true,
 } = {}) {
   const windows = [], trays = [], handlers = {}, sent = [];
   let tick;
@@ -57,7 +57,7 @@ async function start(platform, {
       this.focuses = 0;
       windows.push(this);
     }
-    async loadFile() {}
+    async loadFile(file) { this.webContents.mainFrame = { url: pathToFileURL(file).href }; }
     show() { this.visible = true; }
     hide() { this.visible = false; }
     focus() { this.focuses++; }
@@ -67,7 +67,12 @@ async function start(platform, {
   const imports = {
     electron: {
       app, Tray, BrowserWindow, shell: {}, clipboard,
-      ipcMain: { handle: (name, callback) => { handlers[name] = callback; } },
+      ipcMain: { handle: (name, callback) => {
+        handlers[name] = (event, ...args) => {
+          const sender = windows.at(-1)?.webContents;
+          return callback(event ?? { sender, senderFrame: sender?.mainFrame }, ...args);
+        };
+      } },
       Menu: { setApplicationMenu: noop, buildFromTemplate: items => items },
       nativeImage: { createFromPath: file => ({
         file, setTemplateImage(on) { this.template = on; }, isEmpty: () => false,
@@ -79,6 +84,7 @@ async function start(platform, {
         async getStatus() { return getStatus ? getStatus() : { name: 'test', connected }; }
         getConnectionCode = getConnectionCode;
         updateClient = updateClient;
+        manageDevices = manageDevices;
         async readToken() { return { port: 1 }; }
       },
       LocalAgentError: Error, phaseFromError: () => 'offline', toApiError: e => ({ message: e.message }),
@@ -254,6 +260,209 @@ test('connection export uses an authenticated loopback POST and redacts error re
   await assert.rejects(client.getConnectionCode(), err => err.status === 409 && !err.message.includes('fixture'));
 });
 
+test('pairing IPC never caches an invitation or exposes private failures', async () => {
+  let connected = true, count = 0;
+  const { handlers, poll } = await start('win32', {
+    getStatus: () => ({ connected, encrypted: true, hub: 'wss://example.org', room: 'main' }),
+    manageDevices: async () => {
+      if (++count > 1) throw Error('private failure');
+      return { devices: [], url: 'private link' };
+    },
+  });
+  const send = handlers['aiomne:manageDevices'];
+  assert.equal((await send(null, { action: 'create' })).url, 'private link');
+  const error = await send(null, { action: 'list' });
+  assert.equal(error.ok, false);
+  assert.doesNotMatch(JSON.stringify([error, handlers['aiomne:getState'](), handlers['aiomne:getLogs']()]), /private/);
+  connected = false;
+  await poll();
+  assert.equal((await send(null, { action: 'list' })).error.kind, 'offline');
+  assert.equal(count, 2);
+});
+
+test('only the desktop main frame can bootstrap pairing on the current unencrypted connection', async () => {
+  const endpoint = { hub: 'wss://example.org', room: 'main' };
+  const requests = [];
+  let encrypted = false;
+  const { handlers, windows, poll } = await start('win32', {
+    getStatus: () => ({ connected: true, encrypted, ...endpoint }),
+    manageDevices: async request => { requests.push(request); return { devices: [], url: 'not for bootstrap' }; },
+  });
+  const send = handlers['aiomne:manageDevices'];
+  const setup = { action: 'enableEncryption', ...endpoint };
+  const sender = windows[0].webContents, senderFrame = sender.mainFrame;
+  for (const event of [{ sender, senderFrame: { ...senderFrame } }, { sender: {}, senderFrame }, { sender }])
+    assert.throws(() => send(event, setup), /Unauthorized desktop frame/);
+  const url = senderFrame.url;
+  senderFrame.url = 'https://example.org/';
+  assert.throws(() => handlers['aiomne:getConfig'](), /Unauthorized desktop frame/);
+  senderFrame.url = url + '#pairing';
+  for (const request of [{ ...setup, room: 'other' }, { action: 'create' }, { action: 'list' }])
+    assert.equal((await send(null, request)).ok, false);
+  const reply = await send(null, setup);
+  assert.equal(reply.ok, true);
+  assert.equal(reply.url, undefined);
+  encrypted = true;
+  await poll();
+  assert.equal((await send(null, setup)).ok, false);
+  assert.deepEqual(requests, [setup]);
+});
+
+test('device actions use authenticated local POSTs, with no arbitrary fields or credential export', async t => {
+  const { AgentClient } = await import(pathToFileURL(path.join(dist, 'agentClient.js')).href);
+  const received = [], id = 'd'.repeat(22);
+  const server = http.createServer(async (req, res) => {
+    assert.equal(req.url, '/devices');
+    assert.equal(req.headers['x-aiomne-token'], 'mock');
+    assert.equal(req.headers.origin, undefined);
+    assert.equal(req.method, 'POST');
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    received.push(JSON.parse(body));
+    const result = { devices: [{ id, name: 'test', grant: 'private' }], token: 'private', url: 'invite', qr: 'png' };
+    if (received.length > 5) return res.writeHead(403).end(JSON.stringify({ error: 'private' }));
+    res.end(JSON.stringify({ ok: true, ...result }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const client = new AgentClient();
+  client.readToken = async () => ({ port: server.address().port, token: 'mock' });
+  const good = [
+    { action: 'enableEncryption', hub: 'wss://example.org', room: 'main' },
+    { action: 'list' }, { action: 'create', name: 'test', mode: 'plan', webUrl: '' },
+    { action: 'update', id, mode: 'edit' }, { action: 'revoke', id },
+  ];
+  for (const request of good) {
+    const reply = await client.manageDevices(request);
+    assert.doesNotMatch(JSON.stringify(reply), /private/);
+    assert.equal(reply.url, request.action === 'create' ? 'invite' : undefined);
+  }
+  for (const bad of [{ action: 'list', id }, { action: 'update', id, mode: 'other' },
+    { action: 'create', name: 'test', mode: 'plan', expiresAt: 1 }, { action: 'revoke', id: 'bad' }]) {
+    await assert.rejects(client.manageDevices(bad));
+  }
+  assert.deepEqual(received, good);
+  await assert.rejects(client.manageDevices(good[0]), e => e.status === 403 && !e.message.includes('private'));
+});
+
+test('desktop pairing shows an invitation only while pending, with confirmed changes and revocation', async () => {
+  const renderer = fs.readFileSync(path.join(dist, 'renderer/renderer.js'), 'utf8');
+  const html = fs.readFileSync(path.join(dist, 'renderer/index.html'), 'utf8');
+  const tauri = fs.readFileSync(path.join(dist, '../../desktop-tauri/renderer/index.html'), 'utf8');
+  const ids = text => [...text.matchAll(/id="(pair-[\w-]+)"/g)].map(match => match[1]);
+  assert.deepEqual(ids(html), ids(tauri));
+  const fields = {}, requests = [];
+  function element() {
+    return {
+      value: '', dataset: {}, children: [], classList: { toggle: noop }, setAttribute: noop,
+      addEventListener(name, callback) { this[name] = callback; },
+      removeAttribute(k) { delete this[k]; }, cloneNode: element,
+      replaceChildren() { this.children = []; }, appendChild(node) { this.children.push(node); },
+      append(...nodes) { this.children.push(...nodes); },
+    };
+  }
+  for (const id of [...ids(html), 'modal', 'modal-title', 'modal-body', 'modal-confirm', 'toast']) fields[id] = element();
+  fields['pair-mode'].value = 'plan';
+  const document = {
+    documentElement: { lang: 'zh-CN' }, readyState: 'loading', visibilityState: 'visible',
+    createElement: element, getElementById: id => fields[id], querySelector: noop, querySelectorAll: () => [],
+    addEventListener(k, fn) { this[k] = fn; },
+  };
+  const id = 'a'.repeat(22), url = 'https://demo.example/#connect/' + id + '.' + 'b'.repeat(43);
+  const expiresAt = Date.now() + 600000;
+  const device = { id, name: '<tablet>', mode: 'plan', expiresAt };
+  let devices = [], clipboard = '', expire;
+  const window = {
+    addEventListener: noop, aiomne: {
+      async manageDevices(body) {
+        requests.push(structuredClone(body));
+        if (body.action === 'create') {
+          devices = [{ ...device }];
+          return { ok: true, devices, qr: 'data:image/png;base64,YQ==', url, expiresAt };
+        }
+        if (body.action === 'update') devices = [{ ...devices[0], mode: body.mode }];
+        if (body.action === 'revoke') devices = [];
+        return { ok: true, devices };
+      },
+      async copyText(value) { clipboard = value; return { ok: true }; },
+    },
+  };
+  const context = vm.createContext({
+    window, document, URL, navigator: { language: 'zh-CN' },
+    setTimeout(fn, ms) { if (ms > 10000) expire = fn; }, clearTimeout: noop,
+  });
+  vm.runInContext(fs.readFileSync(path.join(dist, 'renderer/i18n.js'), 'utf8'), context);
+  vm.runInContext(renderer.replace('window.aiomneGoPage =',
+    'window.inspect = { applyState, wireEvents, closeModal }; window.aiomneGoPage ='), context);
+  const paint = (encrypted, hub = 'wss://demo.example/hub') => window.inspect.applyState({
+    phase: 'connected', status: { connected: true, encrypted, hub, room: 'r' },
+  }, true);
+  const tick = () => new Promise(setImmediate);
+  window.inspect.wireEvents();
+  paint(false);
+  window.aiomneGoPage('devices');
+  assert.match(fields['pair-status'].textContent, /端到端加密/);
+  assert.equal(fields['pair-enable'].hidden, false);
+  fields['pair-enable'].click();
+  assert.match(fields['modal-body'].textContent, /相同密钥/);
+  window.inspect.closeModal(false);
+  await tick();
+  assert.equal(requests.length, 0);
+  paint(true);
+  assert.equal(fields['pair-enable'].hidden, true);
+  await tick();
+  assert.equal(fields['pair-web'].placeholder, 'https://demo.example/');
+  fields['pair-web'].value = 'https://name:password@example.org/';
+  fields['pair-create'].click();
+  assert.deepEqual(requests, [{ action: 'list' }]);
+  fields['pair-web'].value = 'https://other.example/app/';
+  fields['pair-create'].click();
+  assert.match(fields['modal-body'].textContent, /other\.example/);
+  window.inspect.closeModal(false);
+  await tick();
+  assert.equal(requests.length, 1);
+  fields['pair-web'].value = '';
+  fields['pair-create'].click();
+  await tick();
+  assert.equal(requests.at(-1).mode, 'plan');
+  assert.equal(fields['pair-invite'].hidden, false);
+  assert.equal(clipboard, '');
+  await fields['pair-copy'].click();
+  assert.equal(clipboard, url);
+  devices = [{ ...device, pairedAt: Date.now(), online: true }];
+  fields['pair-refresh'].click();
+  await tick();
+  assert.equal(fields['pair-invite'].hidden, true);
+  assert.equal(fields['pair-qr'].src, undefined);
+  const row = () => fields['pair-devices'].children[0].children;
+  const mode = row()[1];
+  mode.value = 'edit';
+  mode.change();
+  assert.match(fields['modal-body'].textContent, /AI 会话/);
+  window.inspect.closeModal(true);
+  await tick();
+  assert.deepEqual(requests.at(-1), { action: 'update', id, mode: 'edit' });
+  row()[2].click();
+  assert.match(fields['modal-title'].textContent, /<tablet>/);
+  window.inspect.closeModal(false);
+  await tick();
+  assert.equal(requests.at(-1).action, 'update');
+  row()[2].click();
+  window.inspect.closeModal(true);
+  await tick();
+  assert.deepEqual(requests.at(-1), { action: 'revoke', id });
+  fields['pair-create'].click();
+  await tick();
+  expire();
+  await tick();
+  assert.equal(fields['pair-invite'].hidden, true);
+  fields['pair-create'].click();
+  await tick();
+  paint(true, 'wss://new.example');
+  assert.equal(fields['pair-invite'].hidden, true);
+  assert.equal(fields['pair-qr'].src, undefined);
+});
+
 test('the local update API validates requests, responses and the running version separately', async t => {
   const { AgentClient } = await import(pathToFileURL(path.join(dist, 'agentClient.js')).href);
   let updates = { enabled: true, state: 'ready', version: '1.2.0', checkedAt: Date.now() };
@@ -359,7 +568,7 @@ test('Tauri only requests the local desktop envelope and update endpoints', asyn
   const seen = [];
   const window = { __TAURI__: { core: { async invoke(name, args) {
     if (name === 'agent_get') return { ok: true };
-    if (name === 'agent_post' || name === 'desktop_update') seen.push([name, args]);
+    if (name === 'agent_post' || name === 'desktop_update' || name === 'copy_text') seen.push([name, args]);
     if (name === 'desktop_update') return { payload: 'desktop', signature: 'YQ==' };
     return { ok: true, updates: { enabled: false, state: 'checking' } };
   } } } };
@@ -368,10 +577,14 @@ test('Tauri only requests the local desktop envelope and update endpoints', asyn
   assert.equal((await window.aiomne.desktopUpdate()).payload, 'desktop');
   await window.aiomne.updateClient({ enabled: false });
   await window.aiomne.updateClient({ check: true });
+  await window.aiomne.manageDevices({ action: 'list' });
+  await window.aiomne.copyText('invitation');
   assert.deepEqual(structuredClone(seen), [
     ['desktop_update', undefined],
     ['agent_post', { path: '/updates', body: { enabled: false } }],
     ['agent_post', { path: '/updates', body: { check: true } }],
+    ['agent_post', { path: '/devices', body: { action: 'list' } }],
+    ['copy_text', { text: 'invitation' }],
   ]);
 });
 
@@ -689,6 +902,7 @@ test('explicit language survives restart, can return to system, and never edits 
   assert.deepEqual([...files], [[preferencePath, 'en\n']]);
   const next = await start('darwin', { args: ['--tray'], locale: 'zh-CN', files });
   assert.equal(next.trays[0].menu[0].label, 'Open AIOmne');
+  next.trays[0].menu[0].click();
   next.app.locale = 'zh-Hant';
   await next.poll();
   assert.equal(next.handlers['aiomne:getLanguage']().locale, 'en');
@@ -716,6 +930,7 @@ test('sandbox preload exposes only language methods and relays the browser event
   assert.deepEqual(await api.getLanguage(), ['aiomne:getLanguage']);
   assert.deepEqual(await api.desktopUpdate(), ['aiomne:desktopUpdate']);
   assert.deepEqual(await api.updateClient({ check: true }), ['aiomne:updateClient', { check: true }]);
+  assert.deepEqual(await api.manageDevices({ action: 'list' }), ['aiomne:manageDevices', { action: 'list' }]);
   assert.deepEqual(await api.setLanguage('zh-TW'), ['aiomne:setLanguage', 'zh-TW']);
   callbacks['aiomne:languageChanged']();
   assert.deepEqual(events, ['languagechange']);

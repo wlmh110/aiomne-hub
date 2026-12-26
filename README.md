@@ -14,11 +14,11 @@ WebUI  ←→  Hub  ←→  本机 Agent  ←→  Codex / Claude / DSH
                  本机桌面管理界面
 ```
 
-Agent 主动连接 Hub，读取本机的会话和运行状态。发送、排队、审批等操作由设备按本地权限处理。Hub 转发请求和事件，端到端加密密钥由网页和设备持有。
+Agent 主动连接 Hub，读取本机的会话和运行状态。发送、排队、审批等操作由设备按本地权限处理。Hub 转发请求和事件。房间端到端密钥仅由可信的本机客户端持有。
 
-在 WebUI 中可以为自己的浏览器生成一次性配对链接，也可以限时分享单个会话。部署时需给 Hub 配置可写的持久化数据目录。详见[配对、分享与撤销](docs/SHARING.md)。
+浏览器从本机客户端「设备配对」领取一次性邀请，10 分钟内只能使用一次。配对后使用独立密钥，可从电脑调整权限或单独撤销。WebUI 可限时分享一个会话，默认只读 20 分钟。Hub 需要可写的持久化数据目录。详见[配对与撤销](docs/SHARING.md)和[安全检查及升级清单](docs/SECURITY-REVIEW.md)。
 
-连接成功后，桌面版默认收起输入框。在「设置 → 当前服务器」可直接复制连接码。要修改配置或切换服务器，在概览或设置中点击 **管理服务器**。Mac 菜单栏中的 **管理服务器** 也支持复制连接码和切换服务器。连接码可重复使用，请只在自己的可信设备上粘贴。界面语言默认跟随系统，也可单独选择简体中文、繁體中文或 English。
+连接成功后，桌面版默认收起输入框。在「设置 → 当前服务器」可直接复制连接码。要修改配置或切换服务器，在概览或设置中点击 **管理服务器**。Mac 菜单栏中的 **管理服务器** 也支持复制连接码和切换服务器。连接码含长期凭据，仅用于可信的桌面客户端。界面语言默认跟随系统，也可单独选择简体中文、繁體中文或 English。
 
 ## 客户端首次启动
 
@@ -42,7 +42,7 @@ Mac 用户可从菜单栏圆环打开 **本机概览**，或双击 [Overview.com
 
 ## 快速开始
 
-需要 Node.js 22 或更高版本。在仓库根目录安装依赖并构建。
+需要 Node.js 22.13 或更高版本。在仓库根目录安装依赖并构建。
 
 ```sh
 npm ci
@@ -84,7 +84,7 @@ For AI-assisted deployment, start with [AIreadme.md](./AIreadme.md).
 
 This repository contains the Hub, the outbound agent on each managed machine, the Electron and Tauri desktop control panels, and their packaging tools. The [Web UI](https://github.com/wlmh110/aiomne-webui) is built and published independently. Keep the protocol and SDK in sync across both repositories.
 
-Use Node.js 22 or later and run `npm ci` followed by `npm run build`. Run the Hub and agent in separate terminals as shown above, using the same room token. The end-to-end key is shared between the agent and Web UI. The Hub can optionally serve the external Web UI build through `--static`.
+Use Node.js 22.13 or later and run `npm ci` followed by `npm run build`. Run the Hub and agent in separate terminals as shown above, using the same room token. Only trusted native clients share the room E2E key. Use Device pairing in the desktop app to generate a one-time invitation. Each browser has an independent, revocable identity. Persist the Hub data directory separately from web assets. The Hub can optionally serve the external Web UI build through `--static`.
 
 Client updates are on by default. Use Windows Settings or the Mac Software Updates menu to turn them off or check manually. Verified releases take effect at the next agent start. See [client updates](docs/CLIENT-UPDATES.md).
 

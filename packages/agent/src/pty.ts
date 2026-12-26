@@ -337,6 +337,7 @@ class PipedBackend implements PtyBackend {
 
 interface PtyEntry {
   id: string;
+  owner?: string;
   shell: string;
   cwd: string;
   /** Last known pid (Windows ConPTY fills it in a moment after create). */
@@ -390,7 +391,7 @@ export class PtyManager {
     return { kind: 'pipe', name: 'piped-shell', resizeSupported: false, nativeError: this.nativeError };
   }
 
-  create(options: PtyCreateOptions = {}): PtyInfo {
+  create(options: PtyCreateOptions = {}, owner?: string): PtyInfo {
     const shell = resolveShell(options.shell);
     const cwd = options.cwd ? expandPath(options.cwd) : os.homedir();
     const cols = dimension(options.cols, DEFAULT_COLS, 'cols');
@@ -421,6 +422,7 @@ export class PtyManager {
 
     entry = {
       id: randomUUID(),
+      owner,
       shell: shell.file,
       cwd,
       pid: backend.pid(),
@@ -488,6 +490,10 @@ export class PtyManager {
   get(id: string): PtyInfo | null {
     const entry = this.entries.get(id);
     return entry ? this.info(entry) : null;
+  }
+
+  ownedBy(id: string, deviceId: string): boolean {
+    return !!deviceId && this.entries.get(id)?.owner === deviceId;
   }
 
   list(): PtyInfo[] {

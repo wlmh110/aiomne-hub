@@ -8,13 +8,15 @@ import { toFleetError } from './errors.js';
 
 let key: CryptoKey | null = null;
 
+export async function prepareE2e(secret?: string): Promise<() => void> {
+  const next = secret ? await deriveE2eKey(secret) : null;
+  return () => { key = next; };
+}
+
 export async function initE2e(secret?: string): Promise<boolean> {
-  if (!secret) {
-    key = null;
-    return false;
-  }
-  key = await deriveE2eKey(secret);
-  return true;
+  const install = await prepareE2e(secret);
+  install();
+  return key !== null;
 }
 
 export function e2eEnabled(): boolean {

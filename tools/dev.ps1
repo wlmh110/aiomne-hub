@@ -37,7 +37,7 @@ function Get-AiomneDevToken {
     }
     $value = [IO.File]::ReadAllText($file).Trim()
     if (-not $value) { throw "Empty development token file: $file. Set AIOMNE_TOKEN or restore the file." }
-    Write-Host "Development token file for Web UI login: $file (keep private)"
+    Write-Host "Private Hub token file: $file. Use Device pairing in the desktop app for Web UI access."
     return $value
 }
 

@@ -1,4 +1,4 @@
-import type { StoredConfig } from './config.js';
+import { isHubAddress, type StoredConfig } from './config.js';
 
 type Connection = Pick<StoredConfig, 'hub' | 'room' | 'token' | 'e2e'>;
 
@@ -7,7 +7,7 @@ export function buildConnectionCode({ hub, room, token, e2e }: Connection): stri
   try {
     // A Hub URL must identify just the server and optional reverse-proxy path.
     // Don't merge arbitrary query parameters with the exported credentials.
-    if (!/^(?:https?|wss?):\/\/[^/?#\\\s]+/i.test(hub) || /[?#\\\s]/.test(hub) ||
+    if (!isHubAddress(hub) ||
         !room.trim() || !token.trim() || /^\*+$/.test(token)) throw new Error();
     const url = new URL(hub);
     if (url.username || url.password || !url.hostname) throw new Error();

@@ -2,7 +2,7 @@
 
 `aiomne-hub` 包含 Hub、每台设备上的 Agent、Electron / Tauri 桌面端和安装脚本。
 WebUI 在独立仓库 [aiomne-webui](https://github.com/wlmh110/aiomne-webui)。
-用源码运行时，请安装 Node.js 22 或更高版本，并在各自的仓库根目录执行 `npm ci`。
+用源码运行时，请安装 Node.js 22.13 或更高版本，并在各自的仓库根目录执行 `npm ci`。
 下文命令默认在 `aiomne-hub` 根目录执行。
 
 ## 本机试用
@@ -15,7 +15,7 @@ powershell -File tools\dev.ps1 status
 ```
 
 使用 `AIOMNE_TOKEN` 指定开发令牌。未指定时会为当前用户按端口生成并复用开发令牌，保存至 `%LOCALAPPDATA%\AIOmne\dev\<port>\token.txt`。
-另开终端在 `aiomne-webui` 根目录启动 WebUI，连接 `ws://127.0.0.1:8787`，房间为 `main`。
+另开终端在 `aiomne-webui` 根目录启动 WebUI。在桌面客户端的「设备配对」中填写 `http://127.0.0.1:5181/` 后生成邀请，浏览器打开一次性链接。
 若已安装 Agent，先确认它连接的 Hub 和房间，避免同一设备重复启动。
 试用完毕后执行 `powershell -File tools\dev.ps1 down`，停止脚本启动的本地服务。
 
@@ -37,13 +37,16 @@ Hub 按 `--token`、`AIOMNE_TOKEN`、数据目录中的 `token.txt` 依次查找
 
 ### Docker
 
-镜像只提供 Hub。在启动容器的终端中预先设置并导出 `AIOMNE_TOKEN`，
-确保重建容器后 Agent 和 WebUI 仍可使用同一令牌连接。
+镜像只提供 Hub。在启动容器的终端中预先设置并导出 `AIOMNE_TOKEN`。
+保留 `token.txt` 和 `links-v1.json`，让已配对的浏览器在重建容器后仍能连接。只允许一个 Hub 写入，数据目录与静态文件必须分离。
 
 ```bash
 docker build -f packaging/docker/Dockerfile -t aiomne-hub .
-docker run -d --name aiomne-hub -p 127.0.0.1:8787:8787 -e AIOMNE_TOKEN aiomne-hub
+docker run -d --name aiomne-hub -p 127.0.0.1:8787:8787 -e AIOMNE_TOKEN \
+  --mount type=volume,src=aiomne-hub-data,dst=/app/data aiomne-hub
 ```
+
+数据卷 `aiomne-hub-data` 保存授权记录，更新容器时复用该卷。旧容器若没有挂载数据目录，先停止写入并备份原来的数据，迁移到卷后再切换。镜像以 `node` 用户运行，旧卷和自定义挂载目录需要为它提供读写权限，目录建议 `0700`，文件建议 `0600`。每个部署使用独立的数据卷，只运行一个写入实例。
 
 ### 可选的 WebUI 托管
 
@@ -64,8 +67,8 @@ npm run start:server -- --host 127.0.0.1 --static ../aiomne-webui/apps/web/dist
 无需提前填写服务器信息。运行 `npm run start:agent`，再打开桌面端，在「设置连接」中粘贴连接码。Mac 也可按 [菜单栏说明](../packaging/macos/README.md) 启动。首次启动仅提供有本地令牌保护的回环接口，配对后自动连接，重启会沿用设置。
 
 如需手动指定服务器，Agent 主动连接 Hub，设备无需开放入站端口。先设置与 Hub 一致的
-`AIOMNE_TOKEN`。使用端到端加密时，给 Agent 设置独立的 `AIOMNE_E2E`，
-并在 WebUI 填入相同的 E2E 密钥。该密钥只在 Agent 和 WebUI 使用。
+`AIOMNE_TOKEN`。给同一房间内所有可信 Agent 设置相同的 `AIOMNE_E2E`，也可在第一台电脑的「设备配对」中启用加密。
+浏览器用独立密钥配对，不需要输入房间主凭据。首次升级请阅读[配对说明](SHARING.md)和[安全检查清单](SECURITY-REVIEW.md)。
 在 Hub 所在机器上，可这样手动运行只读 Agent。
 
 ```bash
@@ -122,6 +125,6 @@ Tauri 版本见 [Tauri 桌面端说明](../apps/desktop-tauri/README.md)。
 | 现象 | 检查项 |
 |---|---|
 | Hub 健康检查成功，但首页没有 WebUI | 检查独立 WebUI 服务，或确认 Hub 的静态目录包含构建后的 `index.html`。 |
-| WebUI 登录成功但看不到设备 | 确认 Agent 已启动，Hub 地址、令牌和房间与 WebUI 一致。 |
+| WebUI 登录成功但看不到设备 | 确认本机后台和桌面界面已升级，已连接同一房间、已启用加密并支持设备配对。 |
 | Agent 一直重连 | 检查令牌、TLS 证书和反向代理的 WebSocket 支持。 |
-| 看到设备但无法读取会话 | 核对 Agent 和 WebUI 的 E2E 密钥。 |
+| 看到设备但无法读取会话 | 核对同房间各电脑的端到端密钥。轮换密钥后请重新配对。 |

@@ -7,6 +7,7 @@
 // structured errors. Agent-only modules: metrics.ts, procs.ts, pty.ts,
 // subscriptions.ts, localapi.ts, ops.ts.
 import { WebSocket } from 'ws';
+import { randomBytes } from 'node:crypto';
 import {
   opNeedsWrite,
   type AgentInfo,
@@ -19,9 +20,11 @@ import {
   type ResultFrame,
   type ServerFrame,
 } from '@aiomne/protocol';
+import { isSealed, seal } from '@aiomne/protocol/crypto';
 import { AgentError, toFleetError } from './errors.js';
-import { DEFAULT_HUB, isAgentMode, loadStoredConfig, resolveIdentity, saveStoredConfig } from './config.js';
+import { DEFAULT_HUB, isAgentMode, isHubAddress, loadStoredConfig, resolveIdentity, sameHubAddress, saveStoredConfig, startupAccess } from './config.js';
 import { buildConnectionCode } from './connection-code.js';
+import { DeviceSession, openDeviceRequest, type DeviceResult } from './devices.js';
 import { LogBus } from './logbus.js';
 import { MetricsSampler } from './metrics.js';
 import { startMacMenu } from './tray.js';
@@ -31,7 +34,7 @@ import { SubscriptionManager } from './subscriptions.js';
 import { handleOp } from './ops.js';
 import { aiRegistry } from './ai/index.js';
 import { SessionShares } from './ai/session-share.js';
-import { decodePayload, encodePayload, initE2e, e2eEnabled } from './e2e.js';
+import { decodePayload, encodePayload, initE2e, e2eEnabled, prepareE2e } from './e2e.js';
 import { codexSpeechAvailable } from './ai/transcribe.js';
 import { canConnectCodexDesktop } from './ai/codex-desktop-link.js';
 import { AI_PAGE_ENCODING } from '@aiomne/protocol';
@@ -104,16 +107,20 @@ function parseArgs(argv: string[]): Config {
   // Legacy AIDESKHIV_* / FLEETKIT_* variables keep working.
   const envOr = (name: string): string | undefined =>
     env[`AIOMNE_${name}`] ?? env[`AIDESKHIV_${name}`] ?? env[`FLEETKIT_${name}`];
-  const storedMode = stored.mode ?? 'plan';
+  const envMode = envOr('MODE');
+  const overrides: Pick<Partial<Config>, 'token' | 'mode' | 'e2e'> = {
+    token: envOr('TOKEN') || undefined,
+    e2e: envOr('E2E') || undefined,
+    mode: isAgentMode(envMode) ? envMode : undefined,
+  };
   const cfg: Config = {
     id: identity.id,
     name: envOr('NAME') || stored.name || identity.name,
     hub: envOr('HUB') || stored.hub || DEFAULT_HUB,
-    token: envOr('TOKEN') || stored.token || '',
+    token: '',
     room: envOr('ROOM') || stored.room || 'main',
     tags: stored.tags?.length ? [...stored.tags] : (envOr('TAGS') || '').split(',').map((s) => s.trim()).filter(Boolean),
-    mode: isAgentMode(envOr('MODE')) ? (envOr('MODE') as typeof storedMode) : storedMode,
-    e2e: envOr('E2E') || stored.e2e,
+    mode: 'plan',
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -124,15 +131,15 @@ function parseArgs(argv: string[]): Config {
       return v;
     };
     if (a === '--hub') cfg.hub = value();
-    else if (a === '--token') cfg.token = value();
+    else if (a === '--token') overrides.token = value();
     else if (a === '--room') cfg.room = value();
     else if (a === '--name') cfg.name = value();
     else if (a === '--tags') cfg.tags = value().split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--mode') {
       const m = value();
       if (!isAgentMode(m)) die(`invalid --mode "${m}" (expected plan|edit|bypass)`);
-      cfg.mode = m;
-    } else if (a === '--e2e') cfg.e2e = value();
+      overrides.mode = m;
+    } else if (a === '--e2e') overrides.e2e = value();
     else if (a === '--id') cfg.id = value();
     else if (a === '--help' || a === '-h') {
       console.log(HELP);
@@ -141,10 +148,11 @@ function parseArgs(argv: string[]): Config {
       die(`unknown argument "${a}" (try --help)`);
     }
   }
+  Object.assign(cfg, startupAccess(stored, cfg.hub, overrides));
   if (!cfg.token.trim() || isMaskedToken(cfg.token.trim())) cfg.token = '';
   if (!cfg.token && !cfg.hub.trim()) cfg.hub = DEFAULT_HUB;
   if (!isAgentMode(cfg.mode)) die('mode must be plan|edit|bypass');
-  if (!/^wss?:\/\//i.test(cfg.hub) && !/^https?:\/\//i.test(cfg.hub)) die(`invalid hub URL "${cfg.hub}"`);
+  if (!isHubAddress(cfg.hub)) die('invalid hub URL');
   return cfg;
 }
 
@@ -213,16 +221,22 @@ let backoff = 500;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let shuttingDown = false;
 let localApi: LocalApiHandle | null = null;
+let devices: DeviceSession | undefined;
+const pendingSubs = new Map<string, symbol>();
 
 // Outbound frames go through one queue so async sealing cannot reorder events.
 let outQueue: Promise<void> = Promise.resolve();
 
-function sendToHub(frame: ServerFrame): void {
+function sendToHub(frame: ServerFrame, deviceKey?: CryptoKey, active?: () => boolean): void {
+  const sock = ws;
+  const current = () => sock === ws && hubReady() && (!active || active());
   outQueue = outQueue
     .then(async () => {
-      const out =
-        frame.type === 'event' ? ({ ...frame, data: await encodePayload(frame.data) } as ServerFrame) : frame;
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(out));
+      if (!sock || !current()) return;
+      const out = frame.type !== 'event' ? frame : {
+        ...frame, data: await (deviceKey ? seal(deviceKey, frame.data) : encodePayload(frame.data)),
+      };
+      if (current()) sock.send(JSON.stringify(out));
     })
     .catch((e) => console.error('[agent] send failed:', (e as Error).message));
 }
@@ -233,6 +247,23 @@ let updatingEncryption = false;
 
 /** In-flight cmds by protocol id, so hub `cancel` frames can abort them. */
 const inflight = new Map<string, AbortController>();
+
+function closeConnectionState(): void {
+  connected = false;
+  subscriptions.closeAll();
+  pendingSubs.clear();
+  devices?.close();
+  devices = undefined;
+  for (const controller of inflight.values()) controller.abort();
+  inflight.clear();
+}
+
+function deviceSession(): DeviceSession {
+  if (!hubReady() || !devices || !e2eEnabled()) {
+    throw new AgentError('MODE_DENIED', '请先连接服务器并启用端到端加密。');
+  }
+  return devices;
+}
 
 function hubUrl(): string {
   return `${cfg.hub.replace(/^http/i, 'ws').replace(/\/+$/, '')}/ws`;
@@ -265,8 +296,13 @@ async function connect(): Promise<void> {
   else delete caps['ai.codexApprovalSettings'];
   if (dictation) caps['ai.codexDictation'] = 1;
   else delete caps['ai.codexDictation'];
-  if (e2eEnabled()) caps['ai.sessionShare'] = 1;
-  else delete caps['ai.sessionShare'];
+  if (e2eEnabled()) {
+    caps['ai.sessionShare'] = 1;
+    caps['device.pair'] = 1;
+  } else {
+    delete caps['ai.sessionShare'];
+    delete caps['device.pair'];
+  }
   let sock: WebSocket;
   try {
     sock = new WebSocket(hubUrl());
@@ -286,6 +322,8 @@ async function connect(): Promise<void> {
 
   sock.on('open', () => {
     if (sock !== ws) return;
+    if (e2eEnabled()) info.deviceChannel = randomBytes(16).toString('base64url');
+    else delete info.deviceChannel;
     // The TCP/WebSocket handshake does not authenticate the room or token.
     const hello: ClientFrame = { type: 'hello', role: 'agent', room: cfg.room, token: cfg.token, agent: info };
     sock.send(JSON.stringify(hello));
@@ -299,8 +337,7 @@ async function connect(): Promise<void> {
     clearInterval(ping);
     if (sock !== ws) return;
     ws = null;
-    connected = false;
-    subscriptions.closeAll();
+    closeConnectionState();
     console.log(`[agent] disconnected — retrying in ${backoff}ms`);
     scheduleConnect(backoff);
     backoff = Math.min(backoff * 2, 15_000);
@@ -322,8 +359,7 @@ function reconnectNow(reason: string): void {
   }
   const old = ws;
   ws = null;
-  connected = false;
-  subscriptions.closeAll();
+  closeConnectionState();
   if (old) {
     try {
       old.close();
@@ -340,31 +376,55 @@ async function onMessage(sock: WebSocket, raw: WebSocket.RawData): Promise<void>
   if (sock !== ws) return;
   // ServerFrame covers the hub→agent side (incl. sub/unsub/cancel in v2); ping
   // is client-oriented but accepted defensively.
-  let frame: ServerFrame | PingFrame;
+  let frame: ServerFrame | PingFrame | DeviceResult;
   try {
-    frame = JSON.parse(String(raw)) as ServerFrame | PingFrame;
+    frame = JSON.parse(String(raw)) as typeof frame;
   } catch {
     return;
   }
   switch (frame.type) {
     case 'hello_ok':
+      if (connected) return;
       backoff = 500;
       connected = true;
+      if (e2eEnabled()) {
+        devices = new DeviceSession(cfg.hub, cfg.room, message => {
+          if (sock !== ws || !hubReady()) throw new Error('Connection changed');
+          sock.send(JSON.stringify(message));
+        }, info.deviceChannel);
+      }
       peers = frame.peers ?? [];
       console.log(`[agent] joined room "${cfg.room}" (protocol v${frame.protocolVersion})`);
       return;
     case 'peers':
       peers = frame.peers ?? [];
       return;
+    case 'device.result':
+      devices?.receive(frame);
+      return;
     case 'cmd':
-      void executeCmd(sock, frame);
+      if (hubReady()) void executeCmd(sock, frame);
       return;
     case 'sub': {
-      const args = await decodePayload(frame.args);
-      subscriptions.handleSub({ ...frame, args });
+      if (!hubReady()) return;
+      // An unsubscribe can arrive while the device key is being derived.
+      const pending = Symbol();
+      pendingSubs.set(frame.id, pending);
+      const current = () => sock === ws && hubReady() && pendingSubs.get(frame.id) === pending;
+      try {
+        const access = frame.device === undefined ? undefined : await deviceSession().authorize(frame.device, mode);
+        const args = access ? await openDeviceRequest(frame, access.key, cfg.id) : await decodePayload(frame.args);
+        if (current()) subscriptions.handleSub({ ...frame, args }, access?.key,
+          access && isSealed(frame.args) ? frame.args.enc.iv : undefined, access?.mode ?? mode);
+      } catch {
+        if (current()) sendToHub({ type: 'error', code: 'MODE_DENIED', error: 'Invalid subscription authorization' });
+      } finally {
+        if (pendingSubs.get(frame.id) === pending) pendingSubs.delete(frame.id);
+      }
       return;
     }
     case 'unsub':
+      pendingSubs.delete(frame.subId);
       subscriptions.handleUnsub(frame);
       return;
     case 'cancel': {
@@ -402,7 +462,10 @@ async function executeShareCmd(sock: WebSocket, cmd: CmdFrame, op: 'share.read' 
   inflight.set(cmd.id, controller);
   try {
     if (cmd.to !== cfg.id) throw new AgentError('MODE_DENIED', '分享的目标不可用。');
-    const data = await sessionShares.execute(op, cmd.args, { agentId: cfg.id, mode: initialMode, isCurrent });
+    const access = cmd.device === undefined ? undefined : await deviceSession().authorize(cmd.device, initialMode);
+    const data = await sessionShares.execute(op, cmd.args, {
+      agentId: cfg.id, mode: access?.mode ?? initialMode, ownerKey: access?.key, isCurrent,
+    });
     if (isCurrent()) {
       sock.send(JSON.stringify({ type: 'result', id: cmd.id, ok: true, data } satisfies ResultFrame));
       if (op === 'share.send') logs.push('info', 'op share.send ok');
@@ -424,20 +487,21 @@ async function executeCmd(sock: WebSocket, cmd: CmdFrame): Promise<void> {
   const op = String(cmd.op || '');
   if (op === 'share.read' || op === 'share.send') return executeShareCmd(sock, cmd, op);
   const started = Date.now();
-  try {
-    cmd = { ...cmd, args: await decodePayload(cmd.args) };
-  } catch (e) {
-    const err = { code: 'BAD_REQUEST', message: (e as Error).message, retriable: false } as FleetError;
-    if (sock.readyState === WebSocket.OPEN) {
-      sock.send(JSON.stringify({ type: 'result', id: cmd.id, ok: false, error: err.message, err } satisfies ResultFrame));
-    }
-    return;
-  }
-  // Cancellation stops exec or aborts the HTTP dictation request.
+  // Register before decrypting so a downgrade/cancel during key derivation
+  // cannot start a command after its owner has disconnected.
   const controller = new AbortController();
   inflight.set(cmd.id, controller);
+  const current = () => sock === ws && hubReady() && inflight.get(cmd.id) === controller;
+  let reply: { key: CryptoKey; requestIv: string } | undefined;
   try {
-    const data = await handleOp(cmd, { mode, metrics, ptys, logs, watchers, signal: controller.signal });
+    const access = cmd.device === undefined ? undefined : await deviceSession().authorize(cmd.device, mode);
+    const args = access ? await openDeviceRequest(cmd, access.key, cfg.id, deviceSession()) :
+      await decodePayload(cmd.args).catch(e => { throw new AgentError('BAD_REQUEST', e.message); });
+    if (access && isSealed(cmd.args)) reply = { key: access.key, requestIv: cmd.args.enc.iv };
+    if (!current() || controller.signal.aborted) return;
+    const data = await handleOp({ ...cmd, args }, {
+      mode: access?.mode ?? mode, metrics, ptys, logs, watchers, signal: controller.signal,
+    });
     // Settings can change while a Codex request runs. Never return a
     // plaintext transcript if encryption was switched off during the request.
     if (op === 'ai.codexDictation' && !e2eEnabled()) throw new AgentError('MODE_DENIED', 'Codex 听写需要端到端加密。');
@@ -446,21 +510,32 @@ async function executeCmd(sock: WebSocket, cmd: CmdFrame): Promise<void> {
     }
     if (opNeedsWrite(op)) logs.push('info', `op ${op} ok (${Date.now() - started}ms)`);
     else logs.push('debug', `op ${op} ok (${Date.now() - started}ms)`);
-    if (sock.readyState === WebSocket.OPEN) {
-      const pack = (op === 'ai.session' || op === 'ai.sessions') && cmd.args?.acceptEncoding === AI_PAGE_ENCODING;
-      const frame: ResultFrame = { type: 'result', id: cmd.id, ok: true, data: await encodePayload(pack ? await packAiPage(data) : data) };
-      sock.send(JSON.stringify(frame));
+    if (current()) {
+      const pack = (op === 'ai.session' || op === 'ai.sessions') && args?.acceptEncoding === AI_PAGE_ENCODING;
+      const payload = pack ? await packAiPage(data) : data;
+      if (!current()) return;
+      const encoded = reply ? await seal(reply.key, { kind: 'result', requestIv: reply.requestIv, data: payload })
+        : await encodePayload(payload);
+      const frame: ResultFrame = { type: 'result', id: cmd.id, ok: true, data: encoded };
+      if (current()) sock.send(JSON.stringify(frame));
     }
   } catch (e) {
     const err = toFleetError(e);
-    console.error(`[agent] op ${op} failed: ${err.code}: ${err.message}`);
-    if (sock.readyState === WebSocket.OPEN) {
+    console.error(`[agent] op ${op} failed: ${err.code}`);
+    if (current()) {
+      if (reply) {
+        // Error messages can contain file paths, provider output or snippets.
+        // The hub only needs the routing ID, even when the operation failed.
+        const data = await seal(reply.key, { kind: 'result', requestIv: reply.requestIv, err });
+        if (current()) sock.send(JSON.stringify({ type: 'result', id: cmd.id, ok: true, data } satisfies ResultFrame));
+        return;
+      }
       // `error` for v1 clients, structured `err` for v2 clients.
       const frame: ResultFrame = { type: 'result', id: cmd.id, ok: false, error: err.message, err };
       sock.send(JSON.stringify(frame));
     }
   } finally {
-    inflight.delete(cmd.id);
+    if (inflight.get(cmd.id) === controller) inflight.delete(cmd.id);
   }
 }
 
@@ -502,41 +577,36 @@ const localRuntime: LocalApiRuntime = {
 
   config: currentConfig,
   update: (request) => updates.request(request),
+  devices: (request) => deviceSession().manage(request),
   connectionCode: () => hubReady() ? buildConnectionCode(cfg) : null,
 
   applyConfig: async (patch): Promise<LocalConfig> => {
     // Derive the new key first. Only publish the updated configuration and
     // invalidate the previous socket together, with no await between them.
     if (updatingEncryption) throw new AgentError('BUSY', 'Connection settings are changing', true);
-    if (patch.e2e !== undefined) {
-      updatingEncryption = true;
-      try {
-        await initE2e(patch.e2e || undefined);
-      } finally {
-        updatingEncryption = false;
-      }
-      cfg.e2e = patch.e2e || undefined;
+    const keepToken = !patch.token || isMaskedToken(patch.token);
+    const switching = patch.hub && !sameHubAddress(patch.hub, cfg.hub);
+    if (switching && cfg.token && keepToken)
+      throw new AgentError('BAD_REQUEST', '切换服务器时，请提供新服务器的令牌或桌面连接码。');
+    if (switching && cfg.e2e && patch.e2e === undefined)
+      throw new AgentError('BAD_REQUEST', '切换服务器时，请明确配置新服务器的端到端密钥或使用桌面连接码。');
+    const next = { ...cfg, mode, ...patch, token: keepToken ? cfg.token : patch.token! };
+    if (switching && !patch.mode) next.mode = 'plan';
+    if (!next.e2e) next.e2e = undefined;
+    updatingEncryption = true;
+    try {
+      const install = patch.e2e !== undefined ? await prepareE2e(next.e2e) : undefined;
+      if (!saveStoredConfig(next)) throw new AgentError('INTERNAL', 'Could not persist connection settings');
+      install?.();
+      Object.assign(cfg, next);
+      info.name = cfg.name;
+      info.tags = [...cfg.tags];
+      info.mode = mode = cfg.mode;
       if (cfg.e2e) caps.e2e = 1;
       else delete caps.e2e;
-      console.log(`[agent] end-to-end encryption ${cfg.e2e ? 'enabled' : 'disabled'} (local control API)`);
+    } finally {
+      updatingEncryption = false;
     }
-    if (patch.hub !== undefined) cfg.hub = patch.hub;
-    // The token is write-only: ignore placeholders echoed back from GET /config.
-    if (patch.token !== undefined && !isMaskedToken(patch.token)) cfg.token = patch.token;
-    if (patch.room !== undefined) cfg.room = patch.room;
-    if (patch.name !== undefined) {
-      cfg.name = patch.name;
-      info.name = patch.name;
-    }
-    if (patch.tags !== undefined) {
-      cfg.tags = [...patch.tags];
-      info.tags = [...patch.tags];
-    }
-    if (patch.mode !== undefined) {
-      mode = patch.mode;
-      info.mode = patch.mode;
-    }
-    saveStoredConfig({ hub: cfg.hub, token: cfg.token, room: cfg.room, name: cfg.name, tags: cfg.tags, mode, e2e: cfg.e2e });
     reconnectNow('config changed via local control API');
     return currentConfig();
   },
@@ -545,9 +615,9 @@ const localRuntime: LocalApiRuntime = {
     if (updatingEncryption) throw new AgentError('BUSY', 'Connection settings are changing', true);
     if (!isAgentMode(next)) throw new AgentError('BAD_REQUEST', 'mode must be plan|edit|bypass');
     if (mode === next) return;
-    mode = next;
+    if (!saveStoredConfig({ mode: next })) throw new AgentError('INTERNAL', 'Could not persist permission settings');
+    cfg.mode = mode = next;
     info.mode = next;
-    saveStoredConfig({ mode });
     console.log(`[agent] mode -> ${next} (local control API)`);
     // The hub caches AgentInfo from the hello frame; reconnect so peers see the
     // new mode. Streams are re-established by the hub after the reconnect.
@@ -568,11 +638,9 @@ function shutdown(reason: string): void {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
-  subscriptions.closeAll();
+  closeConnectionState();
   // Kill any provider child (ai.send / ai.queue dispatch) before the process exits.
   aiRegistry.disposeAll();
-  for (const controller of inflight.values()) controller.abort();
-  inflight.clear();
   ptys.disposeAll();
   watchers.disposeAll();
   try {

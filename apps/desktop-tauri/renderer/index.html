@@ -19,6 +19,7 @@
 
         <nav class="tabs" data-i18n-aria="sections" aria-label="Sections">
           <button type="button" class="tab is-active" data-page="overview" data-i18n="overview">Overview</button>
+          <button type="button" class="tab" data-page="devices" data-i18n="pairing">Device pairing</button>
           <button type="button" class="tab" data-page="settings" data-i18n="settings">Settings</button>
           <button type="button" class="tab" data-page="logs" data-i18n="logs">Logs</button>
         </nav>
@@ -100,6 +101,55 @@
           </div>
         </section>
 
+        <section class="page" id="page-devices">
+          <section class="panel">
+            <header class="panel-head">
+              <h2 data-i18n="pairNew">Pair a browser</h2>
+              <p id="pair-server" class="mono"></p>
+            </header>
+            <p class="hint" data-i18n="pairNotice">An invitation works once for ten minutes. Your browser stays paired. Each computer also enforces its own permissions.</p>
+            <fieldset class="field" id="pair-fields" disabled>
+              <div class="pair-options">
+                <label class="field">
+                  <span data-i18n="pairName">Device name (optional)</span>
+                  <input id="pair-name" type="text" maxlength="80" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field">
+                  <span data-i18n="pairMode">Device permissions</span>
+                  <select id="pair-mode">
+                    <option value="plan" data-i18n="readOnly">Read-only</option>
+                    <option value="edit" data-i18n="edit">Edit</option>
+                    <option value="bypass" data-i18n="bypass">Full access</option>
+                  </select>
+                </label>
+                <button type="button" class="btn btn--primary" id="pair-create" data-i18n="pairGenerate">Create invitation</button>
+              </div>
+              <label class="field">
+                <span data-i18n="pairWeb">WebUI address (defaults to your server)</span>
+                <input id="pair-web" type="text" maxlength="1024" autocomplete="off" spellcheck="false" />
+              </label>
+            </fieldset>
+            <div id="pair-invite" hidden>
+              <img id="pair-qr" width="208" height="208" draggable="false" alt="WebUI" />
+              <div>
+                <strong data-i18n="pairScan">Scan with your own device or copy the link</strong>
+                <p class="hint" id="pair-expiry"></p>
+                <button type="button" class="btn btn--primary" id="pair-copy" data-i18n="pairCopy">Copy pairing link</button>
+                <button type="button" class="btn" id="pair-hide" data-i18n="hide">Hide</button>
+              </div>
+            </div>
+            <p class="inline-status" id="pair-status" role="status" aria-live="polite"></p>
+            <button type="button" class="btn btn--primary" hidden id="pair-enable" data-i18n="pairEnable">Enable encryption</button>
+          </section>
+          <section class="panel">
+            <header class="panel-head panel-head--row">
+              <h2 data-i18n="pairList">Paired devices and pending invitations</h2>
+              <button type="button" class="btn btn--small" disabled id="pair-refresh" data-i18n="refresh">Refresh</button>
+            </header>
+            <div id="pair-devices"></div>
+          </section>
+        </section>
+
         <!-- ---------------------------------------------------------- settings -->
         <section class="page" id="page-settings">
           <div class="panel panel--language">
@@ -138,7 +188,7 @@
                   aria-controls="code-editor server-fields" aria-expanded="false" data-i18n="manageServer">Manage server</button>
               </div>
             </header>
-            <p id="copy-code-note" class="hint" hidden data-i18n="copyCodeNote">Only paste the connection code on a trusted device.</p>
+            <p id="copy-code-note" class="hint" hidden data-i18n="copyCodeNote">This code contains long-term credentials. Use only on a trusted desktop client. For WebUI, use Device pairing.</p>
             <p id="copy-code-status" class="inline-status" role="status" aria-live="polite" hidden></p>
             <div id="code-editor" hidden>
               <label class="connect-label" for="f-connect-code" data-i18n="codeHint">Paste a code to change servers and reconnect</label>
@@ -222,7 +272,7 @@
                     <button type="button" class="btn btn--small" id="e2e-copy-btn" data-i18n="copy">Copy</button>
                     <button type="button" class="btn btn--small" id="e2e-generate-btn" data-i18n="generate">Generate</button>
                   </div>
-                  <p class="hint" data-i18n="e2eInfo">The hub relays encrypted data. Use this key on every client that manages this machine.</p>
+                  <p class="hint" data-i18n="e2eInfo">Desktop clients in the same room use this key. Paired browsers use independent keys.</p>
                   <p class="inline-status" id="e2e-status" role="status" aria-live="polite"></p>
                 </div>
               </fieldset>

@@ -27,6 +27,22 @@ export interface DesktopLanguage {
 }
 
 export type UpdateRequest = { enabled: boolean } | { check: true };
+export type DeviceRequest =
+  | { action: 'enableEncryption'; hub: string; room: string }
+  | { action: 'list' }
+  | { action: 'create'; name: string; mode: AgentMode; webUrl?: string }
+  | { action: 'update'; id: string; mode: AgentMode }
+  | { action: 'revoke'; id: string };
+export interface DeviceList {
+  devices: Array<{
+    id: string; name: string; mode: AgentMode; createdAt: number;
+    expiresAt?: number; pairedAt?: number; online: boolean;
+  }>;
+  /** Only returned once, during creation. Never include these in a state push or log. */
+  url?: string;
+  qr?: string;
+  expiresAt?: number;
+}
 export interface ClientUpdates {
   enabled: boolean;
   state: 'idle' | 'checking' | 'current' | 'downloading' | 'ready' | 'failed' | 'unsupported';
@@ -48,6 +64,7 @@ export interface AgentStatus {
   mode: AgentMode;
   /** True only when the running agent enforces the narrower Edit permissions. */
   editRestricted: boolean;
+  encrypted: boolean;
   connected: boolean;
   version?: string;
   /** Absent on agents that predate local client updates. */
@@ -66,8 +83,8 @@ export interface AgentConfig {
   mode: AgentMode;
   /**
    * Saved end-to-end encryption secret in plaintext ('' when E2E is disabled).
-   * The hub only relays ciphertext, so every UI that manages this machine needs
-   * this value. Older agent builds do not return it: treat '' as "unknown/off".
+   * Desktop agents in the same room share this secret. Paired browsers have
+   * separate keys. Older agent builds may not return this field.
    */
   e2e: string;
   /** Whether the agent has an E2E secret stored (`e2e` non-empty). */
@@ -190,6 +207,7 @@ export interface AIOmneApi {
   getState(): Promise<GetStateResult>;
   getStatus(): Promise<GetStatusResult>;
   updateClient(request: UpdateRequest): Promise<UpdateResult>;
+  manageDevices(request: DeviceRequest): Promise<ApiResult<DeviceList>>;
   getConfig(): Promise<GetConfigResult>;
   saveConfig(cfg: ConfigUpdate): Promise<SaveConfigResult>;
   setMode(mode: AgentMode): Promise<SetModeResult>;

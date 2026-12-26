@@ -70,6 +70,7 @@ every request sends `x-aiomne-token`.
 | GET | `/status` | Overview connection state + tray status label |
 | GET | `/config` | Settings form (hub, room, name, tags, mode; token masked) |
 | POST | `/connection-code` | Native process only. Copy the authenticated connection to the clipboard on request. |
+| POST | `/devices` | Native process only. Invite a browser, list devices, change permissions or revoke access. |
 | POST | `/config` | Save & reconnect; token only sent when the user enters a new one |
 | POST | `/mode` | plan / edit / bypass (local-only change) |
 | GET | `/metrics` | one `MetricsSample`; renderer polls every 2s |
@@ -83,16 +84,32 @@ Start the real agent from the repo root with `npm run dev:agent`. If it is not
 running, the Overview shows a "Local agent not running" banner with the exact
 token-file path and startup hint; the shell still opens and logs are available.
 
+## Pair a browser
+
+Connect to your Hub. The first computer can enable end-to-end encryption under
+**Device pairing**. If another computer already has the room key, import its
+desktop connection code instead of generating another key. Open **Device pairing**,
+choose permissions (read-only by default), and select **Create invitation**.
+The WebUI address defaults to the server origin. Enter the exact trusted WebUI
+address if it runs on a different host or under a path such as `/app/`.
+
+Scan the QR code on your own trusted device or copy the link. It works once
+within ten minutes. The paired browser keeps its own keys. Each computer still
+enforces its local permissions. Use this tab to change access, revoke a device
+or cancel an unused invitation. Revoking a device also ends its conversation
+shares. Hiding the QR code only removes it from view.
+To share a single conversation with another person, open that conversation in WebUI.
+
 ## Copy the current connection code
 
-Once the Hub accepts the connection, open **Settings → Connection code → Copy current code**.
+Once the Hub accepts the connection, open **Settings → Current server → Copy current code**.
 The native app copies the live Hub address, room, token and optional end-to-end key.
 Unsaved fields stay untouched. The renderer receives only the result of the copy.
 Update and restart the local Agent if this feature is unavailable on an older installation.
 
-The code is reusable and grants workspace access. Paste it only on a device you trust.
-Consider clipboard history and sync. For browser pairing use a
-[single-use link](../../docs/SHARING.md) when possible.
+The code is reusable and grants workspace access. Paste it only in a trusted
+desktop client. Consider clipboard history and sync. For browser access use
+[Device pairing](#pair-a-browser).
 
 ## Display language
 

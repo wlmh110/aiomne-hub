@@ -1,8 +1,8 @@
 // node --import tsx --test packages/server/test/links.test.mts
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -22,7 +22,20 @@ function link(kind: 'share' | 'pair' = 'share') {
   };
 }
 type Invitation = ReturnType<typeof link>;
-const claim = ({ id, kind, proof }: Invitation) => ({ type: 'link.open', id, kind, proof });
+const identity = () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  return {
+    publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
+    sign: (id: string, nonce: unknown) => sign('sha256', Buffer.from('aiomne.device.v1/' + id + '/' + nonce),
+      { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url'),
+  };
+};
+const key = identity();
+const claim = ({ id, kind, proof }: Invitation, signer = key) => ({
+  type: 'link.open', id, kind, proof, publicKey: kind === 'pair' ? signer.publicKey : undefined,
+});
+const deviceCaps = { 'ai.sessionShare': 1, 'device.pair': 1, e2e: 1 };
+const invite = ({ id, proof, box }: Invitation, mode = 'edit') => ({ id, proof, box, mode, grant: envelope(), name: 'Phone' });
 
 async function connect(url: string) {
   const ws = new WebSocket(url);
@@ -46,11 +59,18 @@ async function connect(url: string) {
     assert.equal(result.ok, ok, String(result.error || action));
     return result.data;
   }
-  return { next, send, manage };
+  async function devices(action: string, args: Frame = {}, ok = true) {
+    send({ type: 'device.manage', requestId: action, action, ...args });
+    const result = await next('device.result');
+    assert.equal(result.requestId, action);
+    assert.equal(result.ok, ok, String(result.error || action));
+    return result.devices as Frame[];
+  }
+  return { next, send, manage, devices, disconnect: () => ws.close() };
 }
 
-async function server(t: TestContext, linkFile?: string) {
-  const hub = new Hub({ token, linkFile, log() {} });
+async function server(t: TestContext, linkFile?: string, config: { token?: string; allowedRooms?: Set<string> } = {}) {
+  const hub = new Hub({ token, linkFile, log() {}, ...config });
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   wss.on('connection', socket => hub.onConnection(socket));
   await once(wss, 'listening');
@@ -67,7 +87,7 @@ async function server(t: TestContext, linkFile?: string) {
   t.after(stop);
   async function peer(role: 'ui' | 'agent', room = 'main', mode = 'edit', caps: Frame = { 'ai.sessionShare': 1, e2e: 1 }) {
     const client = await connect(url);
-    client.send({ type: 'hello', role, token, room, agent: { id: 'machine', mode, caps } });
+    client.send({ type: 'hello', role, token: config.token ?? token, room, agent: { id: 'machine', mode, caps } });
     await client.next('hello_ok');
     return client;
   }
@@ -78,7 +98,17 @@ async function server(t: TestContext, linkFile?: string) {
     if (rejectCode) assert.equal(ready.code, rejectCode);
     return { ...client, ready };
   }
-  return { hub, peer, open, stop, socket: () => connect(url) };
+  async function login(id: string, signer = key, refused = false) {
+    const client = await connect(url);
+    client.send({ type: 'device.hello', id });
+    const { nonce } = await client.next('device.challenge');
+    const signature = signer.sign(id, nonce);
+    client.send({ type: 'device.auth', signature });
+    const ready = await client.next(refused ? 'closed' : 'hello_ok');
+    if (refused) assert.equal(ready.code, 4003);
+    return { ...client, ready, signature };
+  }
+  return { hub, peer, open, login, stop, socket: () => connect(url) };
 }
 
 for (const mode of ['plan', 'edit', 'bypass']) {
@@ -121,11 +151,13 @@ function snapshot(t: TestContext) {
 for (const kind of ['pair', 'share'] as const) {
   test(kind + ' delivers exactly one box under concurrent claims and rejects replay', async t => {
     const s = await server(t);
-    if (kind === 'share') await s.peer('agent');
+    const desktop = await s.peer('agent', 'main', 'edit', deviceCaps);
     const owner = await s.peer('ui');
     const invitation = link(kind);
-    await owner.manage('create', invitation);
-    await owner.manage('create', invitation, false);
+    const issue = (ok = true) => kind === 'share' ? owner.manage('create', invitation, ok)
+      : desktop.devices('create', invite(invitation), ok);
+    await issue();
+    await issue(false);
     await s.open({ ...claim(invitation), proof: secret() }, 4100);
     await s.open({ ...claim(invitation), kind: kind === 'share' ? 'pair' : 'share' }, 4100);
     const contenders = await Promise.all(Array.from({ length: 8 }, () => s.socket()));
@@ -146,8 +178,8 @@ for (const kind of ['pair', 'share'] as const) {
       assert.match(String(ready.ticket), /^[A-Za-z0-9_-]{43}$/);
     }
     await s.open(claim(invitation), 4100);
-    const rows = await owner.manage('list');
-    assert.ok(Array.isArray(rows) && rows.length === 1 && rows[0].usedAt);
+    const rows = kind === 'pair' ? await desktop.devices('list') : await owner.manage('list');
+    assert.ok(Array.isArray(rows) && rows.length === 1 && (rows[0].usedAt || rows[0].pairedAt));
     for (const field of ['proof', 'proofHash', 'ticket', 'ticketHash', 'box', 'roomKey']) assert.ok(!(field in rows[0]));
   });
 }
@@ -274,9 +306,9 @@ test('creation bounds, encrypted envelopes and read-only limits are enforced bef
   ]) await owner.manage('create', { ...link(), ...patch }, false);
   const pair = link('pair');
   await owner.manage('create', { ...pair, expiresAt: Date.now() + 660000 }, false);
-  await owner.manage('create', pair);
+  await owner.manage('create', pair, false);
   await owner.manage('update', pair, false);
-  await owner.manage('revoke', { id: pair.id });
+  await owner.manage('revoke', { id: pair.id }, false);
   await s.open(claim(pair), 4100);
 
   const invitation = { ...link(), canWrite: false };
@@ -296,11 +328,11 @@ test('creation bounds, encrypted envelopes and read-only limits are enforced bef
 test('snapshot persists one-use claims, ticket resumption, replacement and revocation across hub restarts', async t => {
   const file = snapshot(t);
   const first = await server(t, file);
-  await first.peer('agent');
+  const desktop = await first.peer('agent', 'main', 'edit', deviceCaps);
   const owner = await first.peer('ui');
   const fresh = link('pair');
   const invitation = link();
-  await owner.manage('create', fresh);
+  await desktop.devices('create', invite(fresh));
   await owner.manage('create', invitation);
   const guest = await first.open(claim(invitation));
   const ticket = guest.ready.ticket;
@@ -367,17 +399,292 @@ test('a legacy share worker is authenticated, isolated from owner requests and r
 test('a failed snapshot commit never releases or consumes a one-use pairing box', async t => {
   const file = snapshot(t);
   const s = await server(t, file);
-  const owner = await s.peer('ui');
+  const desktop = await s.peer('agent', 'main', 'edit', deviceCaps);
   const invitation = link('pair');
-  await owner.manage('create', invitation);
+  await desktop.devices('create', invite(invitation));
   // A directory in the temporary file slot forces the write to fail, including on Windows.
   mkdirSync(file + '.tmp');
   try {
     await s.open(claim(invitation), 4100);
-    const rows = await owner.manage('list');
-    assert.ok(Array.isArray(rows) && rows.length === 1 && !rows[0].usedAt);
+    const rows = await desktop.devices('list');
+    assert.ok(Array.isArray(rows) && rows.length === 1 && !rows[0]?.pairedAt);
   } finally {
     rmdirSync(file + '.tmp');
   }
   assert.deepEqual((await s.open(claim(invitation))).ready.box, invitation.box);
+});
+
+test('a failed revoke remains visible and can be retried without losing the device or its shares', async t => {
+  const file = snapshot(t);
+  const s = await server(t, file);
+  const desktop = await s.peer('agent', 'main', 'edit', deviceCaps);
+  const pair = link('pair');
+  await desktop.devices('create', invite(pair));
+  await s.open(claim(pair));
+  const owner = await s.login(pair.id);
+  const share = link();
+  await owner.manage('create', share);
+  const guest = await s.open(claim(share));
+  const snapshotBefore = readFileSync(file, 'utf8');
+  mkdirSync(file + '.tmp');
+  try {
+    await desktop.devices('revoke', { id: pair.id }, false);
+    assert.equal(readFileSync(file, 'utf8'), snapshotBefore);
+    assert.equal((await desktop.devices('list'))[0]?.online, true);
+    assert.equal((await owner.manage('list') as Frame[])[0]?.id, share.id);
+  } finally {
+    rmdirSync(file + '.tmp');
+  }
+  await desktop.devices('revoke', { id: pair.id });
+  assert.equal((await owner.next('closed')).code, 4003);
+  assert.equal((await guest.next('link.status')).state, 'revoked');
+  await s.stop();
+  const next = await server(t, file);
+  await next.login(pair.id, key, true);
+  await next.open({ type: 'link.open', id: share.id, kind: 'share', ticket: guest.ready.ticket }, 4100);
+});
+
+test('device authentication is bound to one socket, room, current token and persisted public key', async t => {
+  const file = snapshot(t);
+  const s = await server(t, file);
+  const desktop = await s.peer('agent', 'main', 'edit', deviceCaps);
+  const other = await s.peer('agent', 'other', 'edit', deviceCaps);
+  const legacy = await s.peer('agent', 'legacy');
+  const pair = link('pair'), args = invite(pair);
+  await legacy.devices('create', args, false);
+  await desktop.devices('create', { ...args, expiresAt: Date.now() + 3000 }, false);
+  const [pending] = await desktop.devices('create', args);
+  assert.equal(Number(pending?.expiresAt) - Number(pending?.createdAt), 600000);
+  assert.equal(pending?.online, false);
+  assert.equal(pending?.pairedAt, undefined);
+  assert.deepEqual(await other.devices('list'), []);
+  await other.devices('update', { id: pair.id, mode: 'bypass', grant: envelope() }, false);
+  await other.devices('revoke', { id: pair.id }, false);
+  await s.login(pair.id, key, true);
+  for (const publicKey of [undefined, null, 'malformed', secret()]) await s.open({ ...claim(pair), publicKey }, 4100);
+  await s.open(claim(pair));
+  await s.login(pair.id, identity(), true);
+  const first = await s.login(pair.id);
+  const repeat = await s.socket();
+  repeat.send({ type: 'device.hello', id: pair.id });
+  await repeat.next('device.challenge');
+  repeat.send({ type: 'device.auth', signature: first.signature });
+  assert.equal((await repeat.next('closed')).code, 4003);
+  assert.deepEqual(await first.manage('list'), []);
+  const [row] = await desktop.devices('list');
+  assert.ok(row?.online && row.pairedAt && !row.expiresAt && !row.publicKey && !row.box);
+  const persisted = readFileSync(file, 'utf8');
+  for (const value of [token, args.proof, args.box.enc.ct, first.signature]) assert.ok(!persisted.includes(String(value)));
+  await s.stop();
+  const second = await server(t, file);
+  await second.open(claim(pair), 4100);
+  const newDesktop = await second.peer('agent', 'main', 'edit', deviceCaps);
+  const again = await second.login(pair.id);
+  assert.equal((again.ready.peers as Frame[])[0]?.mode, 'edit');
+  await newDesktop.devices('revoke', { id: pair.id });
+  assert.equal((await again.next('closed')).code, 4003);
+  await second.stop();
+  const third = await server(t, file);
+  await third.login(pair.id, key, true);
+});
+
+test('rotated Hub tokens and disabled rooms reject saved devices, invites and their guest tickets', async t => {
+  const file = snapshot(t);
+  const original = await server(t, file);
+  const desktop = await original.peer('agent', 'main', 'edit', deviceCaps);
+  const paired = link('pair'), unused = link('pair');
+  await desktop.devices('create', invite(paired));
+  await desktop.devices('create', invite(unused));
+  await original.open(claim(paired));
+  const owner = await original.login(paired.id);
+  const share = link(), fresh = link();
+  await owner.manage('create', share);
+  await owner.manage('create', fresh);
+  const guest = await original.open(claim(share));
+  await original.stop();
+  for (const config of [{ token: secret() }, { allowedRooms: new Set(['different-room']) }]) {
+    const changed = await server(t, file, config);
+    await changed.login(paired.id, key, true);
+    await changed.open(claim(unused), 4100);
+    await changed.open(claim(fresh), 4100);
+    await changed.open({ type: 'link.open', kind: 'share', id: share.id, ticket: guest.ready.ticket }, 4100);
+    await changed.stop();
+  }
+});
+
+test('expired, cancelled and pre-upgrade device links cannot be claimed', async t => {
+  const file = snapshot(t);
+  const s = await server(t, file);
+  const desktop = await s.peer('agent', 'main', 'bypass', deviceCaps);
+  const a = link('pair'), b = link('pair');
+  await desktop.devices('create', invite(a));
+  await desktop.devices('revoke', { id: a.id });
+  await s.open(claim(a), 4100);
+  await desktop.devices('create', invite(b));
+  await s.stop();
+  const [row] = JSON.parse(readFileSync(file, 'utf8'));
+  const legacy = link('pair');
+  writeFileSync(file, JSON.stringify([{ ...row, expiresAt: Date.now() - 1 },
+    { ...row, id: legacy.id, kind: 'pair', expiresAt: Date.now() + 5000 }]));
+  const second = await server(t, file);
+  await second.open(claim(b), 4100);
+  await second.open({ ...claim(legacy), proof: b.proof }, 4100);
+  const owner = await second.peer('ui');
+  assert.deepEqual(await owner.manage('list'), []);
+  await owner.manage('create', a, false);
+});
+
+test('device scope caps roster, calls and subscriptions and immediately stops live routes on permission changes', async t => {
+  const s = await server(t);
+  const desktop = await s.peer('agent', 'main', 'edit', deviceCaps);
+  const a = link('pair'), b = link('pair'), secondKey = identity();
+  const grant = invite(a, 'plan');
+  await desktop.devices('create', grant);
+  await desktop.devices('create', invite(b, 'bypass'));
+  await s.open(claim(a));
+  await s.open(claim(b, secondKey));
+  const one = await s.login(a.id), two = await s.login(b.id, secondKey);
+  assert.equal((one.ready.peers as Frame[])[0]?.mode, 'plan');
+  assert.equal((two.ready.peers as Frame[])[0]?.mode, 'edit');
+  const old = await s.socket();
+  old.send({ type: 'hello', role: 'agent', token, room: 'main', agent: { id: 'old', caps: { e2e: 1 } } });
+  await old.next('hello_ok');
+  for (const [client, mode] of [[one, 'plan'], [two, 'edit']] as const) {
+    const { peers } = await client.next('peers');
+    assert.equal((peers as Frame[]).length, 1);
+    assert.equal((peers as Frame[])[0]?.mode, mode);
+    client.send({ type: 'cmd', to: 'hub', id: 'peers', op: 'hub.peers' });
+    assert.deepEqual((await client.next('result')).data, peers);
+    client.send({ type: 'cmd', to: 'old', id: 'old', op: 'sys.info', args: envelope() });
+    assert.equal((await client.next('result')).ok, false);
+  }
+  for (const [client, op] of [[one, 'ai.send'], [two, 'exec'], [one, 'fs.rm']] as const) {
+    client.send({ type: 'cmd', to: 'machine', id: 'test', op, args: envelope(), device: { mode: 'bypass' } });
+    assert.equal(((await client.next('result')).err as Frame).code, 'MODE_DENIED');
+  }
+  one.send({ type: 'cmd', to: 'machine', id: 'plain', op: 'fs.read', args: {} });
+  assert.equal((await one.next('result')).ok, false);
+  one.send({ type: 'device.manage', requestId: 'test', action: 'list' });
+  await one.next('error');
+  for (const client of [one, two]) {
+    client.send({ type: 'cmd', id: 'list', to: 'machine', op: 'pty.list', args: envelope() });
+    assert.equal(((await client.next('result')).err as Frame).code, 'MODE_DENIED');
+    client.send({ type: 'sub', id: 'terminal', to: 'machine', topic: 'pty.existing', args: envelope() });
+    assert.equal((await client.next('error')).code, 'MODE_DENIED');
+  }
+  one.send({ type: 'sub', to: 'machine', id: 's1', topic: 'logs', args: envelope(), device: { mode: 'bypass' } });
+  const sub = await desktop.next('sub');
+  assert.deepEqual(sub.device, { id: a.id, mode: 'plan', grant: grant.grant });
+  desktop.send({ type: 'sub_ok', id: sub.id, subId: sub.id });
+  await one.next('sub_ok');
+  const event = envelope();
+  desktop.send({ type: 'event', subId: sub.id, topic: 'logs', data: event });
+  assert.deepEqual((await one.next('event')).data, event);
+  two.send({ type: 'sub', id: 's2', to: 'machine', topic: 'logs', since: 0, args: envelope() });
+  const otherSub = await desktop.next('sub');
+  desktop.send({ type: 'sub_ok', id: otherSub.id, subId: otherSub.id });
+  await two.next('sub_ok');
+  two.send({ type: 'cmd', to: 'hub', id: 'ping', op: 'hub.ping' });
+  await two.next('result'); // No replay from the other device.
+  one.send({ type: 'cmd', to: 'machine', id: 'read', op: 'fs.read', args: envelope() });
+  const read = await desktop.next('cmd');
+  assert.deepEqual(read.device, sub.device);
+  desktop.send({ type: 'device.manage', action: 'update', requestId: 'change', id: a.id, mode: 'edit', grant: envelope() });
+  assert.deepEqual(await desktop.next(), { type: 'unsub', subId: sub.id });
+  assert.deepEqual(await desktop.next(), { type: 'cancel', id: read.id });
+  assert.equal((await desktop.next('device.result')).ok, true);
+  assert.equal((await one.next('closed')).code, 4102);
+  const again = await s.login(a.id);
+  assert.equal((again.ready.peers as Frame[])[0]?.mode, 'edit');
+  await desktop.devices('revoke', { id: a.id });
+  assert.equal((await again.next('closed')).code, 4003);
+  await s.login(a.id, key, true);
+  assert.equal(s.hub.stats().subscriptions, 1);
+  const live = envelope();
+  desktop.send({ type: 'event', subId: otherSub.id, topic: 'logs', data: live });
+  assert.deepEqual((await two.next('event')).data, live);
+  assert.equal(s.hub.stats().inFlight, 0);
+});
+
+test('device shares are private to their creator and respect a live downgrade and revocation', async t => {
+  const s = await server(t);
+  const desktop = await s.peer('agent', 'main', 'edit', deviceCaps);
+  const a = link('pair'), b = link('pair');
+  for (const pair of [a, b]) {
+    await desktop.devices('create', invite(pair));
+    await s.open(claim(pair));
+  }
+  const owner = await s.login(a.id), other = await s.login(b.id);
+  const invitation = { ...link(), permission: 'write' };
+  await owner.manage('create', { ...invitation, deviceId: b.id });
+  assert.deepEqual(await other.manage('list'), []);
+  await other.manage('revoke', { id: invitation.id }, false);
+  await other.manage('update', { ...invitation, permission: 'read' }, false);
+  const guest = await s.open(claim(invitation));
+  assert.equal(guest.ready.permission, 'write');
+  const write = { type: 'cmd', id: 'write', op: 'share.send', body: envelope() };
+  guest.send(write);
+  const cmd = await desktop.next('cmd');
+  assert.equal((cmd.device as Frame).id, a.id);
+  desktop.send({ type: 'device.manage', requestId: 'mode', action: 'update', id: a.id, mode: 'plan', grant: envelope() });
+  assert.deepEqual(await desktop.next(), { type: 'cancel', id: cmd.id });
+  await desktop.next('device.result');
+  assert.equal((await owner.next('closed')).code, 4102);
+  assert.equal((await guest.next('result')).ok, false);
+  assert.equal((await guest.next('link.status')).permission, 'read');
+  guest.send(write);
+  assert.equal((await guest.next('result')).ok, false);
+  const downgraded = await s.login(a.id);
+  const [restricted] = await downgraded.manage('list') as Frame[];
+  assert.equal(restricted?.permission, 'read');
+  assert.equal(restricted?.canWrite, false);
+  assert.equal(restricted?.writeLimited, true);
+  await downgraded.manage('create', { ...link(), permission: 'write' }, false);
+  await downgraded.manage('update', invitation, false);
+  await desktop.devices('revoke', { id: a.id });
+  assert.equal((await guest.next('link.status')).state, 'revoked');
+  await s.open({ type: 'link.open', kind: 'share', id: invitation.id, ticket: guest.ready.ticket }, 4100);
+});
+
+test('share owners and guests see the effective computer mode and can keep a link read-only', async t => {
+  const s = await server(t);
+  const desktop = await s.peer('agent', 'main', 'edit', deviceCaps);
+  const pair = link('pair');
+  await desktop.devices('create', invite(pair));
+  await s.open(claim(pair));
+  const owner = await s.login(pair.id);
+  const invitation = { ...link(), permission: 'write' };
+  await owner.manage('create', invitation);
+  const guest = await s.open(claim(invitation));
+  assert.equal(guest.ready.permission, 'write');
+  async function roster(permission: 'read' | 'write') {
+    await owner.next('peers');
+    const [row] = await owner.manage('list') as Frame[];
+    assert.equal(row?.permission, permission);
+    assert.equal(row?.canWrite, permission === 'write');
+    assert.equal(!!row?.writeLimited, permission === 'read');
+  }
+  desktop.disconnect();
+  await roster('read');
+  assert.equal((await guest.next('link.status')).permission, 'read');
+  await owner.manage('update', invitation, false);
+  await s.peer('agent', 'main', 'plan', deviceCaps);
+  await roster('read');
+  await owner.manage('update', invitation, false);
+  await s.peer('agent', 'main', 'edit', deviceCaps);
+  await roster('write');
+  assert.equal((await guest.next('link.status')).permission, 'write');
+  await s.peer('agent', 'main', 'plan', deviceCaps);
+  await roster('read');
+  assert.equal((await guest.next('link.status')).permission, 'read');
+  await owner.manage('update', { ...invitation, permission: 'read', grant: envelope() });
+  assert.equal((await guest.next('link.status')).permission, 'read');
+  await s.peer('agent', 'main', 'edit', deviceCaps);
+  await owner.next('peers');
+  const [row] = await owner.manage('list') as Frame[];
+  assert.equal(row?.permission, 'read');
+  assert.equal(row?.canWrite, true);
+  assert.equal(row?.writeLimited, undefined);
+  guest.send({ type: 'cmd', id: 'write', op: 'share.send', body: envelope() });
+  assert.equal((await guest.next('result')).ok, false);
 });

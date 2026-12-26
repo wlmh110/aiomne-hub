@@ -509,13 +509,15 @@ code,
 
 /* ---------------------------------------------------------------- settings */
 
-.page#page-settings {
+.page#page-settings,
+.page#page-devices {
   display: none;
   flex-direction: column;
   gap: 13px;
 }
 
-.page#page-settings.is-active {
+.page#page-settings.is-active,
+.page#page-devices.is-active {
   display: flex;
 }
 
@@ -560,7 +562,8 @@ code,
   margin: 0;
 }
 
-.panel--language select {
+.panel--language select,
+#page-devices select {
   min-width: 170px;
   font: inherit;
   font-size: 13px;
@@ -572,13 +575,71 @@ code,
   padding: 7px 10px;
 }
 
-.panel--language select:focus-visible {
+.panel--language select:focus-visible,
+#page-devices select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
 #language-note[data-kind="bad"] {
   color: var(--bad);
+}
+
+#page-devices .panel-head {
+  margin-bottom: 6px;
+}
+
+#pair-fields {
+  gap: 12px;
+  margin: 14px 0 6px;
+}
+
+.pair-options,
+.pair-row {
+  display: flex;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.pair-options > :first-child,
+.pair-row > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.pair-row,
+#pair-invite:not([hidden]) {
+  align-items: center;
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+}
+
+.pair-row small {
+  display: block;
+  color: var(--muted);
+  margin-top: 3px;
+}
+
+.pair-row strong,
+#pair-server,
+#pair-expiry {
+  overflow-wrap: anywhere;
+}
+
+#pair-invite:not([hidden]) {
+  display: flex;
+  gap: 22px;
+  margin-top: 16px;
+}
+
+#pair-qr {
+  image-rendering: pixelated;
+  border: 6px solid white;
+  border-radius: 8px;
+}
+
+#pair-expiry {
+  margin-bottom: 12px;
 }
 
 .panel--updates .panel-head {
@@ -1047,6 +1108,9 @@ input.is-invalid {
 
 .modal-card {
   width: min(460px, 100%);
+  max-height: 100%;
+  overflow: auto;
+  overflow-wrap: anywhere;
   background: var(--panel);
   border: 1px solid var(--border-strong);
   border-radius: 14px;

@@ -13,7 +13,13 @@
     "apps/desktop"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
+  },
+  "overrides": {
+    "cross-spawn@^7": "^7.1.2",
+    "tar@^7": "^8.2.1",
+    "semver@^7": "^7.8.6",
+    "minimatch@>=7 <11.0.8": "^11.0.27"
   },
   "scripts": {
     "build": "npm run build --workspaces --if-present",

@@ -83,7 +83,7 @@ fn request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|_| "not_running".to_string())?;
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(if path == "/devices" { 15 } else { 10 })))
         .ok();
     let payload = body.unwrap_or("");
     let head = format!(
@@ -101,7 +101,7 @@ fn request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String
     if status.contains(" 401") {
         return Err("unauthorized".to_string());
     }
-    if path == "/connection-code" || path == "/updates" {
+    if matches!(path, "/connection-code" | "/updates" | "/devices") {
         match status.split_whitespace().nth(1) {
             Some("200") => {}
             Some("404") => return Err("unsupported".into()),
@@ -109,7 +109,7 @@ fn request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String
             _ => return Err("unavailable".into()),
         }
     }
-    serde_json::from_str(body_part.trim()).map_err(|e| format!("bad response: {e}"))
+    serde_json::from_str(body_part.trim()).map_err(|_| "bad response".into())
 }
 
 /* ----------------------------------------------------------------- commands */
@@ -135,10 +135,53 @@ async fn agent_get(path: String) -> Result<Value, String> {
         .map_err(|e| e.to_string())?
 }
 
+fn valid_device_request(body: &Value) -> bool {
+    let Some(fields) = body.as_object() else { return false };
+    let mode = matches!(body["mode"].as_str(), Some("plan" | "edit" | "bypass"));
+    let id = body["id"].as_str().is_some_and(|s| {
+        s.len() == 22 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    });
+    match body["action"].as_str() {
+        Some("enableEncryption") => fields.len() == 3 && body["hub"].is_string() && body["room"].is_string(),
+        Some("list") => fields.len() == 1,
+        Some("create") => mode && body["name"].as_str().is_some_and(|s| s.encode_utf16().count() <= 80)
+            && (fields.len() == 3 || (fields.len() == 4 && body["webUrl"].is_string())),
+        Some("update") => fields.len() == 3 && id && mode,
+        Some("revoke") => fields.len() == 2 && id,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn device_management_only_forwards_expected_fields() {
+    use serde_json::json;
+    let id = "a".repeat(22);
+    for body in [
+        json!({"action":"enableEncryption","hub":"wss://example.org","room":"main"}),
+        json!({"action":"list"}),
+        json!({"action":"create","name":"tablet","mode":"plan","webUrl":"https://example.org/"}),
+        json!({"action":"update","id":id,"mode":"edit"}),
+        json!({"action":"revoke","id":id}),
+    ] {
+        assert!(valid_device_request(&body));
+    }
+    for body in [
+        json!({"action":"list","token":"extra"}),
+        json!({"action":"create","name":"tablet","mode":"other"}),
+        json!({"action":"update","id":"invalid","mode":"edit"}),
+        json!({"action":"revoke","id":id,"mode":"edit"}),
+        json!({"action":"create","name":"tablet","mode":"plan","expiresAt":42}),
+    ] {
+        assert!(!valid_device_request(&body));
+    }
+}
+
 #[tauri::command]
 async fn agent_post(path: String, body: Value) -> Result<Value, String> {
     match path.as_str() {
         "/config" | "/mode" => {}
+        "/devices" if valid_device_request(&body) => {}
         "/updates" => {
             let fields = body.as_object().ok_or("invalid update request")?;
             if fields.len() != 1
@@ -153,6 +196,25 @@ async fn agent_post(path: String, body: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || request("POST", &path, Some(&body)))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// UI copy actions only (an invitation URL or an E2E field). The server
+/// connection code is retrieved and copied by a separate native-only command.
+#[tauri::command]
+async fn copy_text(window: tauri::WebviewWindow, text: String) -> Value {
+    #[cfg(windows)]
+    if window.label() == MAIN_WINDOW_LABEL && !text.is_empty() && text.len() <= 4096 && !text.contains('\0') {
+        let handle = window.hwnd().ok().map(|hwnd| hwnd.0 as isize);
+        if let Some(owner) = handle {
+            let bytes = text.len();
+            if tauri::async_runtime::spawn_blocking(move || connection_code::write(owner, &text))
+                .await.unwrap_or(false)
+            {
+                return serde_json::json!({"ok":true,"bytes":bytes});
+            }
+        }
+    }
+    serde_json::json!({"ok":false,"error":{"kind":"clipboard"}})
 }
 
 #[tauri::command]
@@ -432,6 +494,7 @@ fn main() {
             desktop_update,
             agent_get,
             agent_post,
+            copy_text,
             copy_connection_code,
             get_language,
             set_language,

@@ -11,6 +11,34 @@ import type { AgentMode } from '@aiomne/protocol';
 
 export const DEFAULT_HUB = 'ws://127.0.0.1:8787';
 
+/** Credentials belong in separate settings, never in a public Hub address. */
+export function isHubAddress(value: string): boolean {
+  if (!/^(?:https?|wss?):\/\/[^/?#\\\s]+/i.test(value) || /[?#\\\s]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return !!url.hostname && !url.username && !url.password;
+  } catch { return false; }
+}
+
+/** Keep the reverse-proxy path and TLS policy in the credential scope. */
+export function sameHubAddress(a: string, b: string): boolean {
+  if (!isHubAddress(a) || !isHubAddress(b)) return false;
+  const endpoint = (raw: string) => new URL(raw.replace(/^http/i, 'ws')).href.replace(/\/+$/, '');
+  return endpoint(a) === endpoint(b);
+}
+
+/** Resolve environment/CLI overrides only after the final destination is
+ * known. Changing --hub alone must never send the saved token elsewhere. */
+export function startupAccess(stored: Partial<StoredConfig>, target: string,
+  explicit: Partial<Pick<StoredConfig, 'token' | 'e2e' | 'mode'>>) {
+  const same = sameHubAddress(stored.hub || DEFAULT_HUB, target);
+  return {
+    token: explicit.token ?? (same ? stored.token ?? '' : ''),
+    e2e: explicit.e2e ?? (same ? stored.e2e : undefined),
+    mode: explicit.mode ?? (same ? stored.mode : undefined) ?? 'plan',
+  } as const;
+}
+
 /** The three security modes, in increasing order of trust. */
 export const AGENT_MODES: readonly AgentMode[] = ['plan', 'edit', 'bypass'];
 
@@ -81,23 +109,23 @@ export function loadStoredConfig(): Partial<StoredConfig> {
 }
 
 /**
- * Merge `patch` into the stored config and write it atomically-ish. The file can
- * contain the room token, so try to keep it 0600 (best effort on Windows).
+ * Commit one complete private config. A failed save must leave the previous
+ * token and room key available to the next process.
  */
-export function saveStoredConfig(patch: Partial<StoredConfig>): void {
+export function saveStoredConfig(patch: Partial<StoredConfig>): boolean {
   const file = agentConfigPath();
+  const pending = file + '.' + randomUUID() + '.tmp';
   try {
     const next: Partial<StoredConfig> = { ...loadStoredConfig(), ...patch };
     if (patch.tags) next.tags = patch.tags;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-    try {
-      fs.chmodSync(file, 0o600);
-    } catch {
-      /* Windows: mode bits are mostly a no-op */
-    }
-  } catch (e) {
-    console.error('[agent] could not save config:', (e as Error).message);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(pending, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flush: true, flag: 'wx' });
+    fs.renameSync(pending, file);
+    return true;
+  } catch {
+    try { fs.unlinkSync(pending); } catch { /* no pending file */ }
+    console.error('[agent] could not save config');
+    return false;
   }
 }
 

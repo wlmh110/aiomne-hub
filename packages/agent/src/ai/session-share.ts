@@ -1,5 +1,6 @@
 // The hub relays two envelopes. The owner authenticates the scope with the
-// room key. Guests only have the separate key for requests and responses.
+// room key or the issuing device key. Guests only have the separate key for
+// requests and responses.
 import type { AgentMode, AiEvent } from '@aiomne/protocol';
 import { deriveE2eKey, isSealed, open, seal, type Sealed } from '@aiomne/protocol/crypto';
 import { decodePayload, e2eEnabled } from '../e2e.js';
@@ -11,6 +12,7 @@ type Registry = Pick<AiRegistry, 'getAdapter' | 'getSession' | 'send'>;
 interface ShareContext {
   agentId: string;
   mode: AgentMode;
+  ownerKey?: CryptoKey;
   isCurrent: () => boolean;
 }
 
@@ -103,7 +105,7 @@ export class SessionShares {
     check(envelope(grant, 16 * 1024) && envelope(body, 160 * 1024));
     const current = () => check(ctx.isCurrent() && e2eEnabled() && expiresAt > Date.now());
     current();
-    const scope = await decodePayload(grant);
+    const scope = ctx.ownerKey ? await open(ctx.ownerKey, grant) : await decodePayload(grant);
     check(fields(scope, ['kind', 'linkId', 'agentId', 'provider', 'sessionId', 'secret', 'permission', 'expiresAt']));
     check(scope.kind === 'session.v1' && scope.linkId === linkId && scope.agentId === ctx.agentId &&
       scope.permission === permission && scope.expiresAt === expiresAt);

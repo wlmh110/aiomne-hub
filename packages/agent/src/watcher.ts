@@ -32,6 +32,7 @@ export interface WatchStartResult {
 
 interface WatchEntry {
   id: string;
+  owner?: string;
   path: string;
   recursive: boolean;
   note?: string;
@@ -56,7 +57,7 @@ function existsSafe(p: string): boolean {
 export class FsWatcher {
   private entries = new Map<string, WatchEntry>();
 
-  start(rawPath: string): WatchStartResult {
+  start(rawPath: string, owner?: string): WatchStartResult {
     const target = expandPath(String(rawPath || '').trim());
     if (!rawPath || !String(rawPath).trim()) throw new AgentError('BAD_REQUEST', 'fs.watch.start: path is required');
     let stat: fs.Stats;
@@ -72,6 +73,7 @@ export class FsWatcher {
     const id = randomUUID();
     const entry: WatchEntry = {
       id,
+      owner,
       path: target,
       recursive: false,
       watcher: null,
@@ -133,6 +135,10 @@ export class FsWatcher {
     const entry = this.entries.get(id);
     if (!entry) return null;
     return { id: entry.id, path: entry.path, recursive: entry.recursive, alive: entry.alive, ...(entry.note ? { note: entry.note } : {}) };
+  }
+
+  ownedBy(id: string, deviceId: string): boolean {
+    return !!deviceId && this.entries.get(id)?.owner === deviceId;
   }
 
   list(): WatchInfo[] {

@@ -10,7 +10,8 @@ const ts = require('typescript');
 
 function startMenu(args = [], system = 'zh-CN', preference, cache) {
   const state = { parent: 42, actions: {}, requests: [], opened: [], button: {}, items: [], system, preference, writes: [],
-    alerts: [], launches: [], clipboard: 'unchanged', appCounts: {}, windows: [] };
+    alerts: [], launches: [], clipboard: 'unchanged', appCounts: {}, windows: [],
+    pairSteps: [], deviceRequests: [], popups: [] };
   const app = { setActivationPolicy: p => assert.equal(p, 1), activateIgnoringOtherApps() {}, terminate() { state.quit = true; } };
   function makeWindow() {
     const views = [];
@@ -62,20 +63,39 @@ function startMenu(args = [], system = 'zh-CN', preference, cache) {
       } } },
       NSMakeRect: (x, y, w, h) => ({ x, y, w, h }),
       NSMakePoint: (x, y) => ({ x, y }),
-      NSTextField: { labelWithString: stringValue => ({ stringValue }) },
+      NSTextField: { labelWithString: stringValue => ({ stringValue }), alloc: { initWithFrame: () => ({ stringValue: '' }) } },
+      NSPopUpButton: { alloc: { initWithFramePullsDown() {
+        const control = { items: [], addItemWithTitle(label) { this.items.push(label); },
+          selectItemAtIndex(i) { this.indexOfSelectedItem = i; } };
+        state.popups.push(control);
+        return control;
+      } } },
+      NSView: { alloc: { initWithFrame: () => ({ fields: [], addSubview(f) { this.fields.push(f); } }) } },
+      NSImageView: { alloc: { initWithFrame: () => ({}) } },
+      NSData: { alloc: { initWithBase64EncodedStringOptions: data => data } },
+      NSModalPanelRunLoopMode: 'modal', NSRunLoop: { currentRunLoop: { addTimerForMode(timer, mode) {
+        assert.equal(mode, 'modal');
+        state.qrTimer = timer;
+      } } },
       NSFont: { systemFontOfSize() {}, boldSystemFontOfSize() {} }, NSColor: {},
       NSBox: { alloc: { initWithFrame: () => ({}) } },
       NSButton: {
         buttonWithTitleTargetAction: (title, target, action) => ({ title, action }),
         checkboxWithTitleTargetAction: (title, target, action) => ({ title, action }),
       },
-      NSImage: { imageWithSystemSymbolNameAccessibilityDescription: () => ({ isValid: true }) },
+      NSImage: { imageWithSystemSymbolNameAccessibilityDescription: () => ({ isValid: true }),
+        alloc: { initWithData: data => ({ isValid: !!data }) } },
       NSAlert: { alloc: { get init() {
         const buttons = [];
         return {
           addButtonWithTitle(title) { buttons.push(title); return {}; },
           get runModal() {
             state.alerts.push(this.informativeText);
+            if (state.pairSteps.length) {
+              const step = state.pairSteps.shift();
+              if (typeof step === 'function') return 1000 + step(this.accessoryView, buttons);
+              return 1000 + step;
+            }
             if (buttons.length > 1) {
               state.confirmButtons = buttons;
               state.duringConfirm?.();
@@ -148,11 +168,18 @@ function startMenu(args = [], system = 'zh-CN', preference, cache) {
             reply = { ok: status === 200, updates };
             if (reply.ok && !state.ignoreUpdateWrite) state.status.updates = updates;
           }
+          if (url.endsWith('/devices')) {
+            const body = JSON.parse(args[args.indexOf('--data') + 1]);
+            state.deviceRequests.push(body);
+            status = state.deviceStatus || 200;
+            reply = state.devices?.(body) || { ok: true, devices: [] };
+          }
           this.standardOutput.fileHandleForReading.readDataToEndOfFile = JSON.stringify(reply) + '\n' + status;
         },
       }; } } },
       NSWorkspace: { sharedWorkspace: { openURL: url => state.opened.push(url) } },
-      NSTimer: { scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats: () => ({}) },
+      NSTimer: { scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats: () => ({}),
+        timerWithTimeIntervalTargetSelectorUserInfoRepeats: (ttl, target, action) => ({ ttl, action }) },
     }),
   });
   vm.runInContext(readFileSync(path.join(__dirname, 'menu.js'), 'utf8'), context);
@@ -772,6 +799,101 @@ test('the connection helper localizes invalid input without echoing it', () => {
     assert.match(result.stderr, pattern);
     assert.ok(!result.stderr.includes(input) && !result.stdout);
   }
+});
+
+test('Mac pairing is local, defaults to read-only and only copies an invitation on request', () => {
+  const ui = startMenu(installedArgs);
+  const entry = ui.items.find(x => x?.action === 'showPairing:');
+  const pair = ui.actions[entry.action];
+  assert.equal(entry.enabled, false);
+  ui.config = { token: 'e'.repeat(64), port: 8791 };
+  ui.status = { ok: true, connected: true, hub: 'wss://example.org/hub', room: 'main' };
+  ui.refresh();
+  pair();
+  assert.match(ui.alerts.at(-1), /端到端加密/);
+  assert.equal(ui.deviceRequests.length, 0);
+  ui.status.caps = {};
+  ui.refresh();
+  ui.pairSteps = [0];
+  pair();
+  assert.equal(ui.deviceRequests.length, 0);
+  ui.pairSteps = [1];
+  pair();
+  assert.deepEqual(ui.deviceRequests.pop(), { action: 'enableEncryption', hub: ui.status.hub, room: ui.status.room });
+  ui.status.caps = { e2e: 1 };
+  ui.refresh();
+  ui.actions[ui.overviewItem.action]();
+  const button = ui.windows[0].button(entry.action);
+  for (const [tag, title] of [[1, '设备配对'], [2, '裝置配對'], [3, 'Device pairing']]) {
+    ui.choose(tag);
+    assert.equal(entry.title, title);
+    assert.equal(button.title, title);
+  }
+  const id = 'i'.repeat(22), secret = 's'.repeat(43);
+  const url = 'https://example.org/#connect/' + id + '.' + secret;
+  const expiresAt = Date.now() + 600000;
+  ui.devices = body => body.action === 'create' ?
+    { ok: true, url, qr: 'data:image/png;base64,YQ==', devices: [{ id, expiresAt, mode: 'plan' }], expiresAt } : null;
+  let defaults, qr;
+  ui.pairSteps = [view => {
+    defaults = view.fields[2].placeholderString;
+    view.fields[0].stringValue = 'tablet';
+    return 1;
+  }, image => { qr = image; return 0; }];
+  pair();
+  assert.equal(defaults, 'https://example.org/');
+  assert.deepEqual(ui.deviceRequests, [{ action: 'list' }, { action: 'create', mode: 'plan', name: 'tablet', webUrl: '' }]);
+  assert.equal(qr.image, null);
+  assert.equal(ui.clipboard, 'unchanged');
+  assert.ok(ui.qrTimer.ttl <= 600 && ui.qrTimer.ttl > 590);
+  assert.equal(ui.qrTimer.action, 'expirePairing:');
+  ui.pairSteps = [1, 1];
+  pair();
+  assert.equal(ui.clipboard, url);
+  assert.match(ui.alerts.at(-1), /copied/);
+  assert.ok(ui.requests.every(req => req.url.endsWith('/devices') || req.url.endsWith('/status')));
+  assert.ok(ui.requests.every(req => req.header === 'x-aiomne-token: ' + ui.config.token + '\n'));
+  const visible = JSON.stringify([ui.requests.map(r => r.args), ui.items, ui.alerts, ui.button, ui.opened]);
+  assert.ok(!visible.includes(secret) && !visible.includes(ui.config.token));
+  ui.deviceStatus = 404;
+  pair();
+  assert.match(ui.alerts.at(-1), /Update/);
+});
+
+test('Mac pairs only to the confirmed endpoint, confirms elevated permissions and requires explicit revocation', () => {
+  const ui = startMenu(installedArgs);
+  const pair = ui.actions['showPairing:'];
+  ui.config = { token: 'a'.repeat(64), port: 8791 };
+  ui.status = { ok: true, connected: true, hub: 'wss://example.org', room: 'main', caps: { e2e: 1 } };
+  ui.refresh();
+  ui.pairSteps = [view => { view.fields[2].stringValue = 'https://other.example.org/'; return 1; }, 0];
+  pair();
+  assert.deepEqual(ui.deviceRequests, [{ action: 'list' }]);
+  assert.match(ui.alerts.at(-1), /信任/);
+  const id = 'a'.repeat(22), waiting = 'b'.repeat(22);
+  ui.devices = () => ({ ok: true, devices: [
+    { id, name: 'tablet', mode: 'plan', pairedAt: Date.now(), online: true },
+    { id: waiting, mode: 'plan', expiresAt: Date.now() + 600000 },
+  ] });
+  const choose = which => popup => { popup.selectItemAtIndex(which); return 1; };
+  ui.pairSteps = [choose(1), choose(1), 0];
+  pair();
+  assert.equal(ui.deviceRequests.at(-1).action, 'list');
+  ui.pairSteps = [choose(1), choose(1), 1];
+  pair();
+  assert.deepEqual(ui.deviceRequests.at(-1), { action: 'update', mode: 'edit', id });
+  for (const index of [1, 2]) {
+    ui.pairSteps = [choose(index), 2, 0];
+    pair();
+    assert.equal(ui.deviceRequests.at(-1).action, 'list');
+    ui.pairSteps = [choose(index), 2, 1];
+    pair();
+    assert.deepEqual(ui.deviceRequests.at(-1), { action: 'revoke', id: index === 1 ? id : waiting });
+  }
+  ui.pairSteps = [choose(1), 2, () => { ui.status.room = 'another'; return 1; }];
+  pair();
+  assert.equal(ui.deviceRequests.at(-1).action, 'list');
+  assert.match(ui.alerts.at(-1), /未能确认/);
 });
 
 test('only an explicit click exports to the pasteboard while connected', () => {

@@ -79,6 +79,25 @@ test('reads only the shared user and assistant messages, encrypted for this gues
   });
 });
 
+test('device-issued shares use the issuer key and cannot write after a downgrade', async () => {
+  const { shares, writes } = fixture();
+  const ownerKey = await deriveE2eKey(token(32));
+  const wrongKey = await deriveE2eKey(token(32));
+  const grant = await seal(ownerKey, { ...scope, permission: 'write', expiresAt: expiry });
+  const read = { ...await command('share.read', 'write'), grant };
+  await assert.rejects(shares.execute('share.read', read, ctx));
+  await assert.rejects(shares.execute('share.read', read, { ...ctx, ownerKey: wrongKey }));
+  await assert.rejects(shares.execute('share.read', await command('share.read'), { ...ctx, ownerKey }));
+  const limited = { ...ctx, ownerKey, mode: 'plan' as const };
+  const page = await open(guest, await shares.execute('share.read', read, limited)) as { canSend: boolean };
+  assert.equal(page.canSend, false);
+  const send = { ...await command('share.send', 'write', { text: 'hi' }), grant };
+  await assert.rejects(shares.execute('share.send', send, limited));
+  assert.equal(writes.length, 0);
+  await shares.execute('share.send', send, { ...ctx, ownerKey });
+  assert.equal(writes.length, 1);
+});
+
 test('pages backwards with a stable offset and key while new messages arrive', async () => {
   const messages = Array.from({ length: 64 }, (_, seq): AiEvent => ({
     kind: 'message.assistant', time: seq, text: 'reply', seq,

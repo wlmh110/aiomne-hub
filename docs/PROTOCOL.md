@@ -19,10 +19,24 @@ The one contract every UI, agent and test speaks. TS types live in
 
 ## 1. Handshake
 
+### Paired browsers and single-session guests
+
+Use HTTPS and WSS outside loopback. Preserve the browser Origin on upgrades. A browser connects through a device or share handshake. The deployment token and room E2E key stay out of the web app.
+
+1. A connected native Agent advertising `e2e: 1` and `device.pair: 1` issues `device.manage` (list, create, update or revoke) on the authenticated Agent socket. The Hub scopes it to that room and replies with `device.result`. The Agent supplies two sealed envelopes, a one-time box for the browser and a device grant for the room's trusted Agents. The QR code and URL fragment are made locally. The Hub fixes the claim window at ten minutes.
+2. A browser generates a non-exportable P-256 signing key and sends `link.open` with `kind: "pair"`, id, proof and the base64url SPKI public key. A successful snapshot binds the public key and removes the one-time proof digest, invitation deadline and stored box. The browser gets the box once in `link.ready` and stores the independent device key and private key in IndexedDB. The invitation deadline never limits an already bound device.
+3. Subsequent connections send `device.hello` with id. The Hub sends `device.challenge` with a fresh nonce for that socket. The SDK returns `device.auth` with the Web Crypto ECDSA P-256/SHA-256 signature over UTF-8 `aiomne.device.v1/<id>/<nonce>`. A successful `hello_ok` carries the eligible peers and effective permissions. Close code 4003 ends the authorization. Code 4102 requires reauthentication after a permission change. Ordinary transport loss preserves the identity.
+4. The Hub attaches the stored device grant to calls and subscriptions. The Agent verifies its room, device, permission, target and operation. The lower of machine and device modes applies. Writes carry the current Agent connection channel, browser stream and sequence. Device results and events identify the original request IV in the encrypted payload. Device subscriptions skip the room replay ring. Terminal streams require full access. Paired browsers can only access their own terminal and watch handles.
+5. A paired browser manages its own `hub.link.create/list/update/revoke` records. A visitor redeems a `share` link once, then reconnects with a scoped ticket in the same tab. Guest operations are limited to `share.read` and, where allowed, `share.send`. They never join the room roster. The owner list reflects current permissions. A suspended write grant sets `writeLimited`, allowing the owner to save a permanent read-only setting. Revoking a device also invalidates its shares.
+
+The Hub persists invitation and share state in the private data directory. Run a single writer. See [pairing and migration](SHARING.md) and [security considerations](SECURITY-REVIEW.md).
+
+### Native clients and Agents
+
 Send within 10 s of opening the socket:
 
 ```jsonc
-// UI
+// Trusted native client only
 { "type": "hello", "role": "ui", "room": "main", "token": "<secret>", "client": "my-ui" }
 
 // Agent
@@ -92,7 +106,7 @@ Topics:
 |---|---|---|
 | `metrics` | `MetricsSample` | `args.intervalMs` (default 1000) |
 | `logs` | `{ level, msg, ts }` | agent log tail |
-| `pty.<id>` | `{ data: base64 }` chunks, then `{ exit: number }` | created by `pty.create` |
+| `pty.<id>` | `{ data: base64 }` chunks, then `{ exit: number }` | full access, created by `pty.create` |
 | `watch.<id>` | `{ event: "add"\|"change"\|"unlink", path }` | created by `fs.watch.start` |
 | `ai.session` | `AiEvent` | `args: { provider, id }` selects one conversation |
 
@@ -150,6 +164,7 @@ account, so only grant edit access to trusted clients.
 | op | args | data | mode |
 |---|---|---|---|
 | `exec` | `{ command, cwd?, timeoutMs? }` | `{ stdout, stderr, code, durationMs, timedOut }` | bypass |
+| `pty.list` | — | `{ ptys }` | bypass |
 | `pty.create` | `{ shell?, cwd?, cols?, rows? }` | `{ id }` | bypass |
 | `pty.write` | `{ id, data }` | `{}` | bypass |
 | `pty.resize` | `{ id, cols, rows }` | `{ supported }` | bypass |
@@ -192,7 +207,7 @@ dsh use the first real user message.
 
 ## 5. HTTP API
 
-All `/api/v1/*` endpoints need `Authorization: Bearer <token>`.
+`/api/health`, `/api/v1/health` and `/openapi.json` are public. `/api/peers` and the remaining `/api/v1/*` endpoints require `Authorization: Bearer <token>`. Never put `token` or `e2e` in a query string. `GET /api/v1/connection` is for trusted native administrators and returns a reusable desktop code without a room E2E key.
 
 | method | path | body |
 |---|---|---|
@@ -221,13 +236,14 @@ Saving valid settings starts the connection. Only a Hub acknowledgement sets
 |---|---|---|
 | GET | `/status` | `{ ok, pid, version, id, name, mode, hub, room, configured, connected, peers, caps }` |
 | GET | `/config` | `{ ok, config: { id, hub, token: "********", hasToken, room, name, tags, mode } }` |
+| POST | `/devices` | native desktop only. Actions `list`, `create`, `update`, `revoke`, or `enableEncryption` on a connected, unencrypted machine with matching Hub and room |
 | POST | `/connection-code` | `{}` → `{ ok: true, code }` for the authenticated Hub connection, native clients only |
 | POST | `/config` | saves locally and connects when configured → `{ ok, config, reconnecting }` |
 | POST | `/mode` | `{ mode: "plan"\|"edit"\|"bypass" }` → `{ ok, mode }` |
 | GET | `/metrics` | `{ ok, metrics: MetricsSample }` |
 
 The desktop requests a code only on an explicit copy action. The local endpoint
-requires the per-machine token, rejects requests with an Origin header, and sends
+requires the per-machine token, rejects requests with Origin or Sec-Fetch-Site headers, and sends
 `Cache-Control: no-store`. It returns 409 before the Hub accepts the connection
 or while it reconnects. The code contains reusable credentials including the
 end-to-end key when enabled. Never log it, include it in status or transmit it
@@ -237,39 +253,27 @@ connections retain `ws://`. Both preserve the room, port and proxy path.
 Errors are `{ ok: false, code, error }`. Mode changes are **local-only** by
 design: a remote UI can read `mode` from `AgentInfo` but cannot raise it.
 
-## 7. End-to-end encryption (on by default)
+## 7. End-to-end encryption
 
-Installers enable E2E by default: the agent generates a per-fleet secret
-(~/.aiomne/e2e-secret.txt) and the hub only ever sees ciphertext. Routing
-headers (type/id/to/op/topic/seq) stay plaintext because the hub needs them.
+Trusted native clients in one room use a shared E2E key. Paired browsers work with an independent key and guests with a per-share key. The Hub sees routing, timing and authorization metadata. Only use trusted WebUI origins and keep native secrets off the website.
+
 - Key: `PBKDF2-SHA256(secret, salt="fleetkit.e2e.v1", 200000)` → AES-256-GCM.
 - Encrypted fields: `cmd.args`, `result.data`, `sub.args`, `event.data`.
 - Envelope: `{ "enc": { "v": 1, "iv": "<b64>", "ct": "<b64>" } }` (12-byte IV).
 - Hub-local ops (`to: "hub"`), `hello`, `peers`, `sub_ok`, `gap`, `ping/pong`
   are never encrypted.
 - An agent started with `--e2e` advertises `caps.e2e = 1` and **refuses**
-  unencrypted payloads (`BAD_REQUEST`). Clients must then pass the secret too.
-
-Enable it:
-
-```bash
-# agent
-aiomne-agent --hub wss://hub.example.com --token <room> --e2e <e2e-secret> --mode edit
-# or persist it: put "e2e": "<e2e-secret>" in ~/.aiomne/agent.json
-# UI: fill the "E2E secret" field on the login screen (stored with the other creds)
-```
-
-The secret never goes to the hub; mixed fleets keep working because an agent
-without `--e2e` simply rejects sealed payloads and keeps speaking plaintext.
-TLS is still recommended (it hides metadata like who talks to whom).
+  unencrypted payloads (`BAD_REQUEST`). Device pairing also requires `device.pair: 1`. A legacy Agent without these capabilities is omitted from the paired browser roster.
 
 ## 8. Writing another UI
+
+Use the SDK with the device connection recovered from the WebUI's secure origin. Native administrative clients may still supply room credentials privately. Never embed those credentials in a browser or static bundle.
 
 ```ts
 import { FleetClient } from '@aiomne/client';
 
 const c = new FleetClient({
-  url: 'ws://127.0.0.1:8787', room: 'main', token: 'secret',
+  url: savedConnection.url, device: savedConnection.device,
   onPeers: (peers) => renderHosts(peers),
 });
 const peers = await c.connect();                      // AgentInfo[]

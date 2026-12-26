@@ -17,15 +17,8 @@ export const E2E_SALT = 'fleetkit.e2e.v1';
 export const E2E_ITERATIONS = 200_000;
 export const E2E_VERSION = 1;
 
-export interface EncEnvelope {
-  v: number;
-  iv: string;
-  ct: string;
-}
-
-export interface Sealed {
-  enc: EncEnvelope;
-}
+import type { EncEnvelope, Sealed } from './index.js';
+export type { EncEnvelope, Sealed } from './index.js';
 
 // TS 5.6's BufferSource is Buffer-backed; our arrays are plain ArrayBuffers.
 const asBuf = (u: Uint8Array): BufferSource => u as unknown as BufferSource;

@@ -139,7 +139,7 @@ function resolveToken(cfg: Config, announce: (message: string) => void): string 
   const token = randomBytes(32).toString('hex');
   try {
     fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, token, { encoding: 'utf8', mode: 0o600 });
+    fs.writeFileSync(file, token, { encoding: 'utf8', mode: 0o600, flag: 'wx', flush: true });
     try {
       if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
     } catch {
@@ -177,6 +177,14 @@ function advertisedAuthority(cfg: Config): string {
 /* --------------------------------------------------------------- http + ws */
 
 const cfg = parseArgs(process.argv.slice(2));
+if (cfg.staticDir && !cfg.showConnection) {
+  // Keep generated secrets and encrypted grants outside the public tree,
+  // including when the operator used a symbolic link for either directory.
+  fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
+  const rel = path.relative(fs.realpathSync(cfg.staticDir), fs.realpathSync(cfg.dataDir));
+  if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep))
+    throw new Error('[hub] --data must be outside the WebUI static directory');
+}
 cfg.token = resolveToken(cfg, cfg.showConnection ? (message) => console.error(message) : log);
 
 if (cfg.showConnection) {
@@ -198,11 +206,11 @@ function startHub(config: Config): void {
 
   const wss = new WebSocketServer({ noServer: true });
   wss.on('error', (err) => log(`ws server error: ${err.message}`));
-  wss.on('connection', (ws) => hub.onConnection(ws));
+  wss.on('connection', (ws, req) => hub.onConnection(ws,
+    req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined));
 
   server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-    if (url.pathname !== '/ws') {
+    if (req.url !== '/ws') {
       socket.destroy();
       return;
     }

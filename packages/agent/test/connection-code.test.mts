@@ -10,8 +10,23 @@ import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
 import { buildConnectionCode } from '../src/connection-code.js';
+import { startupAccess } from '../src/config.js';
 
 const secret = () => randomBytes(24).toString('base64url');
+
+test('startup overrides keep credentials and elevated modes scoped to their saved Hub endpoint', () => {
+  const hub = 'wss://example.org/one/';
+  const old = { token: secret(), e2e: secret(), mode: 'bypass' as const };
+  const saved = { ...old, hub };
+  assert.deepEqual(startupAccess(saved, 'https://EXAMPLE.org:443/one', {}), old);
+  for (const target of ['ws://example.org/one', 'wss://example.org/two', 'wss://different.invalid/one']) {
+    assert.deepEqual(startupAccess(saved, target, {}), { token: '', mode: 'plan', e2e: undefined });
+    const token = secret(), e2e = secret();
+    assert.deepEqual(startupAccess(saved, target, { token }), { token, mode: 'plan', e2e: undefined });
+    const explicit = { token, e2e, mode: 'edit' as const };
+    assert.deepEqual(startupAccess(saved, target, explicit), explicit);
+  }
+});
 
 test('desktop connection codes preserve paths, ports, Unicode and reserved characters', () => {
   const config = { room: '房间 #1', token: secret() + '+&?%', e2e: secret() + '=& ' + '#' };
@@ -174,6 +189,16 @@ test('native export requires local auth and a hello_ok for the active socket', {
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.equal(response.headers.has('access-control-allow-origin'), false);
   assert.deepEqual(await response.json(), { ok: true, code: buildConnectionCode({ hub, room: 'initial', token, e2e }) });
+  await t.test('changing servers requires explicit credentials and setup never overwrites an existing key', async () => {
+    const bootstrap = { action: 'enableEncryption', hub, room: 'initial' };
+    assert.equal((await request('POST', '/devices', {}, bootstrap)).status, 409);
+    for (const change of [
+      { hub: 'wss://example.org' }, { hub: 'wss://example.org', token: '********' },
+      { hub: 'wss://example.org', token: next },
+      { hub: hub + '?token=ignored', token }, { hub: 'wss://name:ignored@example.org', token },
+    ]) assert.equal((await request('POST', '/config', {}, change)).status, 400);
+    assert.equal((await (await request('POST')).json()).code, buildConnectionCode({ hub, room: 'initial', token, e2e }));
+  });
   for (const path of ['/status', '/config']) {
     const data = await (await request('GET', path)).text();
     assert.ok(!data.includes(token) && !data.includes('aiomne://'));
@@ -256,6 +281,21 @@ test('native export requires local auth and a hello_ok for the active socket', {
   await accept(second);
   assert.deepEqual(await (await request('POST')).json(),
     { ok: true, code: buildConnectionCode({ hub, room: 'changed', token: next }) });
+  await t.test('first pairing enables encryption locally and returns no key to the pairing screen', async () => {
+    const setup = { action: 'enableEncryption', hub, room: 'changed' };
+    assert.equal((await request('POST', '/devices', {}, { ...setup, room: 'stale' })).status, 409);
+    const reconnect = nextHello();
+    const enabled = await request('POST', '/devices', {}, setup);
+    assert.deepEqual(await enabled.json(), { ok: true, devices: [] });
+    const restarted = await reconnect;
+    assert.equal(restarted.hello.agent.caps.e2e, 1);
+    assert.equal(restarted.hello.agent.caps['device.pair'], 1);
+    const saved = JSON.parse(readFileSync(join(home, '.aiomne', 'agent.json'), 'utf8'));
+    assert.match(saved.e2e, /^[0-9a-f]{64}$/);
+    assert.ok(!JSON.stringify(restarted.hello).includes(saved.e2e) && !log.includes(saved.e2e));
+    await accept(restarted);
+    assert.equal((await request('POST', '/devices', {}, setup)).status, 409);
+  });
 
   await t.test('a second Agent exits on a busy port without joining the Hub or rewriting the local token', async () => {
     // Whitespace detects a rewrite even if the existing token value is reused.

@@ -17,17 +17,19 @@ import { app, BrowserWindow, Menu, Tray, nativeImage, ipcMain, shell, clipboard 
 import type { MenuItemConstructorOptions, NativeImage } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { AgentClient, LocalAgentError, phaseFromError, toApiError } from './agentClient.js';
 import type {
   AgentMode,
   ApiError,
+  ApiResult,
   AutostartState,
   CopyConnectionCodeResult,
   CopyTextResult,
   DesktopLanguage,
   DesktopLocale,
+  DeviceList,
   GetConfigResult,
   GetLogsResult,
   GetMetricsResult,
@@ -458,13 +460,14 @@ function createWindow(): BrowserWindow {
 
 async function openExternal(url: string): Promise<void> {
   if (!/^https?:\/\//i.test(url)) {
-    pushLog('warn', `Blocked external navigation to ${url}`);
+    // Connection codes and pairing fragments must never enter diagnostics.
+    pushLog('warn', 'Blocked external navigation');
     return;
   }
   try {
     await shell.openExternal(url);
-  } catch (err) {
-    pushLog('warn', `Could not open ${url}: ${(err as Error).message}`);
+  } catch {
+    pushLog('warn', 'Could not open external address');
   }
 }
 
@@ -575,12 +578,24 @@ async function desktopUpdate(): Promise<{ payload: string; signature: string } |
 }
 
 function registerIpc(): void {
-  ipcMain.handle('aiomne:desktopUpdate', desktopUpdate);
-  ipcMain.handle('aiomne:getLanguage', () => applyLanguage(readPreference()));
-  ipcMain.handle('aiomne:setLanguage', (_event, raw: unknown) => saveLanguage(raw));
-  ipcMain.handle('aiomne:getState', (): GetStateResult => ({ ok: true, state: currentState() }));
+  // Only the packaged top-level renderer may invoke local administration.
+  // A subframe or a navigated window must never receive a pairing URL.
+  const renderer = pathToFileURL(RENDERER_INDEX).href;
+  const handle: typeof ipcMain.handle = (channel, listener) => {
+    ipcMain.handle(channel, (event, ...args) => {
+      const win = mainWindow;
+      if (!win || win.isDestroyed() || win.webContents.isDestroyed() || event.sender !== win.webContents ||
+          !event.senderFrame || event.senderFrame !== win.webContents.mainFrame ||
+          event.senderFrame.url.split('#')[0] !== renderer) throw new Error('Unauthorized desktop frame');
+      return listener(event, ...args);
+    });
+  };
+  handle('aiomne:desktopUpdate', desktopUpdate);
+  handle('aiomne:getLanguage', () => applyLanguage(readPreference()));
+  handle('aiomne:setLanguage', (_event, raw: unknown) => saveLanguage(raw));
+  handle('aiomne:getState', (): GetStateResult => ({ ok: true, state: currentState() }));
 
-  ipcMain.handle('aiomne:getStatus', async (): Promise<GetStatusResult> => {
+  handle('aiomne:getStatus', async (): Promise<GetStatusResult> => {
     try {
       return { ok: true, status: await agent.getStatus() };
     } catch (err) {
@@ -588,7 +603,7 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('aiomne:updateClient', async (_event, request: unknown): Promise<UpdateResult> => {
+  handle('aiomne:updateClient', async (_event, request: unknown): Promise<UpdateResult> => {
     try {
       const updates = await agent.updateClient(request);
       if (state?.status) {
@@ -602,7 +617,7 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('aiomne:getConfig', async (): Promise<GetConfigResult> => {
+  handle('aiomne:getConfig', async (): Promise<GetConfigResult> => {
     try {
       return { ok: true, config: await agent.getConfig() };
     } catch (err) {
@@ -610,7 +625,7 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('aiomne:saveConfig', async (_event, raw: unknown): Promise<SaveConfigResult> => {
+  handle('aiomne:saveConfig', async (_event, raw: unknown): Promise<SaveConfigResult> => {
     try {
       const patch = sanitizeConfigUpdate(raw);
       const modeBefore = currentState().status?.mode ?? 'plan';
@@ -639,7 +654,7 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('aiomne:setMode', async (_event, raw: unknown): Promise<SetModeResult> => {
+  handle('aiomne:setMode', async (_event, raw: unknown): Promise<SetModeResult> => {
     if (!isAgentMode(raw)) {
       return { ok: false, error: { kind: 'invalid', message: 'mode must be one of plan, edit, bypass' } };
     }
@@ -654,7 +669,7 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('aiomne:getMetrics', async (): Promise<GetMetricsResult> => {
+  handle('aiomne:getMetrics', async (): Promise<GetMetricsResult> => {
     if (paused) return { ok: true, paused: true, at: Date.now(), sample: null };
     try {
       return { ok: true, paused: false, at: Date.now(), sample: await agent.getMetrics() };
@@ -664,14 +679,14 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('aiomne:getLogs', (): GetLogsResult => ({ ok: true, logs: logRing.slice() }));
+  handle('aiomne:getLogs', (): GetLogsResult => ({ ok: true, logs: logRing.slice() }));
 
-  ipcMain.handle('aiomne:setPause', (_event, raw: unknown): SetPauseResult => {
+  handle('aiomne:setPause', (_event, raw: unknown): SetPauseResult => {
     setPausedFlag(Boolean(raw));
     return { ok: true, paused };
   });
 
-  ipcMain.handle('aiomne:setAutostart', (_event, raw: unknown): SetAutostartResult => {
+  handle('aiomne:setAutostart', (_event, raw: unknown): SetAutostartResult => {
     try {
       const wanted = Boolean(raw);
       const next = writeAutostart(wanted);
@@ -684,7 +699,7 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('aiomne:getAutostart', (): SetAutostartResult => {
+  handle('aiomne:getAutostart', (): SetAutostartResult => {
     try {
       autostartCache = readAutostart();
       return { ok: true, ...autostartCache };
@@ -693,7 +708,7 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('aiomne:restart', (): { ok: true } => {
+  handle('aiomne:restart', (): { ok: true } => {
     pushLog('info', 'Restarting the desktop client');
     setTimeout(() => {
       app.relaunch({ args: process.argv.slice(1).filter(arg => arg !== '--tray') });
@@ -702,7 +717,29 @@ function registerIpc(): void {
     return { ok: true };
   });
 
-  ipcMain.handle('aiomne:copyConnectionCode', async (): Promise<CopyConnectionCodeResult> => {
+  handle('aiomne:manageDevices', async (_event, request: unknown): Promise<ApiResult<DeviceList>> => {
+    const before = currentState().status;
+    const offline = { ok: false, error: { kind: 'offline', message: 'Device pairing offline' } } as const;
+    const input = request as { action?: unknown; hub?: unknown; room?: unknown } | null;
+    const enable = input?.action === 'enableEncryption';
+    if (paused || !before?.connected || (enable
+      ? before.encrypted || input.hub !== before.hub || input.room !== before.room
+      : !before.encrypted)) return offline;
+    try {
+      const result = await agent.manageDevices(request);
+      // Enabling encryption reconnects the Agent, so the old socket may
+      // already be gone. This action never returns an invitation or keys.
+      if (enable) return { ok: true, devices: [] };
+      const after = currentState().status;
+      if (paused || !after?.connected || before.hub !== after.hub || before.room !== after.room) return offline;
+      return { ok: true, ...result };
+    } catch (error) {
+      const kind = error instanceof LocalAgentError && error.status === 404 ? 'unsupported' : 'unavailable';
+      return { ok: false, error: { kind, message: 'Device pairing unavailable' } };
+    }
+  });
+
+  handle('aiomne:copyConnectionCode', async (): Promise<CopyConnectionCodeResult> => {
     const before = currentState().status;
     if (paused || !before?.connected) return { ok: false, error: { kind: 'offline' } };
     let code: string;
@@ -728,7 +765,7 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('aiomne:copyText', (_event, raw: unknown): CopyTextResult => {
+  handle('aiomne:copyText', (_event, raw: unknown): CopyTextResult => {
     // Main-process clipboard write: the sandboxed renderer has no clipboard
     // permission and no Node access, and the E2E secret must be copyable.
     if (typeof raw !== 'string' || raw.length === 0 || raw.length > 4096) {
@@ -736,11 +773,9 @@ function registerIpc(): void {
     }
     try {
       clipboard.writeText(raw);
-      // Never log the value itself (it may be a secret); length only.
-      pushLog('info', `Copied a ${raw.length}-character value to the clipboard from Settings`);
       return { ok: true, bytes: raw.length };
     } catch (err) {
-      return { ok: false, error: toApiError(err) };
+      return { ok: false, error: { kind: 'clipboard', message: 'Clipboard unavailable' } };
     }
   });
 }

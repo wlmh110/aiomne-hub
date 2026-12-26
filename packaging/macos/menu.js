@@ -16,6 +16,7 @@ var languageItem, languageMenu, languageWarning, languageChoices = [];
 var overviewItem, overview, overviewOnly, lastCheck;
 var permissionsItem, trayModes, changingMode = false;
 var updatesItem, updatesMenu, updatesLine, autoItem, checkItem;
+var pairingItem, pairingOpen = false, qrVisible = false;
 var modes = ['plan', 'edit', 'bypass'];
 var preference, locale, strings;
 var languageFile = home + '/.aiomne/language.txt';
@@ -50,7 +51,19 @@ var translations = {
     manage: '管理服务器', change: '切换服务器…',
     helperFailed: '连接工具不可用，请检查 Node.js 和下载包中的 Connect.command。',
     offline: '后台连接程序未就绪', unknown: '未知权限',
-    copy: '复制当前连接码', privateCode: '含长期凭据，仅限自己的可信设备',
+    copy: '复制当前连接码', privateCode: '含长期凭据，仅供可信桌面客户端配置服务器',
+    pairing: '设备配对', pairNext: '继续', pairNew: '配对新浏览器', pairName: '设备名称（选填）',
+    pairNotice: '邀请仅限 10 分钟内使用一次，配对后长期有效。权限取设备授权和电脑本机设置中的较低者。只读也能查看会话和文件。给他人看单条会话，请在 WebUI 中分享。',
+    pairPending: '待配对，有效至', pairOnline: '在线', pairOffline: '离线',
+    pairCreate: '生成配对邀请', pairWeb: 'WebUI 地址（默认与服务器同域）',
+    pairTrust: '仅在确认信任此网站时继续。网页可使用授予此浏览器的权限。',
+    pairScan: '请仅用自己的可信设备扫码或打开链接。邀请有效至',
+    pairCopy: '复制配对链接', pairCopied: '已复制配对链接。', pairHide: '隐藏',
+    pairRevoke: '撤销', pairConfirm: '撤销设备后，该浏览器将断开连接，它创建的会话分享也会失效。撤销待用邀请后，链接立即失效。',
+    pairRevoked: '已撤销授权。', pairSaved: '设备权限已更新。', pairEncryption: '请先开启端到端加密再配对。',
+    pairEnable: '开启加密', pairSetup: '在本机生成端到端加密密钥并重连？若其他电脑已有密钥，请取消并使用那台电脑的桌面连接码。',
+    pairEnabled: '已开启端到端加密。重新连接后，请再次打开设备配对。',
+    pairFailed: '未能确认操作结果，请检查服务器和 WebUI 地址后重试。', pairUpgrade: '请更新本机后台程序和服务器后重试。',
     copied: '已复制连接码', copyFailed: '无法复制当前连接码，请检查本机连接后重试。',
     upgrade: '请先更新并重新启动本机后台程序，再复制连接码。', ok: '知道了',
     modes: { plan: '只读', edit: '编辑', bypass: '完全访问' },
@@ -85,7 +98,19 @@ var translations = {
     manage: '管理伺服器', change: '切換伺服器…',
     helperFailed: '連線工具無法使用，請檢查 Node.js 及下載包中的 Connect.command。',
     offline: '背景連線程式尚未就緒', unknown: '未知權限',
-    copy: '複製目前的連線碼', privateCode: '含長期憑證，僅限自己的信任裝置',
+    copy: '複製目前的連線碼', privateCode: '含長期憑證，僅供信任的桌面用戶端設定伺服器',
+    pairing: '裝置配對', pairNext: '繼續', pairNew: '配對新瀏覽器', pairName: '裝置名稱（選填）',
+    pairNotice: '邀請僅限 10 分鐘內使用一次，配對後長期有效。權限以裝置授權和電腦本機設定中較低的權限為準。唯讀也能查看對話和檔案。若要分享單一對話，請在 WebUI 操作。',
+    pairPending: '待配對，有效至', pairOnline: '在線', pairOffline: '離線',
+    pairCreate: '產生配對邀請', pairWeb: 'WebUI 網址（預設與伺服器同網域）',
+    pairTrust: '請確認網站可信再繼續。網站可使用授予此瀏覽器的權限。',
+    pairScan: '請只用自己的信任裝置掃碼或開啟連結。邀請有效至',
+    pairCopy: '複製配對連結', pairCopied: '已複製配對連結。', pairHide: '隱藏',
+    pairRevoke: '撤銷', pairConfirm: '撤銷裝置後，該瀏覽器會中斷連線，透過它建立的對話分享也會失效。撤銷待用邀請後，連結立即失效。',
+    pairRevoked: '已撤銷授權。', pairSaved: '已更新裝置權限。', pairEncryption: '請先開啟端對端加密再配對。',
+    pairEnable: '開啟加密', pairSetup: '在本機產生端對端加密金鑰並重新連線？若其他電腦已有金鑰，請取消並使用該電腦的桌面連線碼。',
+    pairEnabled: '已開啟端對端加密。重新連線後，請再次開啟裝置配對。',
+    pairFailed: '無法確認操作結果，請檢查伺服器和 WebUI 網址後再試。', pairUpgrade: '請先更新本機背景程式及伺服器。',
     copied: '已複製連線碼', copyFailed: '無法複製連線碼，請檢查本機連線再試一次。',
     upgrade: '請先更新並重新啟動本機背景程式，再複製連線碼。', ok: '知道了',
     modes: { plan: '唯讀', edit: '編輯', bypass: '完整存取' },
@@ -120,7 +145,19 @@ var translations = {
     manage: 'Manage server', change: 'Switch server…',
     helperFailed: 'Check Node.js and the Connect.command helper in your download.',
     offline: 'Local agent unavailable', unknown: 'Unknown permissions',
-    copy: 'Copy current connection code', privateCode: 'Long-term credentials. Use only on your trusted devices.',
+    copy: 'Copy current connection code', privateCode: 'Long-term credentials for trusted desktop clients only',
+    pairing: 'Device pairing', pairNext: 'Continue', pairNew: 'Pair a new browser', pairName: 'Device name (optional)',
+    pairNotice: 'Use the invitation once within 10 minutes. Your browser stays paired. Each computer enforces the lower of its local and device permissions. Even read-only access includes conversations and files. Use WebUI to share just one chat.',
+    pairPending: 'Pending until', pairOnline: 'Online', pairOffline: 'Offline',
+    pairCreate: 'Create invitation', pairWeb: 'WebUI address (defaults to your server)',
+    pairTrust: 'Only continue if you trust this site. It can use the permissions granted to this browser.',
+    pairScan: 'Scan or open the link only on your own trusted device. Invitation expires',
+    pairCopy: 'Copy pairing link', pairCopied: 'Pairing link copied.', pairHide: 'Hide',
+    pairRevoke: 'Revoke', pairConfirm: 'Revoking a device also ends its conversation shares. Revoking a pending invitation invalidates its link immediately.',
+    pairRevoked: 'Access revoked.', pairSaved: 'Device permissions updated.', pairEncryption: 'Enable end-to-end encryption before pairing.',
+    pairEnable: 'Enable encryption', pairSetup: 'Generate a room key on this Mac and reconnect? If another computer has a key, cancel and use its desktop connection code.',
+    pairEnabled: 'Encryption enabled. Open device pairing again after reconnecting.',
+    pairFailed: 'Unable to confirm. Check the server and WebUI address and try again.', pairUpgrade: 'Update the local agent and server and try again.',
     copied: 'Connection code copied', copyFailed: 'Could not copy the code. Check the local connection and try again.',
     upgrade: 'Update and restart the local agent to copy a connection code.', ok: 'OK',
     modes: { plan: 'Read only', edit: 'Edit', bypass: 'Full access' },
@@ -170,6 +207,7 @@ function syncLanguage() {
   connectItem.title = strings.connect;
   serverMenu.title = serverItem.title = strings.manage;
   switchItem.title = strings.change;
+  pairingItem.title = strings.pairing;
   copyWarning.title = strings.privateCode;
   refreshItem.title = strings.refresh;
   quitItem.title = strings.quit;
@@ -196,7 +234,7 @@ function chooseLanguage(sender) {
 }
 
 function localRequest(operation, value) {
-  if (['status', 'connection-code', 'mode', 'updates'].indexOf(operation) < 0) return null;
+  if (['status', 'connection-code', 'mode', 'updates', 'devices'].indexOf(operation) < 0) return null;
   var body = {};
   if (operation === 'mode') {
     if (modes.indexOf(value) < 0) return null;
@@ -205,6 +243,9 @@ function localRequest(operation, value) {
     if (value === 'check') body.check = true;
     else if (typeof value === 'boolean') body.enabled = value;
     else return null;
+  } else if (operation === 'devices') {
+    if (!value || ['list', 'create', 'update', 'revoke', 'enableEncryption'].indexOf(value.action) < 0) return null;
+    body = value;
   }
   // Keep the local token out of argv. Ignore curl config and proxies, never
   // follow redirects, and keep the response exclusively in a private pipe.
@@ -213,7 +254,7 @@ function localRequest(operation, value) {
   var config = JSON.parse(ObjC.unwrap(text));
   if (typeof config.token !== 'string' || !/^[a-zA-Z0-9_-]{16,256}$/.test(config.token) ||
       !Number.isInteger(config.port) || config.port < 1 || config.port > 65535) return null;
-  var args = ['-q', '--silent', '--noproxy', '*', '--max-redirs', '0', '--max-time', '2',
+  var args = ['-q', '--silent', '--noproxy', '*', '--max-redirs', '0', '--max-time', operation === 'devices' ? '12' : '2',
     '--header', '@-', '--write-out', '\n%{http_code}'];
   if (operation !== 'status') {
     args.push('--header', 'Content-Type: application/json', '--data', JSON.stringify(body));
@@ -235,7 +276,7 @@ function localRequest(operation, value) {
   if (task.terminationStatus !== 0 || !data || !data.length) return null;
   var raw = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
   var status = raw.slice(-3);
-  if (operation === 'connection-code' && (status === '404' || status === '405' || status === '501')) return { unsupported: true };
+  if ((operation === 'connection-code' || operation === 'devices') && (status === '404' || status === '405' || status === '501')) return { unsupported: true };
   if (status !== '200') return null;
   var response = JSON.parse(raw.slice(0, -4));
   return response.ok === true ? response : null;
@@ -333,6 +374,152 @@ function webURL(hub) {
 
 function serverLabel() {
   return webAddress ? webAddress.replace(/^https?:\/\//, '').slice(0, -1) : '';
+}
+
+// The standalone helper ships as a single JXA file. Keep the invitation and
+// its PNG in memory, never in a menu title, process argument, log or file.
+function pairingDialog(title, detail, buttons, view) {
+  var alert = $.NSAlert.alloc.init;
+  alert.messageText = title;
+  alert.informativeText = detail;
+  if (view) alert.accessoryView = view;
+  buttons.forEach(function (button) { alert.addButtonWithTitle(button); });
+  nativeApp.activateIgnoringOtherApps(true);
+  return Number(alert.runModal) - 1000;
+}
+
+function pairingMessage(message) {
+  pairingDialog(strings.pairing, message, [strings.ok]);
+}
+
+function pairingPopup(labels, index) {
+  var popup = $.NSPopUpButton.alloc.initWithFramePullsDown($.NSMakeRect(0, 0, 380, 30), false);
+  labels.forEach(function (label) { popup.addItemWithTitle(label); });
+  popup.selectItemAtIndex(index);
+  return popup;
+}
+
+function deviceLabel(device) {
+  var label = String(device.name || 'WebUI').replace(/[\r\n\t]/g, ' ').slice(0, 80);
+  return label + ' · ' + device.id.slice(0, 6);
+}
+
+function pairingRequest(before, request) {
+  // A server change in a second desktop window invalidates a pending prompt.
+  var latest = localRequest('status');
+  if (!latest || !latest.connected || !latest.caps || (latest.caps.e2e === 1) === (request.action === 'enableEncryption') ||
+      ['id', 'pid', 'hub', 'room'].some(function (k) { return before[k] !== latest[k]; })) throw Error();
+  var result = localRequest('devices', request);
+  if (result && result.unsupported) throw Error('upgrade');
+  if (!result || !Array.isArray(result.devices) || !result.devices.every(function (d) {
+    return d && /^[\w-]{22}$/.test(d.id) && modes.indexOf(d.mode) >= 0;
+  })) throw Error();
+  return result;
+}
+
+function showPairingCode(reply) {
+  var parts = typeof reply.url === 'string' && /^(https?:\/\/[^#?\s@]+)#connect\/([\w-]{22})\.[\w-]{43}(?:\/[\w%!.~*'()-]+)?$/.exec(reply.url);
+  if (!parts || !reply.devices.some(function (d) { return d.id === parts[2] && !d.pairedAt; }) ||
+      !Number.isSafeInteger(reply.expiresAt) || reply.expiresAt <= Date.now() ||
+      !/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(reply.qr)) throw Error();
+  var data = $.NSData.alloc.initWithBase64EncodedStringOptions(reply.qr.split(',')[1], 0);
+  var image = $.NSImage.alloc.initWithData(data);
+  if (!image || !image.isValid) throw Error();
+  var qr = $.NSImageView.alloc.initWithFrame($.NSMakeRect(0, 0, 280, 280));
+  qr.image = image;
+  qr.imageScaling = 0; // NSImageScaleProportionallyDown
+  var ttl = Math.min(600, (reply.expiresAt - Date.now()) / 1000);
+  if (ttl <= 0) return;
+  // NSAlert runs a nested modal run loop. A default-mode timer won't fire.
+  var end = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(ttl, actions, 'expirePairing:', null, false);
+  $.NSRunLoop.currentRunLoop.addTimerForMode(end, $.NSModalPanelRunLoopMode);
+  qrVisible = true;
+  var pressed;
+  try {
+    var detail = parts[1] + '\n' + strings.pairScan + ' ' + new Date(reply.expiresAt).toLocaleString();
+    pressed = pairingDialog(strings.pairing, detail, [strings.pairHide, strings.pairCopy], qr);
+  } finally {
+    qrVisible = false;
+    end.invalidate;
+    qr.image = null;
+  }
+  if (pressed !== 1 || Date.now() >= reply.expiresAt) return;
+  var board = $.NSPasteboard.generalPasteboard;
+  board.clearContents;
+  if (!board.setStringForType(reply.url, $.NSPasteboardTypeString)) throw Error();
+  pairingMessage(strings.pairCopied);
+}
+
+function editPairing(before, device) {
+  var popup = pairingPopup(modes.map(function (mode) { return strings.modes[mode]; }), device ? modes.indexOf(device.mode) : 0);
+  var title = device ? deviceLabel(device) : strings.pairNew;
+  var view = popup;
+  var nameField, webField;
+  var defaults = webURL(before.hub);
+  var buttons = [strings.cancel, strings.applyMode, strings.pairRevoke];
+  if (!device) {
+    view = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, 380, 152));
+    nameField = $.NSTextField.alloc.initWithFrame($.NSMakeRect(0, 120, 380, 26));
+    nameField.placeholderString = strings.pairName;
+    var label = $.NSTextField.labelWithString(strings.pairWeb);
+    label.frame = $.NSMakeRect(0, 86, 380, 22);
+    webField = $.NSTextField.alloc.initWithFrame($.NSMakeRect(0, 55, 380, 26));
+    webField.placeholderString = defaults;
+    [nameField, label, webField, popup].forEach(function (field) { view.addSubview(field); });
+    buttons = [strings.cancel, strings.pairCreate];
+  }
+  var choice = pairingDialog(title, defaults + ' · ' + String(before.room || '') + '\n' + strings.pairNotice, buttons, view);
+  if (choice === 2 && device) {
+    if (pairingDialog(title, strings.pairConfirm, [strings.cancel, strings.pairRevoke]) !== 1) return;
+    pairingRequest(before, { action: 'revoke', id: device.id });
+    return pairingMessage(strings.pairRevoked);
+  }
+  if (choice !== 1) return;
+  var mode = modes[Number(popup.indexOfSelectedItem)];
+  if (!mode || (device && mode === device.mode)) return;
+  if (mode !== 'plan' && pairingDialog(strings.modes[mode], strings.access[mode] + '\n\n' + strings.pairNotice,
+      [strings.cancel, strings.pairNext]) !== 1) return;
+  if (device) {
+    pairingRequest(before, { action: 'update', id: device.id, mode: mode });
+    return pairingMessage(strings.pairSaved);
+  }
+  var labelText = ObjC.unwrap(nameField.stringValue).trim();
+  var address = ObjC.unwrap(webField.stringValue).trim();
+  if (labelText.length > 80 || address.length > 1024 || (address &&
+      (!/^https?:\/\//i.test(address) || /[?#@\s\\]/.test(address)))) throw Error();
+  if (address && address !== defaults && pairingDialog(address, strings.pairTrust, [strings.cancel, strings.pairNext]) !== 1) return;
+  showPairingCode(pairingRequest(before, { action: 'create', name: labelText, mode: mode, webUrl: address }));
+}
+
+function showPairing() {
+  if (pairingOpen || !current || !current.connected) return;
+  if (!current.caps) return pairingMessage(strings.pairEncryption);
+  var before = current;
+  pairingOpen = true;
+  try {
+    if (before.caps.e2e !== 1) {
+      if (pairingDialog(strings.pairing, serverLabel() + '\n' + strings.pairSetup, [strings.cancel, strings.pairEnable]) !== 1) return;
+      pairingRequest(before, { action: 'enableEncryption', hub: before.hub, room: before.room });
+      return pairingMessage(strings.pairEnabled);
+    }
+    var devices = pairingRequest(before, { action: 'list' }).devices;
+    if (!devices.length) return editPairing(before);
+    var options = devices.map(function (device) {
+      var state = device.pairedAt ? (device.online ? strings.pairOnline : strings.pairOffline)
+        : strings.pairPending + ' ' + new Date(device.expiresAt).toLocaleString();
+      return deviceLabel(device) + ' · ' + strings.modes[device.mode] + ' · ' + state;
+    });
+    var select = pairingPopup([strings.pairNew].concat(options), 0);
+    if (pairingDialog(strings.pairing, serverLabel() + ' · ' + String(before.room || '') + '\n\n' + strings.pairNotice,
+        [strings.cancel, strings.pairNext], select) !== 1) return;
+    var index = Number(select.indexOfSelectedItem);
+    if (index === 0 || devices[index - 1]) editPairing(before, devices[index - 1]);
+  } catch (error) {
+    pairingMessage(error.message === 'upgrade' ? strings.pairUpgrade : strings.pairFailed);
+  } finally {
+    pairingOpen = false;
+    refresh();
+  }
 }
 
 function createModeMenu(context) {
@@ -528,6 +715,7 @@ function createOverview() {
     status: label(52, 456, 346, 33, 22, true),
     time: label(53, 434, 450, 20, 12, false),
     reload: button(416, 450, 106, 'update:'),
+    pairing: button(22, 16, 164, 'showPairing:'),
     connect: button(192, 16, 180, 'connectToServer:'),
     open: button(378, 16, 144, 'openConsole:')
   };
@@ -587,6 +775,8 @@ function renderOverview(status, canConnect) {
   ui.changeMode.enabled = canChangeMode();
   ui.detail.stringValue = knownMode ? modeDescription(mode) : current ? strings.unknown : strings.offline;
   ui.reload.title = strings.reload;
+  ui.pairing.title = strings.pairing;
+  ui.pairing.enabled = !!current && current.connected === true && !pairingOpen;
   ui.connect.title = hasServer ? strings.change : strings.connect;
   ui.connect.enabled = canConnect;
   ui.open.title = strings.open;
@@ -635,6 +825,7 @@ function renderStatus() {
   permissionsItem.enabled = canChangeMode();
   renderModes(trayModes);
   openItem.enabled = Boolean(webAddress);
+  pairingItem.enabled = !!current && current.connected === true && !pairingOpen;
   statusLine.title = status;
   modeLine.title = current ? String(current.name || name).slice(0, 48) + ' · ' + (strings.modes[current.mode] || strings.unknown) : strings.offline;
   connectItem.hidden = hasServer;
@@ -756,6 +947,10 @@ function runBundledMenu(argv) {
     superclass: 'NSObject',
     methods: {
       'showOverview:': { types: ['void', ['id']], implementation: showOverview },
+      'showPairing:': { types: ['void', ['id']], implementation: showPairing },
+      'expirePairing:': { types: ['void', ['id']], implementation: function () {
+        if (qrVisible) nativeApp.abortModal;
+      } },
       'showModes:': { types: ['void', ['id']], implementation: showModes },
       'chooseMode:': { types: ['void', ['id']], implementation: chooseMode },
       'toggleUpdates:': { types: ['void', ['id']], implementation: function () { requestUpdate(false); } },
@@ -803,6 +998,7 @@ function createMenu() {
   modeLine = item('');
   menu.addItem($.NSMenuItem.separatorItem);
   overviewItem = item('', 'showOverview:');
+  pairingItem = item('', 'showPairing:');
   permissionsItem = item('');
   trayModes = createModeMenu(false);
   permissionsItem.submenu = trayModes.menu;

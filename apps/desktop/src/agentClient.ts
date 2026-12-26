@@ -23,7 +23,7 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import type { AgentConfig, AgentMode, AgentStatus, ClientUpdates, ConfigUpdate, MetricsSample, UpdateRequest } from './shared.js';
+import type { AgentConfig, AgentMode, AgentStatus, ClientUpdates, ConfigUpdate, DeviceList, MetricsSample, UpdateRequest } from './shared.js';
 import { DEFAULT_LOCAL_PORT, isAgentMode } from './shared.js';
 
 /** `~/.aiomne/local-token.json` on the current machine. */
@@ -136,6 +136,7 @@ function normalizeStatus(raw: RawStatus): AgentStatus {
     room: asString(raw.room),
     mode: isAgentMode(raw.mode) ? raw.mode : 'plan',
     editRestricted: asRecord(raw.caps)?.['mode.editRestricted'] === 1,
+    encrypted: asRecord(raw.caps)?.e2e === 1,
     connected: raw.connected === true,
     configured: typeof raw.configured === 'boolean' ? raw.configured : undefined,
   };
@@ -232,8 +233,20 @@ function requestJson<T>(opts: JsonRequestOptions): Promise<T> {
         res.on('end', () => {
           const status = res.statusCode ?? 0;
           const text = Buffer.concat(chunks).toString('utf8');
-          // This endpoint returns long-lived credentials. Never include any
-          // part of the response in errors, even for malformed replies.
+          // Never include credentials or invitations in error messages.
+          if (pathname === '/devices') {
+            if (status === 200) {
+              try {
+                const result = JSON.parse(text);
+                if (result?.ok === true && Array.isArray(result.devices)) {
+                  resolve(result as T);
+                  return;
+                }
+              } catch { /* sanitized error below */ }
+            }
+            reject(new LocalAgentError('http', 'Device pairing unavailable', status));
+            return;
+          }
           if (pathname === '/connection-code') {
             if (status === 200) {
               try {
@@ -358,6 +371,29 @@ export class AgentClient {
     const updates = response?.ok === true && normalizeUpdates(response.updates);
     if (!updates) throw new LocalAgentError('invalid', 'Invalid client update status');
     return updates;
+  }
+
+  async manageDevices(request: unknown): Promise<DeviceList> {
+    const input = asRecord(request);
+    const fields = Object.keys(input ?? {});
+    const validId = typeof input?.id === 'string' && /^[\w-]{22}$/.test(input.id);
+    const valid = input && (
+      (input.action === 'enableEncryption' && fields.length === 3 && typeof input.hub === 'string' && typeof input.room === 'string') ||
+      (input.action === 'list' && fields.length === 1) ||
+      (input.action === 'update' && validId && isAgentMode(input.mode) && fields.length === 3) ||
+      (input.action === 'revoke' && validId && fields.length === 2) ||
+      (input.action === 'create' && isAgentMode(input.mode) && typeof input.name === 'string' &&
+        input.name.length <= 80 && (fields.length === 3 || (fields.length === 4 && typeof input.webUrl === 'string')))
+    );
+    if (!valid) throw new LocalAgentError('invalid', 'Invalid device action');
+    const { port, token } = await this.readToken();
+    const result = await requestJson<DeviceList>({
+      port, token, method: 'POST', pathname: '/devices', body: input, timeoutMs: 15000,
+    });
+    const devices = result.devices.map(({ id, name, mode, createdAt, expiresAt, pairedAt, online }) =>
+      ({ id, name, mode, createdAt, expiresAt, pairedAt, online }));
+    const { url, qr, expiresAt } = result;
+    return input.action === 'create' ? { devices, url, qr, expiresAt } : { devices };
   }
 
   /** Only called when the user explicitly requests a clipboard copy. */

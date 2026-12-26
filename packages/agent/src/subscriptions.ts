@@ -14,7 +14,7 @@
 // live control-run output (`ai.send` / `ai.queue` / `ai.interrupt`) whose
 // synthetic seqs live in the `LIVE_SEQ_BASE` domain (see ai/control.ts). Both
 // are classified AiEvents; the hub assigns its own monotonic wire seq on top.
-import type { ErrorCode, EventFrame, ServerFrame, SubFrame, UnsubFrame } from '@aiomne/protocol';
+import type { AgentMode, ErrorCode, EventFrame, ServerFrame, SubFrame, UnsubFrame } from '@aiomne/protocol';
 import type { AiRegistry } from './ai/index.js';
 import type { LogBus } from './logbus.js';
 import type { MetricsSampler } from './metrics.js';
@@ -34,6 +34,8 @@ export interface SubscriptionDeps {
 interface SubState {
   subId: string;
   topic: string;
+  deviceKey?: CryptoKey;
+  requestIv?: string;
   seq: number;
   cleanup: () => void;
 }
@@ -47,11 +49,11 @@ export class SubscriptionManager {
   private subs = new Map<string, SubState>();
 
   constructor(
-    private readonly send: (frame: ServerFrame) => void,
+    private readonly send: (frame: ServerFrame, deviceKey?: CryptoKey, active?: () => boolean) => void,
     private readonly deps: SubscriptionDeps,
   ) {}
 
-  handleSub(frame: SubFrame): void {
+  handleSub(frame: SubFrame, deviceKey?: CryptoKey, requestIv?: string, mode?: AgentMode): void {
     const id = typeof frame.id === 'string' ? frame.id : '';
     const topic = typeof frame.topic === 'string' ? frame.topic : '';
     if (!id) {
@@ -61,13 +63,21 @@ export class SubscriptionManager {
     const args = (frame.args || {}) as Record<string, unknown>;
     const since = Number.isFinite(Number(frame.since)) ? Number(frame.since) : 0;
 
+    // A topic ID is a routing identifier, never a credential. Check scope
+    // before acknowledging or replaying the terminal/watcher buffer.
+    if ((topic.startsWith('pty.') && (mode !== 'bypass' ||
+        (frame.device && !this.deps.ptys.ownedBy(topic.slice(4), frame.device.id)))) ||
+        (topic.startsWith('watch.') && frame.device && !this.deps.watchers.ownedBy(topic.slice(6), frame.device.id))) {
+      this.sendError('MODE_DENIED', 'subscription not authorized');
+      return;
+    }
     // Validate before acking, so a typo'd topic is reported as an error frame.
     const kind = this.validateTopic(topic);
     if (!kind) return;
 
     // A second sub with the same id replaces the old one (hub retry semantics).
     if (this.subs.has(id)) this.stop(id);
-    const sub: SubState = { subId: id, topic, seq: 0, cleanup: () => {} };
+    const sub: SubState = { subId: id, topic, deviceKey, requestIv, seq: 0, cleanup: () => {} };
     this.subs.set(id, sub);
     this.send({ type: 'sub_ok', id, subId: id, seq: 0 });
     try {
@@ -208,10 +218,11 @@ export class SubscriptionManager {
   }
 
   private emit(sub: SubState, topic: string, data: unknown): void {
-    if (!this.subs.has(sub.subId)) return;
+    if (this.subs.get(sub.subId) !== sub) return;
     sub.seq += 1;
-    const frame: EventFrame = { type: 'event', subId: sub.subId, topic, seq: sub.seq, data };
-    this.send(frame);
+    const frame: EventFrame = { type: 'event', subId: sub.subId, topic, seq: sub.seq,
+      data: sub.deviceKey ? { kind: 'event', requestIv: sub.requestIv, data } : data };
+    this.send(frame, sub.deviceKey, () => this.subs.get(sub.subId) === sub);
   }
 
   private stop(subId: string): void {

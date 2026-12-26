@@ -62,7 +62,10 @@ $DesktopDir = Join-Path $RepoRoot 'apps\desktop'
 $DesktopBuild = Join-Path $DesktopDir 'build.cjs'
 $DesktopPkg = Join-Path $DesktopDir 'package.json'
 $ElectronBuilderCli = Join-Path $RepoRoot 'node_modules\electron-builder\cli.js'
-$ElectronPkg = Join-Path $RepoRoot 'node_modules\electron\package.json'
+$ElectronPkg = Join-Path $RepoRoot 'apps\desktop\node_modules\electron\package.json'
+if (-not (Test-Path -LiteralPath $ElectronPkg)) {
+    $ElectronPkg = Join-Path $RepoRoot 'node_modules\electron\package.json'
+}
 $EsbuildJs = Join-Path $RepoRoot 'node_modules\esbuild\bin\esbuild'
 $AgentEntry = Join-Path $RepoRoot 'packages\agent\src\index.ts'
 $AgentSourceDir = Join-Path $ScriptRoot 'agent'

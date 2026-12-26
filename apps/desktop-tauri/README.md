@@ -61,7 +61,9 @@ remains the minimal toolchain-check wrapper around `tauri build`.
 
 ## Tray + window behaviour (Electron parity)
 
-After connecting, use **Settings → Connection code → Copy current code**. The Windows
+To access WebUI, use [Device pairing](../desktop/README.md#pair-a-browser).
+After connecting, use **Settings → Current server → Copy current code** to
+configure another trusted desktop client. The Windows
 app requests the code through the authenticated local API and writes it directly
 to the clipboard. It requests exclusion from Windows clipboard history and cloud
 sync. Other clipboard managers may still retain it. The code contains reusable

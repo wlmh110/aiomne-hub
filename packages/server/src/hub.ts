@@ -11,20 +11,22 @@
  * - drop events for slow UIs (bufferedAmount > 8 MB) and tell them with a gap;
  * - clean every route up when a UI or agent disconnects.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
 import {
   PROTOCOL_VERSION,
+  effectiveMode,
   opNeedsFullAccess,
+  opNeedsWrite,
   type AgentInfo,
   type CancelFrame,
   type Capabilities,
   type ClientFrame,
   type CmdFrame,
+  type DeviceGrant,
   type ErrorCode,
   type ErrorFrame,
   type EventFrame,
-  type PeersFrame,
   type PingFrame,
   type ResultFrame,
   type ServerFrame,
@@ -32,7 +34,7 @@ import {
   type SubOkFrame,
   type UnsubFrame,
 } from '@aiomne/protocol';
-import { LinkStore, linkState, envelope, type Link } from './link-store.js';
+import { LinkStore, linkState, envelope, verifyDevice, type Device, type Link } from './link-store.js';
 import { EventRing, type RingItem } from './ring.js';
 
 /** Hub implementation version reported by `hub.info` / `/api/v1/health`. */
@@ -87,6 +89,7 @@ interface Room {
 interface Guest {
   id: string;
   ws: WebSocket;
+  permission: Link['permission'];
   timer?: NodeJS.Timeout;
   allowance: number;
   last: number;
@@ -176,6 +179,7 @@ export class Hub {
 
   private readonly links: LinkStore;
   private readonly guests = new Map<string, Guest>();
+  private readonly paired = new Map<WebSocket, Device>();
 
   constructor(opts: HubOptions) {
     this.links = new LinkStore(opts.linkFile);
@@ -186,7 +190,8 @@ export class Hub {
 
   /* ------------------------------------------------------------- lifecycle */
 
-  onConnection(ws: WebSocket): void {
+  onConnection(ws: WebSocket, browser = false): void {
+    let challenge: { id: string; nonce: string } | undefined;
     let guest: Guest | undefined;
     let bridge: Peer | undefined;
     let room: Room | null = null;
@@ -197,6 +202,8 @@ export class Hub {
     ws.on('error', (err: Error) => this.log(`socket error: ${err.message}`));
 
     ws.on('message', (raw: WebSocket.RawData) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (!role && !guest && !bridge && Buffer.byteLength(String(raw)) > 32768) return ws.close(4002, 'handshake too large');
       let parsed: unknown;
       try {
         parsed = JSON.parse(String(raw));
@@ -211,12 +218,36 @@ export class Hub {
       const fields = parsed as Record<string, unknown>;
       if (ws.readyState !== WebSocket.OPEN) return;
       if (guest) return this.onGuest(guest, fields);
+      if (challenge) {
+        const { id, nonce } = challenge;
+        challenge = undefined;
+        const device = this.validDevice(id);
+        if (!device || fields.type !== 'device.auth' || !verifyDevice(device, nonce, fields.signature))
+          return ws.close(4003, 'device authorization invalid');
+        clearTimeout(helloTimer);
+        room = this.getRoom(device.room, this.token);
+        role = 'ui';
+        this.paired.set(ws, device);
+        selfId = this.acceptUi(ws, room);
+        return;
+      }
       if (bridge) {
         if (room && bridge.bridge === ws && fields.type === 'result' &&
             typeof fields.id === 'string' && this.inFlight.get(fields.id)?.shareSocket === ws)
           this.onAgentResult(bridge, room, fields as unknown as ResultFrame, ws);
         return;
       }
+      if (!role && fields.type === 'device.hello') {
+        if (typeof fields.id !== 'string' || !/^[\w-]{22}$/.test(fields.id))
+          return ws.close(4003, 'device authorization invalid');
+        challenge = { id: fields.id, nonce: randomBytes(32).toString('base64url') };
+        ws.send(JSON.stringify({ type: 'device.challenge', nonce: challenge.nonce }));
+        return;
+      }
+      // Browsers use a one-time link or a per-device signature. Deployment
+      // credentials are reserved for native agents and administrative clients.
+      if (browser && (fields.type === 'share.bridge' || fields.type === 'hello'))
+        return ws.close(4003, 'pair this browser in the desktop app');
       if (!role && fields.type === 'share.bridge') {
         clearTimeout(helloTimer);
         if (fields.token !== this.token || typeof fields.room !== 'string' || typeof fields.agentId !== 'string')
@@ -235,21 +266,29 @@ export class Hub {
       if (!role && fields.type === 'link.open') {
         clearTimeout(helloTimer);
         try {
+          if (fields.kind === 'pair') {
+            const device = this.validDevice(fields.id);
+            if (!device) throw new Error();
+            const ready = this.links.bindDevice(device, fields);
+            ws.send(JSON.stringify(ready));
+            ws.close(1000);
+            return;
+          }
+          const ownerId = typeof fields.id === 'string' && this.links.get(fields.id)?.deviceId;
+          if (ownerId && !this.validDevice(ownerId)?.pairedAt) throw new Error();
           const { link, box, ticket } = this.links.claim(fields);
-          const { id, kind, permission, expiresAt } = link;
+          const { id, kind, expiresAt } = link;
+          const permission = this.guestPermission(link);
           if (linkState(link) !== 'online') {
             ws.close(4101, 'expired');
             return;
           }
-          if (kind === 'share') {
-            const prev = this.guests.get(id);
-            if (prev) this.endGuest(prev, 'replaced');
-            guest = { id, ws, allowance: 8, last: Date.now() };
-            this.guests.set(id, guest);
-            this.scheduleExpiry(guest, link);
-          }
+          const prev = this.guests.get(id);
+          if (prev) this.endGuest(prev, 'replaced');
+          guest = { id, ws, permission, allowance: 8, last: Date.now() };
+          this.guests.set(id, guest);
+          this.scheduleExpiry(guest, link);
           ws.send(JSON.stringify({ type: 'link.ready', id, kind, permission, expiresAt, box, ticket }));
-          if (kind === 'pair') ws.close(1000);
         } catch { ws.close(4100, 'invalid or used link'); }
         return;
       }
@@ -262,11 +301,11 @@ export class Hub {
           this.send(ws, this.errorFrame('BAD_REQUEST', 'already greeted'));
           return;
         }
-        if (typeof frame.room !== 'string' || !frame.room) {
+        if (typeof frame.room !== 'string' || !frame.room || frame.room.length > 256) {
           ws.close(4002, 'room required');
           return;
         }
-        if (frame.token !== this.token) {
+        if (frame.token !== this.token || (frame.role !== 'agent' && frame.role !== 'ui')) {
           ws.close(4003, 'bad token');
           return;
         }
@@ -302,6 +341,7 @@ export class Hub {
         return;
       }
       if (role === 'ui') this.onUiFrame(ws, room, frame as ClientFrame);
+      else if (fields.type === 'device.manage') this.onDeviceManage(ws, room, selfId, fields);
       else this.onAgentFrame(ws, room, selfId, frame as ClientFrame | AgentInboundFrame);
     });
 
@@ -322,6 +362,61 @@ export class Hub {
       else if (role === 'ui') this.cleanupUi(ws, room);
       this.dropRoomIfEmpty(room);
     });
+  }
+
+  private validDevice(id: unknown): Device | undefined {
+    const device = this.links.device(id);
+    if (!device || (this.allowedRooms && !this.allowedRooms.has(device.room)) ||
+        device.roomKey !== this.roomKey(device.room, this.token)) return;
+    return device;
+  }
+
+  private onDeviceManage(ws: WebSocket, room: Room, selfId: string, fields: Record<string, unknown>): void {
+    const peer = this.peerFor(room, selfId, ws);
+    const { requestId, action, id } = fields;
+    if (!peer || typeof requestId !== 'string' || !requestId || requestId.length > 80) return;
+    const response = { type: 'device.result', requestId };
+    try {
+      if (!supportsDevices(peer.info)) throw new Error('请在本地客户端开启端到端加密。');
+      const online = new Set([...this.paired.values()].map(d => d.id));
+      const data = this.links.manageDevice(room.key, room.room, fields, key => online.has(key));
+      if (action === 'revoke' || action === 'update') {
+        // Stop routes synchronously. Do not wait for the WebSocket close
+        // handshake, which can take seconds and can race queued events.
+        for (const [ui, device] of this.paired) {
+          if (device.id !== id || device.roomKey !== room.key) continue;
+          this.cleanupUi(ui, room, true);
+          if (action === 'revoke') ui.close(4003, 'device revoked');
+          else ui.close(4102, 'permissions changed');
+        }
+        for (const guest of this.guests.values()) {
+          if (this.links.get(guest.id)?.deviceId === id) this.notifyGuest(guest.id);
+        }
+      }
+      ws.send(JSON.stringify({ ...response, ok: true, ...data }));
+    } catch (e) {
+      ws.send(JSON.stringify({ ...response, ok: false, error: e instanceof Error ? e.message : '设备操作失败。' }));
+    }
+  }
+
+  private mayWriteShare(link: Link): boolean {
+    const agent = this.peerById(link.roomKey, link.agentId);
+    if (!link.deviceId) return agent?.info.mode !== 'plan';
+    const owner = this.validDevice(link.deviceId);
+    return !!(owner?.pairedAt && owner.roomKey === link.roomKey && agent && supportsDevices(agent.info) &&
+      agent.info.caps['ai.sessionShare'] && effectiveMode(agent.info.mode, owner.mode) !== 'plan');
+  }
+
+  private guestPermission(link: Link) {
+    return this.mayWriteShare(link) ? link.permission : 'read';
+  }
+
+  private refreshAgentGuests(roomKey: string, agentId: string): void {
+    for (const guest of this.guests.values()) {
+      const link = this.links.get(guest.id);
+      if (link?.roomKey === roomKey && link.agentId === agentId && guest.permission !== this.guestPermission(link))
+        this.notifyGuest(guest.id);
+    }
   }
 
   private scheduleExpiry(guest: Guest, link: Link): void {
@@ -356,7 +451,9 @@ export class Hub {
     const link = this.links.get(id);
     if (!link || linkState(link) !== 'online') return this.endGuest(guest, link ? linkState(link) : 'revoked');
     this.scheduleExpiry(guest, link);
-    const { permission, expiresAt } = link;
+    const { expiresAt } = link;
+    const permission = this.guestPermission(link);
+    guest.permission = permission;
     if (permission === 'read') this.cancelGuest(guest, true);
     if (guest.ws.readyState === WebSocket.OPEN)
       guest.ws.send(JSON.stringify({ type: 'link.status', state: 'online', permission, expiresAt }));
@@ -376,10 +473,13 @@ export class Hub {
     }
     const bad = (error: string) => this.send(ws, this.resultError(id, 'BAD_REQUEST', error));
     const { permission, expiresAt, roomKey, agentId, grant } = link;
-    if (op === 'share.send' && permission !== 'write') return bad('会话为只读');
+    const owner = link.deviceId ? this.validDevice(link.deviceId) : undefined;
+    if (link.deviceId && (!owner?.pairedAt || owner.roomKey !== roomKey)) return this.endGuest(guest, 'revoked');
+    if (op === 'share.send' && this.guestPermission(link) !== 'write') return bad('会话为只读');
     const agent = agentId && this.peerById(roomKey, agentId);
     const shareSocket = agent && (agent.info.caps['ai.sessionShare'] ? agent.ws : agent.bridge);
-    if (!agentId || !agent || !shareSocket || shareSocket.readyState !== WebSocket.OPEN || !agent.info.caps.e2e)
+    if (!agentId || !agent || !shareSocket || shareSocket.readyState !== WebSocket.OPEN || !agent.info.caps.e2e ||
+        (owner && (!supportsDevices(agent.info) || shareSocket !== agent.ws)))
       return bad('分享者的电脑暂时离线，请稍后重试。');
     if (op === 'share.send' && agent.info.mode === 'plan') return bad('此电脑为只读');
     const now = Date.now();
@@ -397,7 +497,7 @@ export class Hub {
     }, 45000);
     timeout.unref();
     this.inFlight.set(rid, { guest, shareSocket, writing: op === 'share.send', ui: ws, uiId: id, roomKey, agentId, timeout });
-    this.send(shareSocket, { type: 'cmd', id: rid, to: agentId, op,
+    this.send(shareSocket, { type: 'cmd', id: rid, to: agentId, op, device: deviceGrant(owner),
       args: { linkId: guest.id, permission, expiresAt, grant, body } });
   }
 
@@ -431,12 +531,20 @@ export class Hub {
     return peer && peer.ws === ws ? peer : undefined;
   }
 
-  private peerList(room: Room): AgentInfo[] {
-    return [...room.agents.values()].map((peer) => cloneAgentInfo(peer.info));
+  private peerList(room: Room, ui?: WebSocket): AgentInfo[] {
+    const device = ui && this.paired.get(ui);
+    const peers: AgentInfo[] = [];
+    for (const { info } of room.agents.values()) {
+      if (device && !supportsDevices(info)) continue;
+      const view = cloneAgentInfo(info);
+      if (device) view.mode = effectiveMode(info.mode, device.mode);
+      peers.push(view);
+    }
+    return peers;
   }
 
   private dropRoomIfEmpty(room: Room): void {
-    if (room.agents.size === 0 && room.uis.size === 0) this.rooms.delete(room.key);
+    if (this.rooms.get(room.key) === room && room.agents.size === 0 && room.uis.size === 0) this.rooms.delete(room.key);
   }
 
   /* -------------------------------------------------------------- handshake */
@@ -454,6 +562,8 @@ export class Hub {
       connections: 1,
     };
     if (supplied.mode === 'plan' || supplied.mode === 'edit' || supplied.mode === 'bypass') info.mode = supplied.mode;
+    if (supportsDevices(info) && typeof supplied.deviceChannel === 'string' && /^[\w-]{22}$/.test(supplied.deviceChannel))
+      info.deviceChannel = supplied.deviceChannel;
 
     const peer: Peer = { info, ws, rings: new Map(), seqCounter: new Map() };
     if (room.agents.has(info.id)) this.log(`agent reconnected: ${info.id.slice(0, 8)} room=${room.room}`);
@@ -461,6 +571,7 @@ export class Hub {
     room.agents.set(info.id, peer);
     this.send(ws, { type: 'hello_ok', protocolVersion: PROTOCOL_VERSION, self: info.id, peers: this.peerList(room) });
     this.broadcastPeers(room);
+    this.refreshAgentGuests(room.key, info.id);
     this.log(`agent online: ${info.name} (${info.id.slice(0, 8)}) caps=[${Object.keys(info.caps).join(',')}] room=${room.room}`);
     return info.id;
   }
@@ -468,14 +579,13 @@ export class Hub {
   private acceptUi(ws: WebSocket, room: Room, client?: string): string {
     const id = randomUUID();
     room.uis.set(ws, id);
-    this.send(ws, { type: 'hello_ok', protocolVersion: PROTOCOL_VERSION, self: id, peers: this.peerList(room) });
+    this.send(ws, { type: 'hello_ok', protocolVersion: PROTOCOL_VERSION, self: id, peers: this.peerList(room, ws) });
     this.log(`ui online: ${client || id.slice(0, 8)} room=${room.room} agents=${room.agents.size}`);
     return id;
   }
 
   private broadcastPeers(room: Room): void {
-    const frame: PeersFrame = { type: 'peers', peers: this.peerList(room) };
-    for (const ui of room.uis.keys()) this.send(ui, frame);
+    for (const ui of room.uis.keys()) this.send(ui, { type: 'peers', peers: this.peerList(room, ui) });
   }
 
 /* ------------------------------------------------------------ frame utils */
@@ -537,26 +647,37 @@ export class Hub {
     if (to === 'hub') return this.onHubOp(ui, room, cmd);
     if (op.startsWith('share.')) return void this.send(ui, this.resultError(id, 'BAD_REQUEST', 'guest only'));
     const target = room.agents.get(to);
-    if (!target) return void this.send(ui, this.resultError(id, 'UNKNOWN_AGENT', `unknown agent ${to}`));
+    const device = this.paired.get(ui);
+    if (!target || (device && !supportsDevices(target.info)))
+      return void this.send(ui, this.resultError(id, 'UNKNOWN_AGENT', 'agent unavailable'));
+    const mode = device ? effectiveMode(target.info.mode, device.mode) : target.info.mode;
     // Operation names and the machine's declared mode are visible even with E2E.
-    if (target.info.mode !== 'bypass' && opNeedsFullAccess(op)) {
+    if (mode !== 'bypass' && opNeedsFullAccess(op)) {
       return void this.send(ui, this.resultError(id, 'MODE_DENIED', `${op} requires full access (bypass) on this agent`));
     }
+    if (mode === 'plan' && opNeedsWrite(op))
+      return void this.send(ui, this.resultError(id, 'MODE_DENIED', 'read-only access'));
+    if (device && !sealedRequest(cmd.args))
+      return void this.send(ui, this.resultError(id, 'MODE_DENIED', 'encrypted request required'));
     // Hub-scoped routing id so two UIs can both use "r1".
     const rid = randomUUID();
     this.inFlight.set(rid, { roomKey: room.key, agentId: target.info.id, ui, uiId: id });
-    this.send(target.ws, { type: 'cmd', id: rid, to: target.info.id, op, args: cmd.args ?? {} });
+    this.send(target.ws, { type: 'cmd', id: rid, to: target.info.id, op, args: cmd.args ?? {}, device: deviceGrant(device) });
   }
 
   private onHubOp(ui: WebSocket, room: Room, cmd: CmdFrame): void {
     const id = typeof cmd.id === 'string' ? cmd.id : '';
     if (cmd.op.startsWith('hub.link.')) {
       const args = (cmd.args ?? {}) as Record<string, unknown>;
-      const peer = typeof args.agentId === 'string' ? room.agents.get(args.agentId) : undefined;
-      const agent = peer?.bridge?.readyState === WebSocket.OPEN
+      const device = this.paired.get(ui);
+      const agentId = cmd.op === 'hub.link.create' ? args.agentId :
+        typeof args.id === 'string' ? this.links.get(args.id)?.agentId : undefined;
+      const peer = typeof agentId === 'string' ? room.agents.get(agentId) : undefined;
+      const agent = device ? (peer && supportsDevices(peer.info) ? peer.info : undefined)
+        : peer?.bridge?.readyState === WebSocket.OPEN
         ? { ...peer.info, caps: { ...peer.info.caps, 'ai.sessionShare': 1 } } : peer?.info;
       try {
-        const data = this.links.manage(room.key, cmd.op, args, agent);
+        const data = this.links.manage(room.key, cmd.op, args, agent, device, link => this.mayWriteShare(link));
         if (typeof args.id === 'string' && cmd.op !== 'hub.link.list') this.notifyGuest(args.id);
         this.send(ui, { type: 'result', id, ok: true, data });
       } catch (e) {
@@ -564,7 +685,7 @@ export class Hub {
       }
       return;
     }
-    if (cmd.op === 'hub.peers') return void this.send(ui, { type: 'result', id, ok: true, data: this.peerList(room) });
+    if (cmd.op === 'hub.peers') return void this.send(ui, { type: 'result', id, ok: true, data: this.peerList(room, ui) });
     if (cmd.op === 'hub.ping') return void this.send(ui, { type: 'result', id, ok: true, data: { at: Date.now() } });
     if (cmd.op === 'hub.info') return void this.send(ui, { type: 'result', id, ok: true, data: this.hubInfo(room) });
     this.send(ui, this.resultError(id, 'UNKNOWN_OP', `unknown hub op ${cmd.op}`));
@@ -583,8 +704,18 @@ export class Hub {
       return;
     }
     const target = room.agents.get(to);
-    if (!target) {
-      this.send(ui, this.errorFrame('UNKNOWN_AGENT', `unknown agent ${to}`));
+    const device = this.paired.get(ui);
+    if (!target || (device && !supportsDevices(target.info))) {
+      this.send(ui, this.errorFrame('UNKNOWN_AGENT', 'agent unavailable'));
+      return;
+    }
+    if (device && !sealedRequest(frame.args)) {
+      this.send(ui, this.errorFrame('MODE_DENIED', 'encrypted subscription required'));
+      return;
+    }
+    const mode = device ? effectiveMode(target.info.mode, device.mode) : target.info.mode;
+    if (topic.startsWith('pty.') && mode !== 'bypass') {
+      this.send(ui, this.errorFrame('MODE_DENIED', 'terminal output requires full access'));
       return;
     }
     const rid = randomUUID();
@@ -593,7 +724,9 @@ export class Hub {
     // For ai.session, since is the provider's per-conversation transcript
     // cursor. Only the agent can interpret it (the arguments may be sealed).
     // Never compare it to hub transport sequences, even for pre-ack events.
-    const replaySince = topic === 'ai.session' ? null : since;
+    // Each device has a unique encryption key. Its subscriptions use the
+    // source's own cursor and never consume room-wide ciphertext.
+    const replaySince = device || topic === 'ai.session' ? null : since;
     const route: SubRoute = {
       rid,
       roomKey: room.key,
@@ -610,7 +743,7 @@ export class Hub {
       gapTimer: null,
     };
     this.subs.set(rid, route);
-    const forwarded: SubFrame = { type: 'sub', id: rid, to: target.info.id, topic };
+    const forwarded: SubFrame = { type: 'sub', id: rid, to: target.info.id, topic, device: deviceGrant(device) };
     if (frame.args && typeof frame.args === 'object') forwarded.args = frame.args;
     if (since !== null) forwarded.since = since;
     this.send(target.ws, forwarded);
@@ -668,7 +801,7 @@ export class Hub {
       const link = this.links.get(entry.guest.id);
       if (!link || this.guests.get(entry.guest.id) !== entry.guest || linkState(link) !== 'online')
         return this.notifyGuest(entry.guest.id);
-      if (frame.ok && (!entry.writing || link.permission === 'write')) {
+      if (frame.ok && (!entry.writing || this.guestPermission(link) === 'write')) {
         try {
           const data = envelope(frame.data, 2 * 1024 * 1024);
           this.send(entry.ui, { type: 'result', id: entry.uiId, ok: true, data });
@@ -708,11 +841,13 @@ export class Hub {
   private onAgentEvent(peer: Peer, room: Room, frame: EventFrame): void {
     const topic = typeof frame.topic === 'string' ? frame.topic : '';
     if (!topic) return;
+    const route = this.subs.get(frame.subId);
+    if (!route || route.topic !== topic || route.roomKey !== room.key || route.agentId !== peer.info.id) return;
     const seq = (peer.seqCounter.get(topic) ?? 0) + 1;
     peer.seqCounter.set(topic, seq);
     // All conversations share the ai.session topic. Replaying that ring
     // would deliver another conversation's events to a new subscriber.
-    if (topic !== 'ai.session') {
+    if (topic !== 'ai.session' && !this.paired.has(route.ui)) {
       let ring = peer.rings.get(topic);
       if (!ring) {
         ring = new EventRing<unknown>(MAX_EVENTS_PER_TOPIC, RING_TTL_MS);
@@ -721,10 +856,6 @@ export class Hub {
       ring.push(seq, frame.data);
     }
 
-    const subId = typeof frame.subId === 'string' ? frame.subId : '';
-    if (!subId) return;
-    const route = this.subs.get(subId);
-    if (!route || route.roomKey !== room.key || route.agentId !== peer.info.id) return;
     const event: EventFrame = { type: 'event', subId: route.rid, topic, seq, data: frame.data };
     if (!route.acked) route.pending.push(event);
     else this.deliverEvent(route, event);
@@ -815,15 +946,21 @@ export class Hub {
 
   /* --------------------------------------------------------------- cleanup */
 
-  private cleanupUi(ws: WebSocket, room: Room): void {
+  private cleanupUi(ws: WebSocket, room: Room, cancel = false): void {
     room.uis.delete(ws);
+    this.paired.delete(ws);
     for (const [rid, route] of this.subs) {
       if (route.ui !== ws) continue;
       this.removeSub(rid);
       const peer = this.peerById(route.roomKey, route.agentId);
       if (peer) this.send(peer.ws, { type: 'unsub', subId: rid });
     }
-    for (const [rid, entry] of this.inFlight) if (entry.ui === ws) this.inFlight.delete(rid);
+    for (const [rid, entry] of this.inFlight) {
+      if (entry.ui !== ws) continue;
+      this.inFlight.delete(rid);
+      const peer = cancel && this.peerById(entry.roomKey, entry.agentId);
+      if (peer) this.send(peer.ws, { type: 'cancel', id: rid });
+    }
   }
 
   private cleanupAgent(ws: WebSocket, room: Room, agentId: string): void {
@@ -850,6 +987,7 @@ export class Hub {
       this.send(entry.ui, this.resultError(entry.uiId, 'UNKNOWN_AGENT', `agent ${agentId} disconnected`));
     }
     this.broadcastPeers(room);
+    this.refreshAgentGuests(room.key, agentId);
     this.log(`agent offline: ${agentId.slice(0, 8)} room=${room.room}`);
   }
 
@@ -908,6 +1046,20 @@ export class Hub {
 }
 
 /* ---------------------------------------------------------------- helpers */
+
+function supportsDevices(info: AgentInfo) {
+  return info.caps.e2e === 1 && info.caps['device.pair'] === 1;
+}
+
+function deviceGrant(device?: Device): DeviceGrant | undefined {
+  if (!device) return;
+  const { id, mode, grant } = device;
+  return { id, mode, grant };
+}
+
+function sealedRequest(value: unknown) {
+  try { envelope(value, 64 * 1024 * 1024); return true; } catch { return false; }
+}
 
 function cloneAgentInfo(info: AgentInfo): AgentInfo {
   return { ...info, tags: [...info.tags], caps: { ...info.caps } };

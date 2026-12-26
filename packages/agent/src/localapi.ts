@@ -6,6 +6,7 @@
 //   POST /config   → { ok, config, reconnecting:true }   (hub, token, room, name, tags, mode)
 //   POST /mode     → { ok, mode }
 //   POST /updates  → { ok, updates } (native desktop only)
+//   POST /devices  → { ok, devices, url?, qr?, expiresAt? } (native desktop only)
 //   GET  /metrics  → { ok, metrics: MetricsSample }
 //   errors         → { ok:false, error, code? }
 // Configuration reads only expose the token mask. Credential export is separate.
@@ -14,7 +15,7 @@
 // ~/.aiomne/local-token.json (created 0600 on first start). The GUI is just a
 // client of this API — it never talks to the hub as a privileged process.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { aiomneHome } from './config.js';
+import { aiomneHome, isHubAddress } from './config.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -23,6 +24,7 @@ import type { AgentInfo, AgentMode, Capabilities, MetricsSample } from '@aiomne/
 import { AGENT_MODES, isAgentMode } from './config.js';
 import { AgentError, toFleetError } from './errors.js';
 import type { UpdateStatus, UpdateRequest } from './updates.js';
+import type { DesktopDevices } from './devices.js';
 
 export const LOCAL_API_HOST = '127.0.0.1';
 export const LOCAL_API_PORT = 8791;
@@ -81,6 +83,7 @@ export interface LocalConfigPatch {
 export interface LocalApiRuntime {
   status(): LocalStatus;
   update?(request: UpdateRequest): UpdateStatus;
+  devices?(request: Record<string, unknown>): Promise<DesktopDevices>;
   config(): LocalConfig;
   /** Return null until the current connection is authenticated. */
   connectionCode(): string | null;
@@ -119,7 +122,7 @@ export function ensureLocalToken(port = LOCAL_API_PORT): { port: number; token: 
   }
   if (!token) token = randomBytes(32).toString('hex');
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, `${JSON.stringify({ port, token }, null, 2)}\n`, { mode: 0o600 });
     try {
       fs.chmodSync(file, 0o600);
@@ -142,13 +145,6 @@ function tokenMatches(given: string, expected: string): boolean {
 function headerValue(req: http.IncomingMessage, name: string): string {
   const raw = req.headers[name];
   return Array.isArray(raw) ? raw[0] || '' : raw || '';
-}
-
-function setCorsHeaders(res: http.ServerResponse): void {
-  res.setHeader('access-control-allow-origin', '*');
-  res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
-  res.setHeader('access-control-allow-headers', 'content-type, x-aiomne-token');
-  res.setHeader('access-control-max-age', '600');
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -208,7 +204,7 @@ function validatePatch(body: Record<string, unknown>): LocalConfigPatch {
   const patch: LocalConfigPatch = {};
   const hub = optionalString(body, 'hub');
   if (hub !== undefined) {
-    if (!/^(wss?|https?):\/\/[^\s]+$/i.test(hub)) {
+    if (!isHubAddress(hub)) {
       throw new AgentError('BAD_REQUEST', 'hub must be a ws://, wss://, http:// or https:// URL');
     }
     patch.hub = hub;
@@ -242,23 +238,34 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   const url = new URL(req.url || '/', `http://${LOCAL_API_HOST}`);
   const exporting = url.pathname === '/connection-code';
   const updates = url.pathname === '/updates';
-  if (exporting || updates) {
-    // The local desktop uses native IPC. Never grant a web origin access to
-    // credentials or updates, including opaque origins and preflights.
-    if (req.headers.origin !== undefined) {
-      sendJson(res, 403, { ok: false, code: 'LOCAL_ONLY', error: 'Native desktop only' });
-      return;
-    }
-  } else {
-    setCorsHeaders(res);
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
+  const devices = url.pathname === '/devices';
+  // The native desktop also uses this API to read the room key and change
+  // machine permissions. It is never a browser endpoint, even on loopback.
+  if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined || req.method === 'OPTIONS') {
+    sendJson(res, 403, { ok: false, code: 'LOCAL_ONLY', error: 'Native desktop only' });
+    return;
   }
   if (!tokenMatches(headerValue(req, 'x-aiomne-token'), token)) {
     sendJson(res, 401, { ok: false, error: 'unauthorized: missing or wrong x-aiomne-token' });
+    return;
+  }
+  if (devices && req.method === 'POST' && runtime.devices) {
+    const body = await readJson(req);
+    if (body.action === 'enableEncryption') {
+      // Bootstrap the first computer only. Never rotate an existing key, or
+      // act on a stale dialog after a change of server or room.
+      const status = runtime.status();
+      if (Object.keys(body).length !== 3 || !status.connected || status.hub !== body.hub ||
+          status.room !== body.room || runtime.config().hasE2e) {
+        sendJson(res, 409, { ok: false, error: 'Connection or encryption settings changed' });
+        return;
+      }
+      await runtime.applyConfig({ e2e: randomBytes(32).toString('hex') });
+      sendJson(res, 200, { ok: true, devices: [] });
+      return;
+    }
+    const result = await runtime.devices(body);
+    sendJson(res, 200, { ok: true, ...result });
     return;
   }
   if (updates && req.method === 'POST' && runtime.update) {

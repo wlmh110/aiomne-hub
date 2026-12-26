@@ -207,6 +207,62 @@ async function runExec(
 
 /* --------------------------------------------------------------- dispatcher */
 
+// Device pairing does not entitle the browser to the desktop's master keys,
+// local API token or update state via the file browser. Check both the path
+// supplied and its resolved location (including a parent of a new file).
+// This is not an OS sandbox: full access can still run arbitrary commands.
+async function checkDevicePath(input: string, recursive: boolean): Promise<void> {
+  const deny = () => { throw new AgentError('MODE_DENIED', '无法通过设备配对访问本机认证或配置文件。'); };
+  const check = (target: string) => {
+    const parts = target.split(path.sep).map(part => part.split(':')[0]!.replace(/[ .]+$/g, '').toLowerCase());
+    if (parts.some(part => /^\.(aiomne|aideskhive|fleetkit|ssh|aws|gnupg|azure|kube)$/.test(part))) deny();
+    const file = parts.at(-1) ?? '';
+    if (/^(?:\.netrc|\.npmrc|\.git-credentials|\.claude\.json|\.credentials\.json|auth\.json|links-v1\.json(?:\.tmp)?)$/.test(file))
+      deny();
+    // A custom Hub data directory need not be named "data". Also keep
+    // common developer credentials and browser profiles out of file APIs.
+    if (/^(?:token\.txt|local-token\.json|e2e-secret\.txt|\.env(?:\..*)?|\.bash_history|\.zsh_history|.*\.(?:pem|key|p12|pfx))$/.test(file) ||
+        (file === 'config' && parts.at(-2) === '.git') ||
+        (file === 'hosts.yml' && parts.at(-2) === 'gh') ||
+        (file === 'config.json' && parts.at(-2) === '.docker')) deny();
+    const normalized = parts.join('/');
+    if (/\/(?:\.config\/(?:gcloud|google-chrome|chromium|microsoft-edge)|\.mozilla\/firefox|(?:chrome|msedge|edge|brave-browser|chromium)\/user data|mozilla\/firefox\/profiles|library\/(?:safari|keychains|application support\/(?:google\/chrome|firefox|microsoft edge)))(?:\/|$)/.test(normalized))
+      deny();
+    if (process.platform === 'win32' && target.startsWith('\\\\')) deny();
+    if (process.platform !== 'win32' && /^\/(proc|dev\/fd)(\/|$)/.test(target)) deny();
+    if (recursive) {
+      const relative = path.relative(target, os.homedir());
+      if (!relative || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))) deny();
+    }
+  };
+  const target = expandPath(input);
+  check(target);
+  let file = target;
+  while (true) {
+    try {
+      const resolved = await fsp.realpath(file);
+      check(path.resolve(resolved, path.relative(file, target)));
+      if (file === target) {
+        const stat = await fsp.stat(resolved, { bigint: true });
+        if (stat.isFile() && stat.nlink > 1n) {
+          for (const dir of ['.aiomne', '.aideskhive', '.fleetkit']) {
+            for (const name of ['agent.json', 'local-token.json', 'e2e-secret.txt']) {
+              const secret = await fsp.stat(path.join(os.homedir(), dir, name), { bigint: true }).catch(() => null);
+              if (secret?.dev === stat.dev && secret.ino === stat.ino) deny();
+            }
+          }
+        }
+      }
+      return;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT' || path.dirname(file) === file) throw e;
+      // Do not follow a dangling link into an as-yet nonexistent secret.
+      if ((await fsp.lstat(file).catch(() => null))?.isSymbolicLink()) deny();
+      file = path.dirname(file);
+    }
+  }
+}
+
 export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> {
   const op = String(cmd.op || '');
   const args = argsOf(cmd);
@@ -217,6 +273,20 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
   }
   if (opNeedsWrite(op) && ctx.mode === 'plan') {
     throw new AgentError('MODE_DENIED', `mode is "plan" (read-only) on this agent — switch to edit to allow ${op}`);
+  }
+
+  if (cmd.device && op.startsWith('fs.')) {
+    const paths = op === 'fs.mv' ? [reqString(args, 'from'), reqString(args, 'to')] : [optString(args, 'path')];
+    for (const file of paths) {
+      if (file !== undefined) await checkDevicePath(op === 'fs.watch.start' ? file.trim() : file,
+        op === 'fs.mv' || op === 'fs.rm' || op === 'fs.watch.start');
+    }
+    ctx.signal?.throwIfAborted();
+  }
+  if (cmd.device && (op === 'pty.write' || op === 'pty.resize' || op === 'pty.kill' || op === 'fs.watch.stop')) {
+    const owner = op === 'fs.watch.stop' ? ctx.watchers : ctx.ptys;
+    if (!owner.ownedBy(reqString(args, 'id', 128), cmd.device.id))
+      throw new AgentError('MODE_DENIED', '当前设备无权操作此资源。');
   }
 
   switch (op) {
@@ -258,7 +328,12 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
     case 'proc.list': {
       const sort = args.sort === 'mem' ? 'mem' : 'cpu';
       const limit = clamp(Math.trunc(optNumber(args, 'limit') ?? 100), 1, 1000);
-      return listProcesses(sort, limit);
+      const list = await listProcesses(sort, limit);
+      if (cmd.device) {
+        // Process arguments can include command-line credentials.
+        for (const proc of list.processes) proc.command = proc.name;
+      }
+      return list;
     }
     case 'proc.kill':
       return killProcess(Math.trunc(reqNumber(args, 'pid')), optBool(args, 'force', false));
@@ -363,7 +438,7 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
 
     /* ------------------------------------------------------------ file watch */
     case 'fs.watch.start': {
-      const started = ctx.watchers.start(reqString(args, 'path'));
+      const started = ctx.watchers.start(reqString(args, 'path'), cmd.device?.id);
       // `note` (non-recursive fallback) is logged in the agent log; the op
       // payload stays exactly {id} as documented.
       return { id: started.id };
@@ -685,7 +760,7 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
       const cwd = optString(args, 'cwd', 4096);
       const cols = optNumber(args, 'cols');
       const rows = optNumber(args, 'rows');
-      return ctx.ptys.create({ shell, cwd, cols, rows });
+      return ctx.ptys.create({ shell, cwd, cols, rows }, cmd.device?.id);
     }
     case 'pty.write':
       return ctx.ptys.write(reqString(args, 'id', 128), optString(args, 'data', 256 * 1024) ?? '');
@@ -693,8 +768,11 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
       return ctx.ptys.resize(reqString(args, 'id', 128), Math.trunc(reqNumber(args, 'cols')), Math.trunc(reqNumber(args, 'rows')));
     case 'pty.kill':
       return ctx.ptys.kill(reqString(args, 'id', 128));
-    case 'pty.list':
-      return { ptys: ctx.ptys.list() };
+    case 'pty.list': {
+      const ptys = ctx.ptys.list();
+      const device = cmd.device;
+      return { ptys: device ? ptys.filter(pty => ctx.ptys.ownedBy(pty.id, device.id)) : ptys };
+    }
 
     default:
       throw new AgentError('UNKNOWN_OP', `unknown op: ${op}`);

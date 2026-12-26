@@ -52,6 +52,7 @@ const bridge: Record<string, unknown> = {
   getStatus: (): Promise<unknown> => invoke('aiomne:getStatus'),
   /** Change the local update preference or check once. */
   updateClient: (request: { enabled: boolean } | { check: true }): Promise<unknown> => invoke('aiomne:updateClient', request),
+  manageDevices: (request: Record<string, unknown>): Promise<unknown> => invoke('aiomne:manageDevices', request),
   /** GET /config (token masked). */
   getConfig: (): Promise<unknown> => invoke('aiomne:getConfig'),
   /** POST /config (token only sent when non-empty; e2e cleared with ''). */

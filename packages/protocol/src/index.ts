@@ -117,9 +117,28 @@ export interface PeersFrame {
   peers: AgentInfo[];
 }
 
+/** Opaque wire format, usable on the Hub without a browser crypto runtime. */
+export interface EncEnvelope {
+  v: number;
+  iv: string;
+  ct: string;
+}
+export interface Sealed {
+  enc: EncEnvelope;
+}
+
+/** Set only by the hub, never forwarded from user input. Agents verify the
+ * sealed grant with the room key before opening a device's payload. */
+export interface DeviceGrant {
+  id: string;
+  mode: AgentMode;
+  grant: Sealed;
+}
+
 /** Request from a UI to an agent (or `to: "hub"` for hub-local ops). */
 export interface CmdFrame {
   type: 'cmd';
+  device?: DeviceGrant;
   /** Unique per UI; echoed back in the matching result. */
   id: string;
   to: string;
@@ -130,6 +149,7 @@ export interface CmdFrame {
 /** Subscribe to a stream (`topic`) produced by an agent. */
 export interface SubFrame {
   type: 'sub';
+  device?: DeviceGrant;
   /** UI-chosen id; the hub replaces it with a routing id in `sub_ok`. */
   id: string;
   to: string;
@@ -245,12 +265,19 @@ export interface AgentInfo {
   caps: Capabilities;
   /** Unix ms. */
   connectedAt?: number;
+  /** Fresh random identifier for the Agent connection, used to scope device writes. */
+  deviceChannel?: string;
   mode?: AgentMode;
   /** Hub-computed: live connections sharing this machine's id. */
   connections?: number;
 }
 
 export type AgentMode = 'plan' | 'edit' | 'bypass';
+
+export function effectiveMode(machine: AgentMode | undefined, device: AgentMode): AgentMode {
+  if (!machine || machine === 'plan' || device === 'plan') return 'plan';
+  return machine === 'bypass' && device === 'bypass' ? 'bypass' : 'edit';
+}
 
 /* --------------------------------------------------------------------- ops */
 
@@ -449,7 +476,9 @@ export const FULL_ACCESS_OPS = [
 ] as const;
 
 export function opNeedsFullAccess(op: string): boolean {
-  return (FULL_ACCESS_OPS as readonly string[]).includes(op);
+  // Listing shells exposes their IDs and working directories, even though
+  // the operation itself does not write to the terminal.
+  return op === 'pty.list' || (FULL_ACCESS_OPS as readonly string[]).includes(op);
 }
 
 /** All writes are denied in plan. Edit permits only the file and AI operations. */

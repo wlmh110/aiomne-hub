@@ -1,5 +1,5 @@
 /**
- * HTTP side of the hub: the frozen v1 endpoints, the v1 REST API, and the
+ * HTTP side of the hub: the legacy endpoints, the v1 REST API, and the
  * hand-written OpenAPI document. Everything is plain node:http — no deps.
  */
 import fs from 'node:fs';
@@ -22,8 +22,20 @@ export type HttpHandler = (req: http.IncomingMessage, res: http.ServerResponse) 
 
 export function createHttpHandler(hub: Hub, cfg: HttpConfig): HttpHandler {
   return (req, res) => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    res.setHeader('x-content-type-options', 'nosniff');
+    res.setHeader('referrer-policy', 'no-referrer');
+    res.setHeader('x-frame-options', 'DENY');
+    res.setHeader('content-security-policy', "frame-ancestors 'none'; object-src 'none'; form-action 'self'");
+    let url: URL;
+    try { url = new URL(req.url || '/', 'http://localhost'); }
+    catch { return json(res, 400, { ok: false, error: 'invalid URL' }); }
     const pathname = url.pathname;
+    if (url.searchParams.has('token') || url.searchParams.has('e2e'))
+      return json(res, 400, { ok: false, error: 'credentials are not accepted in URLs' });
+    if (pathname === '/api/peers' || pathname.startsWith('/api/v1/') && pathname !== '/api/v1/health') {
+      if (!cfg.token || bearer(req) !== cfg.token)
+        return json(res, 401, { ok: false, error: 'valid Authorization bearer required' });
+    }
 
     // ------------------------------------------------------- frozen v1 API
     // The old UI reads these two; keep their exact JSON shape.
@@ -40,7 +52,7 @@ export function createHttpHandler(hub: Hub, cfg: HttpConfig): HttpHandler {
     }
     if (pathname === '/api/peers') {
       const room = url.searchParams.get('room') || '';
-      const token = bearer(req) || url.searchParams.get('token') || '';
+      const token = bearer(req);
       if (!token || !room) return json(res, 401, { ok: false, error: 'room and token required' });
       return json(res, 200, { ok: true, peers: hub.listAgents(room, token) });
     }
@@ -63,26 +75,20 @@ export function createHttpHandler(hub: Hub, cfg: HttpConfig): HttpHandler {
     }
 
     if (pathname === '/api/v1/connection') {
-      // Easy connect: the same presence-only Bearer check as the other REST
-      // routes (room + token still select the room; a wrong token simply yields
-      // a code for a room nobody can join). The URL is built from the request so
-      // a reverse-proxied hub reports its public address.
+      // This privileged bootstrap endpoint is for native administrators.
+      // The room E2E key never belongs in a request to the Hub.
+      if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined)
+        return json(res, 403, { ok: false, error: 'native client only' });
       const token = bearer(req);
-      if (!token) return json(res, 401, { ok: false, error: 'missing Authorization: Bearer <token>' });
       const room = url.searchParams.get('room') || cfg.room;
       const origin = requestOrigin(req);
-      // ?e2e=<secret> is echoed into the code only: the hub never stores an E2E
-      // secret (end-to-end encryption is between the UI and the agent), it is
-      // passed through so an operator can hand out one string carrying all four
-      // values. See packages/client for the e2e handshake.
-      const e2e = url.searchParams.get('e2e');
       return json(res, 200, {
         ok: true,
         url: `${origin.scheme}://${origin.authority}${origin.prefix}`,
         wsUrl: `${origin.wsScheme}://${origin.authority}${origin.prefix}/ws`,
         room,
         token,
-        code: buildConnectionCode(origin.authority, room, token, e2e, origin.prefix),
+        code: buildConnectionCode(origin.authority, room, token, origin.prefix),
       });
     }
 
@@ -137,7 +143,7 @@ function bearer(req: http.IncomingMessage): string {
 
 /**
  * Build the single copy-paste code:
- *   aiomne://host[:port]?room=<room>&token=<token>[&e2e=<secret>]
+ *   aiomne://host[:port]?room=<room>&token=<token>
  * The scheme-less aiomne:// form is transport-agnostic; clients map it to
  * ws:// for local hosts and wss:// otherwise (see the web UI's parser).
  */
@@ -145,12 +151,9 @@ export function buildConnectionCode(
   authority: string,
   room: string,
   token: string,
-  e2e?: string | null,
   prefix = '',
 ): string {
-  let code = `aiomne://${cleanAuthority(authority)}${normalizePrefix(prefix)}?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`;
-  if (e2e) code += `&e2e=${encodeURIComponent(e2e)}`;
-  return code;
+  return `aiomne://${cleanAuthority(authority)}${normalizePrefix(prefix)}?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`;
 }
 
 /** Resolve the public http(s)/ws(s) origin of a request (proxy-aware). */
@@ -216,20 +219,26 @@ function serveStatic(
   staticDir: string | null,
 ): void {
   if (!staticDir) return json(res, 404, { ok: false, error: 'no static dir configured' });
-  const rel = decodeURIComponent(pathname === '/' ? '/index.html' : pathname);
-  const file = path.normalize(path.join(staticDir, rel));
-  if (!file.startsWith(path.normalize(staticDir))) return json(res, 403, { ok: false, error: 'forbidden' });
-  fs.readFile(file, (err, buf) => {
-    if (err) {
-      const shell = path.join(staticDir, 'index.html');
-      fs.readFile(shell, (fallbackErr, html) => {
-        if (fallbackErr) return json(res, 404, { ok: false, error: 'not found' });
-        sendStaticFile(req, res, shell, html);
-      });
-      return;
-    }
-    sendStaticFile(req, res, file, buf);
-  });
+  let rel: string;
+  try { rel = decodeURIComponent(pathname === '/' ? '/index.html' : pathname); }
+  catch { return json(res, 400, { ok: false, error: 'invalid path' }); }
+  const forbidden = () => json(res, 403, { ok: false, error: 'forbidden' });
+  if (/[\\:\x00]/.test(rel) || rel.split('/').some(part => part.startsWith('.'))) return forbidden();
+  const root = path.resolve(staticDir);
+  const child = (parent: string, file: string) => {
+    const sub = path.relative(parent, file);
+    return sub && !path.isAbsolute(sub) && sub !== '..' && !sub.startsWith('..' + path.sep);
+  };
+  const file = path.join(root, rel);
+  if (!child(root, file)) return forbidden();
+  // Resolve both direct assets and the SPA fallback before serving them.
+  // A symbolic link must not expose a neighbouring Hub data directory.
+  void (async () => {
+    const resolved = await fs.promises.realpath(root);
+    const asset = await fs.promises.realpath(file).catch(() => fs.promises.realpath(path.join(root, 'index.html')));
+    if (!child(resolved, asset)) return forbidden();
+    sendStaticFile(req, res, asset, await fs.promises.readFile(asset));
+  })().catch(() => json(res, 404, { ok: false, error: 'not found' }));
 }
 
 /**

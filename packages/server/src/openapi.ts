@@ -65,7 +65,7 @@ export const OPENAPI_DOCUMENT = {
     description:
       'HTTP/REST surface of a AIOmne hub. Live calls and streams use the WebSocket endpoint at /ws ' +
       `(protocol v${PROTOCOL_VERSION}, see the x-aiomne-ws extension below). ` +
-      'The legacy endpoints /api/health and /api/peers are frozen for the v1 UI.',
+      'Use Authorization: Bearer for all administrative requests. Never put credentials in query strings.',
   },
   servers: [{ url: '/', description: 'This hub' }],
   tags: [
@@ -102,7 +102,7 @@ export const OPENAPI_DOCUMENT = {
           wsUrl: { type: 'string', description: 'WebSocket URL of the hub, including the /ws path' },
           room: { type: 'string' },
           token: { type: 'string', description: 'The presented bearer token, echoed so a client can store it' },
-          code: { type: 'string', description: 'aiomne://host[:port]?room=…&token=…[&e2e=…] — one copy-paste string' },
+          code: { type: 'string', description: 'Native bootstrap code. Does not include a room E2E key.' },
         },
         ['ok', 'url', 'wsUrl', 'room', 'token', 'code'],
       ),
@@ -136,11 +136,10 @@ export const OPENAPI_DOCUMENT = {
       get: {
         tags: ['legacy'],
         summary: 'Legacy agent roster of a room',
-        description: 'Frozen for the v1 UI. Prefer /api/v1/agents.',
+        description: 'Prefer /api/v1/agents. Requires a valid bearer header.',
         security: [{ bearerAuth: [] }],
         parameters: [
           { name: 'room', in: 'query', required: true, schema: { type: 'string' } },
-          { name: 'token', in: 'query', required: false, schema: { type: 'string' }, description: 'Fallback for clients that cannot set headers' },
         ],
         responses: {
           200: {
@@ -169,7 +168,7 @@ export const OPENAPI_DOCUMENT = {
         description:
           'Returns the HTTP base URL, the WebSocket URL (https becomes wss) and a single aiomne:// code a client can paste. ' +
           'X-Forwarded-Proto / X-Forwarded-Host are honoured so a reverse-proxied hub reports its public address. ' +
-          'Pass ?e2e=<secret> to have the secret echoed into the code; the hub never stores it.',
+          'Native administrators only. Add E2E settings locally in the desktop app.',
         security: [{ bearerAuth: [] }],
         parameters: [
           {
@@ -179,20 +178,14 @@ export const OPENAPI_DOCUMENT = {
             schema: { type: 'string' },
             description: "Room name to put in the code (defaults to the hub's --room, usually main)",
           },
-          {
-            name: 'e2e',
-            in: 'query',
-            required: false,
-            schema: { type: 'string' },
-            description: 'Optional E2E secret echoed into the code for the operator\'s convenience; never stored by the hub',
-          },
         ],
         responses: {
           200: {
             description: 'Connection URLs + code',
             content: { 'application/json': { schema: { $ref: '#/components/schemas/Connection' } } },
           },
-          401: { description: 'Missing bearer token' },
+          401: { description: 'Missing or invalid bearer token' },
+          403: { description: 'Native administrators only' },
         },
       },
     },
@@ -275,10 +268,15 @@ export const OPENAPI_DOCUMENT = {
     endpoint: '/ws',
     protocolVersion: PROTOCOL_VERSION,
     summary:
-      'JSON frames over one WebSocket. Connect, send hello within 10 s. Agents connect out to the hub; UIs are replaceable. ' +
+      'JSON frames over one WebSocket. Start authentication within 10 s. Browsers use device.hello or link.open. Native clients use hello. ' +
       'A v2 hub rejects v1 agent hellos whose caps is an array instead of a capability->version object.',
     hello: {
-      ui: { type: 'hello', role: 'ui', room: 'main', token: '<secret>', client: 'my-ui' },
+      ui: { type: 'hello', role: 'ui', room: 'main', token: '<secret>', client: 'native-admin' },
+      browser: { type: 'device.hello', id: '<paired device id>' },
+      challenge: { type: 'device.challenge', nonce: '<per-connection nonce>' },
+      authenticate: { type: 'device.auth', signature: '<base64url signature>' },
+      pair: { type: 'link.open', kind: 'pair', id: '<invitation id>', proof: '<proof>', publicKey: '<base64url SPKI>' },
+      share: { type: 'link.open', kind: 'share', id: '<share id>', proof: '<proof>' },
       agent: {
         type: 'hello',
         role: 'agent',
@@ -291,9 +289,12 @@ export const OPENAPI_DOCUMENT = {
     closeCodes: {
       4001: 'no hello in time',
       4002: 'missing room',
-      4003: 'bad token',
+      4003: 'invalid credential or revoked device',
       4004: 'room not allowed',
       4005: 'protocol v2 requires agent.caps to be an object',
+      4100: 'invalid, used, replaced or revoked link',
+      4101: 'share expired',
+      4102: 'permissions changed, authenticate again',
     },
     clientToHub: ['hello', 'cmd {id, to, op, args}', 'sub {id, to, topic, args, since: last hub seq seen}', 'unsub {subId}', 'cancel {id}', 'ping {at?}'],
     hubToClient: [
