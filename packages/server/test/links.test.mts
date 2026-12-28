@@ -234,6 +234,233 @@ test('room isolation, owner-only controls and a fixed encrypted guest route', as
   }
 });
 
+test('a guest can transfer a 45.5 MiB attachment without exhausting chat quotas or gaining filesystem access', async t => {
+  const s = await server(t);
+  const agent = await s.peer('agent', 'main', 'plan');
+  const owner = await s.peer('ui');
+  const invitation = { ...link(), canWrite: false };
+  await owner.manage('create', invitation);
+  const guest = await s.open(claim(invitation));
+  for (const op of ['fs.stat', 'fs.read', 'fs.list']) {
+    guest.send({ type: 'cmd', op, id: 'denied', body: envelope() });
+    assert.equal((await guest.next('error')).code, 'BAD_REQUEST');
+  }
+  owner.send({ type: 'cmd', to: 'machine', op: 'share.file', id: 'direct', args: {} });
+  assert.equal((await owner.next('result')).ok, false);
+  const body = envelope();
+  const send = (id: string, op = 'share.file') => guest.send({ type: 'cmd', op, id, body,
+    to: 'another-machine', path: 'ignored', args: { grant: envelope(), permission: 'write' } });
+  // Model the number of requests; one full-size double-Base64 response verifies the frame limit.
+  const count = 2 + Math.ceil(45.5 * 1024 / 384);
+  for (let i = 0; i < count; i++) {
+    const id = 'file' + i;
+    send(id);
+    const cmd = await agent.next('cmd');
+    assert.equal(cmd.op, 'share.file');
+    assert.equal(cmd.to, 'machine');
+    assert.deepEqual(cmd.args, { linkId: invitation.id, grant: invitation.grant, permission: 'read', expiresAt: invitation.expiresAt, body });
+    const data = envelope();
+    if (i === 1) data.enc.ct = 'A'.repeat(701000);
+    agent.send({ type: 'result', id: cmd.id, ok: true, data: { ...data, path: 'never forward' } });
+    assert.deepEqual(await guest.next('result'), { type: 'result', id, ok: true, data });
+  }
+  send('chat', 'share.read');
+  const chat = await agent.next('cmd');
+  assert.equal(chat.op, 'share.read');
+  agent.send({ type: 'result', id: chat.id, ok: true, data: envelope() });
+  assert.equal((await guest.next('result')).ok, true);
+  send('write', 'share.send');
+  assert.equal((await guest.next('result')).ok, false);
+  assert.equal(s.hub.stats().inFlight, 0);
+});
+
+test('file reads limit concurrency, bound both envelopes and reject congestion without blocking conversation traffic', async t => {
+  const s = await server(t);
+  const agent = await s.peer('agent');
+  const owner = await s.peer('ui');
+  const invitation = { ...link(), permission: 'write' };
+  await owner.manage('create', invitation);
+  const guest = await s.open(claim(invitation));
+  const request = (id: string, body: unknown = envelope()) => guest.send({ type: 'cmd', op: 'share.file', id, body });
+  const big = envelope();
+  big.enc.ct = 'x'.repeat(800 * 1024);
+  for (const body of [{ ref: 'plaintext' }, big]) {
+    request('bad', body);
+    assert.equal((await guest.next('result')).ok, false);
+  }
+  const socket = s.hub['guests'].get(invitation.id)!.ws;
+  let buffered = 5 * 1024 * 1024;
+  Object.defineProperty(socket, 'bufferedAmount', { get: () => buffered, configurable: true });
+  request('congested');
+  assert.equal((await guest.next('result')).ok, false);
+  buffered = 0;
+  const ids = [];
+  for (let i = 0; i < 4; i++) {
+    request('p' + i);
+    const cmd = await agent.next('cmd');
+    assert.equal((cmd.args as Frame).permission, 'write');
+    ids.push(cmd.id);
+  }
+  request('excess');
+  assert.equal((await guest.next('result')).ok, false);
+  assert.equal(s.hub.stats().inFlight, 4);
+  agent.send({ type: 'result', id: ids.shift(), ok: true, data: big });
+  assert.equal((await guest.next('result')).ok, false);
+  buffered = 5 * 1024 * 1024;
+  agent.send({ type: 'result', id: ids.shift(), ok: true, data: envelope() });
+  assert.equal((await guest.next('result')).ok, false);
+  buffered = 0;
+  await owner.manage('update', { id: invitation.id, permission: 'read', expiresAt: invitation.expiresAt, grant: envelope() });
+  assert.equal((await guest.next('link.status')).permission, 'read');
+  agent.send({ type: 'result', id: ids.shift(), ok: true, data: envelope() });
+  assert.equal((await guest.next('result')).ok, true);
+  await owner.manage('revoke', { id: invitation.id });
+  assert.deepEqual(await agent.next('cancel'), { type: 'cancel', id: ids[0] });
+  assert.equal((await guest.next('link.status')).state, 'revoked');
+  assert.equal(s.hub.stats().inFlight, 0);
+});
+
+test('the aggregate file window is per computer, releases on revocation and leaves room for chat', async t => {
+  const s = await server(t);
+  const agent = await s.peer('agent');
+  const owner = await s.peer('ui');
+  const share = async () => {
+    const invitation = link();
+    await owner.manage('create', invitation);
+    const guest = await s.open(claim(invitation));
+    return { guest, invitation };
+  };
+  const first = await share(), second = await share(), third = await share();
+  const request = (id: string) => ({ type: 'cmd', op: 'share.file', id, body: envelope() });
+  for (const { guest } of [first, second]) {
+    for (let i = 0; i < 4; i++) {
+      guest.send(request('f' + i));
+      assert.equal((await agent.next('cmd')).op, 'share.file');
+    }
+  }
+  third.guest.send(request('blocked'));
+  assert.equal((await third.guest.next('result')).ok, false);
+  third.guest.send({ ...request('conversation'), op: 'share.read' });
+  const read = await agent.next('cmd');
+  assert.equal(read.op, 'share.read');
+  agent.send({ type: 'result', id: read.id, ok: true, data: envelope() });
+  assert.equal((await third.guest.next('result')).ok, true);
+  await owner.manage('revoke', { id: first.invitation.id });
+  for (let i = 0; i < 4; i++) await agent.next('cancel');
+  assert.equal(s.hub.stats().inFlight, 4);
+  third.guest.send(request('resumed'));
+  const resumed = await agent.next('cmd');
+  assert.equal(resumed.op, 'share.file');
+  agent.send({ type: 'result', id: resumed.id, ok: true, data: envelope() });
+  assert.equal((await third.guest.next('result')).ok, true);
+});
+
+test('two tabs editing the same attachment grant commit once and only notify the guest once', async t => {
+  const s = await server(t);
+  const agent = await s.peer('agent', 'main', 'edit', deviceCaps);
+  const pair = link('pair');
+  await agent.devices('create', invite(pair));
+  await s.open(claim(pair));
+  const tabs = await Promise.all([s.login(pair.id), s.login(pair.id)]);
+  const invitation = link();
+  const { id, permission, expiresAt } = invitation;
+  await tabs[0].manage('create', invitation);
+  const guest = await s.open(claim(invitation));
+  const changes = await Promise.all(tabs.map(async (tab, i) => {
+    const [row] = await tab.manage('list') as Invitation[];
+    assert.deepEqual(row?.grant, invitation.grant);
+    return { id, permission, expiresAt: expiresAt + i * 60_000, grant: envelope(),
+      prevGrantIv: row!.grant!.enc.iv, attachmentsChanged: true };
+  }));
+  for (const [i, tab] of tabs.entries())
+    tab.send({ type: 'cmd', to: 'hub', id: 'edit', op: 'hub.link.update', args: changes[i] });
+  const results = await Promise.all(tabs.map(tab => tab.next('result')));
+  assert.deepEqual(results.map(row => row.ok).sort(), [false, true]);
+  const winner = results.findIndex(row => row.ok);
+  const saved = changes[winner]!;
+  const other = tabs[1 - winner]!;
+  const [record] = await other.manage('list') as Invitation[];
+  assert.deepEqual(record?.grant, saved.grant);
+  assert.equal(record?.expiresAt, saved.expiresAt);
+  const status = await guest.next('link.status');
+  assert.equal(status.attachmentsRevision, 1);
+  assert.equal(status.expiresAt, saved.expiresAt);
+
+  // A subsequent successful save acts as a barrier: no extra status from the
+  // rejected tab may have been queued between the two committed revisions.
+  await other.manage('update', { ...saved, grant: envelope(), prevGrantIv: saved.grant.enc.iv });
+  assert.equal((await guest.next('link.status')).attachmentsRevision, 2);
+  await other.manage('revoke', { id });
+  assert.equal((await guest.next('link.status')).state, 'revoked');
+});
+
+test('attachment edits cancel only that link’s file requests, discard late replies and survive guest reconnect', async t => {
+  const s = await server(t);
+  const agent = await s.peer('agent', 'main', 'edit', deviceCaps);
+  const pair = link('pair');
+  await agent.devices('create', invite(pair));
+  await s.open(claim(pair));
+  const owner = await s.login(pair.id);
+  const invitation = link(), other = link();
+  const { id, permission } = invitation;
+  await owner.manage('create', invitation);
+  await owner.manage('create', other);
+  const guest = await s.open(claim(invitation)), neighbor = await s.open(claim(other));
+  const file = (id: string) => ({ type: 'cmd', op: 'share.file', id, body: envelope() });
+  const ids = ['file0', 'file1', 'file2', 'file3'];
+  const pending = new Set<unknown>();
+  for (const id of ids) {
+    guest.send(file(id));
+    pending.add((await agent.next('cmd')).id);
+  }
+  guest.send({ type: 'cmd', op: 'share.read', id: 'chat', body: envelope() });
+  const chat = await agent.next('cmd');
+  neighbor.send(file('unrelated'));
+  const unrelated = await agent.next('cmd');
+
+  const extension = { id, permission, expiresAt: invitation.expiresAt + 60_000,
+    prevGrantIv: invitation.grant!.enc.iv, grant: envelope() };
+  await owner.manage('update', extension);
+  assert.equal((await guest.next('link.status')).expiresAt, extension.expiresAt);
+  assert.equal(s.hub.stats().inFlight, ids.length + 2);
+  const update = { ...extension, prevGrantIv: extension.grant.enc.iv, grant: envelope(), attachmentsChanged: true };
+  await owner.manage('update', update);
+  const denied = new Set<unknown>(), cancelled = new Set<unknown>();
+  for (let i = 0; i < ids.length; i++) {
+    const reply = await guest.next('result');
+    assert.equal(reply.ok, false);
+    denied.add(reply.id);
+    cancelled.add((await agent.next('cancel')).id);
+  }
+  assert.deepEqual(denied, new Set(ids));
+  assert.deepEqual(cancelled, pending);
+  const status = await guest.next('link.status');
+  assert.equal(status.attachmentsRevision, 1);
+  assert.equal(status.state, 'online');
+  assert.equal(s.hub.stats().inFlight, 2);
+  for (const id of pending) agent.send({ type: 'result', id, ok: true, data: envelope() });
+  for (const [client, request, id] of [[guest, chat, 'chat'], [neighbor, unrelated, 'unrelated']] as const) {
+    const data = envelope();
+    agent.send({ type: 'result', id: request.id, ok: true, data });
+    assert.deepEqual(await client.next('result'), { type: 'result', id, ok: true, data });
+  }
+  // All four file slots are reusable under the updated grant.
+  const fresh = [];
+  for (const id of ids) {
+    guest.send(file(id));
+    const cmd = await agent.next('cmd');
+    assert.deepEqual((cmd.args as Frame).grant, update.grant);
+    fresh.push(cmd.id);
+  }
+  for (const id of fresh) {
+    agent.send({ type: 'result', id, ok: true, data: envelope() });
+    assert.equal((await guest.next('result')).ok, true);
+  }
+  assert.equal(s.hub.stats().inFlight, 0);
+  const resumed = await s.open({ type: 'link.open', id, kind: 'share', ticket: guest.ready.ticket });
+  assert.equal(resumed.ready.attachmentsRevision, 1);
+});
+
 test('live permission changes cancel only pending sends, revocation cancels remaining reads and tickets', async t => {
   const s = await server(t);
   const agent = await s.peer('agent');
@@ -279,18 +506,22 @@ test('live permission changes cancel only pending sends, revocation cancels rema
 
 test('shortening the remaining lifetime expires the live socket and prevents renewal', async t => {
   const s = await server(t);
-  await s.peer('agent');
+  const agent = await s.peer('agent');
   const owner = await s.peer('ui');
   const invitation = link();
   const { id } = invitation;
   await owner.manage('create', invitation);
   const guest = await s.open(claim(invitation));
+  guest.send({ type: 'cmd', op: 'share.file', id: 'file', body: envelope() });
+  const pending = await agent.next('cmd');
   const expiresAt = Date.now() + 650;
   await owner.manage('update', { id, permission: 'read', grant: envelope(), expiresAt });
   assert.equal((await guest.next('link.status')).expiresAt, expiresAt);
   assert.equal((await guest.next('link.status')).state, 'expired');
   assert.ok(Date.now() >= expiresAt);
   assert.equal((await guest.next('closed')).code, 4101);
+  assert.deepEqual(await agent.next('cancel'), { type: 'cancel', id: pending.id });
+  assert.equal(s.hub.stats().inFlight, 0);
   await s.open({ type: 'link.open', id, kind: 'share', ticket: guest.ready.ticket }, 4101);
   await owner.manage('update', invitation, false);
 });

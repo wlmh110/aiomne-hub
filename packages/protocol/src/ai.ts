@@ -568,6 +568,19 @@ export interface AiSessionsData {
   total: number;
 }
 
+/** Owner-only selection metadata. The device chooses by id, never by submitting a file path. */
+export interface AiShareAttachmentOption {
+  id: string;
+  name: string;
+  path: string;
+  group?: string;
+}
+
+export interface AiShareAttachmentsData {
+  files: AiShareAttachmentOption[];
+  limited?: boolean;
+}
+
 export interface AiSessionArgs {
   provider: AiProviderId;
   id: string;

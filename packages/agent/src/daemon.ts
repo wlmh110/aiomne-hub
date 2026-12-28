@@ -33,7 +33,7 @@ import { FsWatcher } from './watcher.js';
 import { SubscriptionManager } from './subscriptions.js';
 import { handleOp } from './ops.js';
 import { aiRegistry } from './ai/index.js';
-import { SessionShares } from './ai/session-share.js';
+import { SessionShares, type ShareOp } from './ai/session-share.js';
 import { decodePayload, encodePayload, initE2e, e2eEnabled, prepareE2e } from './e2e.js';
 import { codexSpeechAvailable } from './ai/transcribe.js';
 import { canConnectCodexDesktop } from './ai/codex-desktop-link.js';
@@ -302,8 +302,10 @@ async function connect(): Promise<void> {
   if (e2eEnabled()) {
     caps['ai.setModel'] = 1;
     caps['ai.sessionShare'] = 1;
+    caps['ai.shareAttachments'] = 1;
     caps['device.pair'] = 1;
   } else {
+    delete caps['ai.shareAttachments'];
     delete caps['ai.sessionShare'];
     delete caps['ai.setModel'];
     delete caps['device.pair'];
@@ -459,7 +461,7 @@ async function onMessage(sock: WebSocket, raw: WebSocket.RawData): Promise<void>
 
 // Guest requests never enter the regular operation dispatcher. Their results
 // are already encrypted for the guest and must not be sealed with the room key.
-async function executeShareCmd(sock: WebSocket, cmd: CmdFrame, op: 'share.read' | 'share.send'): Promise<void> {
+async function executeShareCmd(sock: WebSocket, cmd: CmdFrame, op: ShareOp): Promise<void> {
   const controller = new AbortController();
   const initialMode = mode;
   const isCurrent = () => !controller.signal.aborted && !shuttingDown && !updatingEncryption &&
@@ -490,7 +492,7 @@ async function executeShareCmd(sock: WebSocket, cmd: CmdFrame, op: 'share.read' 
 
 async function executeCmd(sock: WebSocket, cmd: CmdFrame): Promise<void> {
   const op = String(cmd.op || '');
-  if (op === 'share.read' || op === 'share.send') return executeShareCmd(sock, cmd, op);
+  if (op === 'share.read' || op === 'share.send' || op === 'share.file') return executeShareCmd(sock, cmd, op);
   const started = Date.now();
   // Register before decrypting so a downgrade/cancel during key derivation
   // cannot start a command after its owner has disconnected.
@@ -506,11 +508,15 @@ async function executeCmd(sock: WebSocket, cmd: CmdFrame): Promise<void> {
     if (!current() || controller.signal.aborted) return;
     const data = await handleOp({ ...cmd, args }, {
       mode: access?.mode ?? mode, metrics, ptys, logs, watchers, signal: controller.signal,
+      authenticatedDeviceId: reply ? cmd.device?.id : undefined,
     });
     // Settings can change while a Codex request runs. Never return a
     // plaintext transcript if encryption was switched off during the request.
     if (op === 'ai.codexDictation' && !e2eEnabled()) throw new AgentError('MODE_DENIED', 'Codex 听写需要端到端加密。');
     if (op === 'ai.setModel' && !e2eEnabled()) throw new AgentError('MODE_DENIED', '修改模型需要端到端加密。');
+    if (op === 'ai.shareAttachments' && (!reply || !e2eEnabled())) {
+      throw new AgentError('MODE_DENIED', '查看可分享附件需要已配对设备的加密连接。');
+    }
     if ((op === 'ai.codexApprovalAlerts' || op === 'ai.setCodexApproval') && !e2eEnabled()) {
       throw new AgentError('MODE_DENIED', 'Codex 审批同步需要端到端加密。');
     }

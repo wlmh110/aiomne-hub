@@ -6,8 +6,9 @@ import { deriveE2eKey, isSealed, open, seal, type Sealed } from '@aiomne/protoco
 import { decodePayload, e2eEnabled } from '../e2e.js';
 import { AgentError } from '../errors.js';
 import type { AiRegistry } from './index.js';
+import { SHARE_CHUNK, ShareFiles, type SharedAttachment } from './share-files.js';
 
-type ShareOp = 'share.read' | 'share.send';
+export type ShareOp = 'share.read' | 'share.send' | 'share.file';
 type Registry = Pick<AiRegistry, 'getAdapter' | 'getSession' | 'send'>;
 interface ShareContext {
   agentId: string;
@@ -40,8 +41,10 @@ function envelope(value: unknown, max: number): value is Sealed {
 
 // Whitelist display fields even when the adapter already filtered events.
 // Bound response sizes, retaining the newest messages and a usable cursor.
-function messagePage(events: AiEvent[], offset: number) {
-  const messages: { role: 'user' | 'assistant'; text: string; ts?: number; key: string }[] = [];
+async function messagePage(events: AiEvent[], offset: number,
+  describe: (seq: number, position: number, text: string, budget: number) => Promise<SharedAttachment[]>) {
+  const messages: { role: 'user' | 'assistant'; text: string; ts?: number; key: string; files?: SharedAttachment[] }[] = [];
+  let fileBudget = 96 * 1024;
   let bytes = 0;
   let before = offset;
   for (let i = events.length - 1; i >= 0; i--) {
@@ -58,10 +61,14 @@ function messagePage(events: AiEvent[], offset: number) {
       before = offset + i + 1;
       break;
     }
-    messages.push({ role, text, key: String(event.seq),
+    const files = role === 'assistant' && fileBudget > 0 ? await describe(event.seq, offset + i, text, fileBudget) : [];
+    if (files.length) fileBudget -= Buffer.byteLength(JSON.stringify(files)) + 12;
+    messages.push({ role, text, key: String(event.seq), ...(files.length ? { files } : {}),
       ...(Number.isSafeInteger(event.time) && event.time > 0 ? { ts: event.time } : {}) });
   }
-  return { messages: messages.reverse(), ...(before > 0 ? { before } : {}) };
+  // Keep a cursor for revalidating this page if its attachments change
+  // while the guest is reading older replies.
+  return { messages: messages.reverse(), end: offset + events.length, ...(before > 0 ? { before } : {}) };
 }
 
 export class SessionShares {
@@ -70,7 +77,11 @@ export class SessionShares {
   private readonly keys = new Map<string, { key: Promise<CryptoKey>; expiresAt: number }>();
   private readonly writes = new Map<string, number>();
 
-  constructor(private readonly registry: Registry) {}
+  private readonly files: ShareFiles;
+
+  constructor(private readonly registry: Registry) {
+    this.files = new ShareFiles(registry);
+  }
 
   private guestKey(secret: string, expiresAt: number): Promise<CryptoKey> {
     const now = Date.now();
@@ -106,7 +117,9 @@ export class SessionShares {
     const current = () => check(ctx.isCurrent() && e2eEnabled() && expiresAt > Date.now());
     current();
     const scope = ctx.ownerKey ? await open(ctx.ownerKey, grant) : await decodePayload(grant);
-    check(fields(scope, ['kind', 'linkId', 'agentId', 'provider', 'sessionId', 'secret', 'permission', 'expiresAt']));
+    check(fields(scope, ['kind', 'linkId', 'agentId', 'provider', 'sessionId', 'secret', 'permission', 'expiresAt', 'extraFiles']));
+    check(scope.extraFiles === undefined || (ctx.ownerKey && Array.isArray(scope.extraFiles) && scope.extraFiles.length <= 128 &&
+      scope.extraFiles.every(id => typeof id === 'string' && SECRET.test(id))));
     check(scope.kind === 'session.v1' && scope.linkId === linkId && scope.agentId === ctx.agentId &&
       scope.permission === permission && scope.expiresAt === expiresAt);
     const { provider, sessionId, secret } = scope;
@@ -115,12 +128,30 @@ export class SessionShares {
     check(typeof secret === 'string' && SECRET.test(secret));
     const key = await this.guestKey(secret, expiresAt);
     const request = await open(key, body);
-    check(fields(request, ['op', 'linkId', 'nonce', op === 'share.read' ? 'before' : 'text']));
+    const allowed = op === 'share.file' ? ['ref', 'offset', 'len', 'version'] : [op === 'share.read' ? 'before' : 'text'];
+    check(fields(request, ['op', 'linkId', 'nonce', ...allowed]));
     const { nonce, before, text } = request;
     check(request.linkId === linkId && request.op === op && typeof nonce === 'string' && ID.test(nonce));
     current();
     const adapter = this.registry.getAdapter(provider);
     check(adapter?.capabilities.read);
+    const target = { provider, sessionId, linkId, expiresAt, extraFiles: scope.extraFiles };
+    if (op === 'share.file') {
+      const { ref, offset, len, version } = request;
+      check(typeof ref === 'string' && ID.test(ref));
+      check(typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0);
+      check(typeof len === 'number' && Number.isSafeInteger(len) && len >= 0 && len <= SHARE_CHUNK);
+      check(len === 0 ? offset === 0 && version === undefined : typeof version === 'string' && SECRET.test(version));
+      const result = await this.files.read(target, { ref, offset, len, version: version as string | undefined }, current);
+      current();
+      const frame = await seal(key, { linkId, nonce, ...result });
+      current();
+      return frame;
+    }
+    if (permission === 'write' && ctx.mode !== 'plan' && !adapter.capabilities.send) {
+      await adapter.ensureCapabilities?.();
+      current();
+    }
     const canSend = permission === 'write' && ctx.mode !== 'plan' && adapter.capabilities.send && !!adapter.send;
     let response: Sealed;
     if (op === 'share.read') {
@@ -133,9 +164,12 @@ export class SessionShares {
       current();
       const { summary, events, offset } = detail;
       check(summary.provider === provider && summary.id === sessionId && !summary.hidden);
-      response = await seal(key, {
-        linkId, nonce, ...messagePage(events, offset), running: summary.status === 'active', canSend,
-      });
+      this.files.prune();
+      // Reuse disk checks for repeated citations only within this response.
+      const pageFiles = new Map();
+      const page = await messagePage(events, offset, (seq, position, text, budget) =>
+        this.files.describe(target, summary.cwd, seq, position, text, budget, pageFiles));
+      response = await seal(key, { linkId, nonce, ...page, running: summary.status === 'active', canSend });
     } else {
       check(op === 'share.send' && canSend);
       check(typeof text === 'string' && text.length <= SEND_LIMIT && text.trim() && !text.includes('\0'));

@@ -45,6 +45,12 @@ export const MAX_EVENTS_PER_TOPIC = 300;
 export const RING_TTL_MS = 5 * 60_000;
 /** A UI socket buffering more than this gets events dropped + a gap frame. */
 export const UI_BACKPRESSURE_BYTES = 8 * 1024 * 1024;
+// 64 MiB / 384 KiB = 171 chunks, plus stat and final version checks.
+// Files have their own budget, so a fast download cannot starve chat reads.
+const FILE_BURST = 192;
+const FILE_REQUESTS_PER_SECOND = 24;
+const FILE_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
+const FILE_RESPONSE_BYTES = 768 * 1024; // 384 KiB after two Base64 encodings + metadata
 /** How often a congested subscription re-checks whether it can deliver its gap. */
 export const UI_BACKPRESSURE_RETRY_MS = 100;
 /** Agents/UIs must send `hello` within this window (close code 4001). */
@@ -69,6 +75,7 @@ type OutboundFrame = ServerFrame | SubFrame | UnsubFrame | CancelFrame;
 interface Peer {
   info: AgentInfo;
   ws: WebSocket;
+  fileReads: number;
   /** Temporary outbound-only share worker for a pre-upgrade Agent. */
   bridge?: WebSocket;
   /** topic → replay window, keyed by hub seq. Excludes AI transcripts. */
@@ -93,9 +100,11 @@ interface Guest {
   timer?: NodeJS.Timeout;
   allowance: number;
   last: number;
+  files: { allowance: number; last: number; pending: number };
 }
 interface InFlight {
   guest?: Guest;
+  filePeer?: Peer;
   shareSocket?: WebSocket;
   writing?: boolean;
   timeout?: NodeJS.Timeout;
@@ -285,10 +294,12 @@ export class Hub {
           }
           const prev = this.guests.get(id);
           if (prev) this.endGuest(prev, 'replaced');
-          guest = { id, ws, permission, allowance: 8, last: Date.now() };
+          const now = Date.now();
+          guest = { id, ws, permission, allowance: 8, last: now, files: { allowance: FILE_BURST, last: now, pending: 0 } };
           this.guests.set(id, guest);
           this.scheduleExpiry(guest, link);
-          ws.send(JSON.stringify({ type: 'link.ready', id, kind, permission, expiresAt, box, ticket }));
+          ws.send(JSON.stringify({ type: 'link.ready', id, kind, permission, expiresAt, box, ticket,
+            attachmentsRevision: link.attachmentsRevision }));
         } catch { ws.close(4100, 'invalid or used link'); }
         return;
       }
@@ -352,8 +363,7 @@ export class Hub {
         delete bridge.bridge;
         for (const [rid, entry] of this.inFlight) {
           if (entry.shareSocket !== ws) continue;
-          this.inFlight.delete(rid);
-          clearTimeout(entry.timeout);
+          this.finishRequest(rid);
           this.send(entry.ui, this.resultError(entry.uiId, 'UNKNOWN_AGENT', '分享服务暂时离线'));
         }
       }
@@ -425,13 +435,26 @@ export class Hub {
     guest.timer.unref();
   }
 
-  private cancelGuest(guest: Guest, writesOnly = false): void {
+  /** Return file slots on every exit, including expiry, replacement and disconnect. */
+  private finishRequest(rid: string): boolean {
+    const entry = this.inFlight.get(rid);
+    if (!entry) return false;
+    this.inFlight.delete(rid);
+    clearTimeout(entry.timeout);
+    if (entry.filePeer && entry.guest) {
+      entry.guest.files.pending--;
+      entry.filePeer.fileReads--;
+    }
+    return true;
+  }
+
+  private cancelGuest(guest: Guest, only?: 'writes' | 'files'): void {
     for (const [rid, entry] of this.inFlight) {
-      if (entry.guest !== guest || (writesOnly && !entry.writing)) continue;
-      this.inFlight.delete(rid);
-      clearTimeout(entry.timeout);
+      if (entry.guest !== guest || (only === 'writes' && !entry.writing) || (only === 'files' && !entry.filePeer)) continue;
+      this.finishRequest(rid);
       if (entry.shareSocket) this.send(entry.shareSocket, { type: 'cancel', id: rid });
-      if (writesOnly) this.send(guest.ws, this.resultError(entry.uiId, 'BAD_REQUEST', '已改为只读'));
+      if (only) this.send(guest.ws, this.resultError(entry.uiId, 'BAD_REQUEST',
+        only === 'writes' ? '已改为只读' : '附件授权已更新，请重新打开。'));
     }
   }
 
@@ -445,7 +468,7 @@ export class Hub {
     }
   }
 
-  private notifyGuest(id: string): void {
+  private notifyGuest(id: string, attachmentsChanged = false): void {
     const guest = this.guests.get(id);
     if (!guest) return;
     const link = this.links.get(id);
@@ -454,9 +477,13 @@ export class Hub {
     const { expiresAt } = link;
     const permission = this.guestPermission(link);
     guest.permission = permission;
-    if (permission === 'read') this.cancelGuest(guest, true);
+    if (permission === 'read') this.cancelGuest(guest, 'writes');
+    // Grants are opaque. Stop in-flight chunks on selection changes, while
+    // preserving message reads and downloads during ordinary time edits.
+    if (attachmentsChanged) this.cancelGuest(guest, 'files');
     if (guest.ws.readyState === WebSocket.OPEN)
-      guest.ws.send(JSON.stringify({ type: 'link.status', state: 'online', permission, expiresAt }));
+      guest.ws.send(JSON.stringify({ type: 'link.status', state: 'online', permission, expiresAt,
+        attachmentsRevision: link.attachmentsRevision }));
   }
 
   // Guest sockets never join the authenticated room or the subscription router.
@@ -467,7 +494,7 @@ export class Hub {
     const { ws } = guest;
     const { op, id } = fields;
     if (fields.type !== 'cmd' || typeof id !== 'string' || !id || id.length > 64 ||
-        (op !== 'share.read' && op !== 'share.send')) {
+        (op !== 'share.read' && op !== 'share.send' && op !== 'share.file')) {
       this.send(ws, this.errorFrame('BAD_REQUEST', '仅支持当前分享会话'));
       return;
     }
@@ -483,20 +510,32 @@ export class Hub {
       return bad('分享者的电脑暂时离线，请稍后重试。');
     if (op === 'share.send' && agent.info.mode === 'plan') return bad('此电脑为只读');
     const now = Date.now();
-    guest.allowance = Math.min(8, guest.allowance + (now - guest.last) / 1000);
-    guest.last = now;
-    if (guest.allowance < 1 || ws.bufferedAmount > UI_BACKPRESSURE_BYTES) return bad('请求频繁，请稍后重试。');
-    guest.allowance--;
+    const file = op === 'share.file';
+    if (file && shareSocket !== agent.ws) return bad('分享者的电脑暂不支持附件。');
+    const bucket = file ? guest.files : guest;
+    bucket.allowance = Math.min(file ? FILE_BURST : 8,
+      bucket.allowance + Math.max(0, now - bucket.last) * (file ? FILE_REQUESTS_PER_SECOND : 1) / 1000);
+    bucket.last = now;
+    if (bucket.allowance < 1 || ws.bufferedAmount > UI_BACKPRESSURE_BYTES) return bad('请求频繁，请稍后重试。');
+    bucket.allowance--;
+    if (file && (guest.files.pending >= 4 || agent.fileReads >= 8 ||
+        ws.bufferedAmount > FILE_BACKPRESSURE_BYTES || shareSocket.bufferedAmount > FILE_BACKPRESSURE_BYTES))
+      return bad('附件传输繁忙，请稍后重试。');
     let body;
-    try { body = envelope(fields.body, 144 * 1024); } catch { return bad('无效的加密请求'); }
+    try { body = envelope(fields.body, file ? 2048 : 144 * 1024); } catch { return bad('无效的加密请求'); }
     const rid = randomUUID();
     const timeout = setTimeout(() => {
-      if (!this.inFlight.delete(rid)) return;
+      if (!this.finishRequest(rid)) return;
       this.send(shareSocket, { type: 'cancel', id: rid });
       bad('等待超时，请检查会话。');
     }, 45000);
     timeout.unref();
-    this.inFlight.set(rid, { guest, shareSocket, writing: op === 'share.send', ui: ws, uiId: id, roomKey, agentId, timeout });
+    if (file) {
+      guest.files.pending++;
+      agent.fileReads++;
+    }
+    this.inFlight.set(rid, { guest, shareSocket, writing: op === 'share.send', filePeer: file ? agent : undefined,
+      ui: ws, uiId: id, roomKey, agentId, timeout });
     this.send(shareSocket, { type: 'cmd', id: rid, to: agentId, op, device: deviceGrant(owner),
       args: { linkId: guest.id, permission, expiresAt, grant, body } });
   }
@@ -565,7 +604,7 @@ export class Hub {
     if (supportsDevices(info) && typeof supplied.deviceChannel === 'string' && /^[\w-]{22}$/.test(supplied.deviceChannel))
       info.deviceChannel = supplied.deviceChannel;
 
-    const peer: Peer = { info, ws, rings: new Map(), seqCounter: new Map() };
+    const peer: Peer = { info, ws, fileReads: 0, rings: new Map(), seqCounter: new Map() };
     if (room.agents.has(info.id)) this.log(`agent reconnected: ${info.id.slice(0, 8)} room=${room.room}`);
     room.agents.get(info.id)?.bridge?.close(info.caps['ai.sessionShare'] ? 4110 : 4004);
     room.agents.set(info.id, peer);
@@ -678,7 +717,8 @@ export class Hub {
         ? { ...peer.info, caps: { ...peer.info.caps, 'ai.sessionShare': 1 } } : peer?.info;
       try {
         const data = this.links.manage(room.key, cmd.op, args, agent, device, link => this.mayWriteShare(link));
-        if (typeof args.id === 'string' && cmd.op !== 'hub.link.list') this.notifyGuest(args.id);
+        if (typeof args.id === 'string' && cmd.op !== 'hub.link.list')
+          this.notifyGuest(args.id, cmd.op === 'hub.link.update' && args.attachmentsChanged === true);
         this.send(ui, { type: 'result', id, ok: true, data });
       } catch (e) {
         this.send(ui, this.resultError(id, 'BAD_REQUEST', e instanceof Error ? e.message : '链接操作失败'));
@@ -795,15 +835,16 @@ export class Hub {
     if (!entry) return; // UI went away, or the request was cancelled
     if (entry.roomKey !== room.key || entry.agentId !== peer.info.id) return;
     if ((entry.shareSocket ?? peer.ws) !== source || room.agents.get(entry.agentId) !== peer) return;
-    this.inFlight.delete(frame.id);
+    this.finishRequest(frame.id);
     if (entry.guest) {
-      clearTimeout(entry.timeout);
       const link = this.links.get(entry.guest.id);
       if (!link || this.guests.get(entry.guest.id) !== entry.guest || linkState(link) !== 'online')
         return this.notifyGuest(entry.guest.id);
+      if (entry.filePeer && entry.ui.bufferedAmount > FILE_BACKPRESSURE_BYTES)
+        return void this.send(entry.ui, this.resultError(entry.uiId, 'BAD_REQUEST', '附件传输繁忙，请稍后重试。'));
       if (frame.ok && (!entry.writing || this.guestPermission(link) === 'write')) {
         try {
-          const data = envelope(frame.data, 2 * 1024 * 1024);
+          const data = envelope(frame.data, entry.filePeer ? FILE_RESPONSE_BYTES : 2 * 1024 * 1024);
           this.send(entry.ui, { type: 'result', id: entry.uiId, ok: true, data });
           return;
         } catch { /* never pass through unverified data or internal errors */ }
@@ -957,7 +998,7 @@ export class Hub {
     }
     for (const [rid, entry] of this.inFlight) {
       if (entry.ui !== ws) continue;
-      this.inFlight.delete(rid);
+      this.finishRequest(rid);
       const peer = cancel && this.peerById(entry.roomKey, entry.agentId);
       if (peer) this.send(peer.ws, { type: 'cancel', id: rid });
     }
@@ -978,8 +1019,7 @@ export class Hub {
     // Fail in-flight requests to this agent instead of leaving UIs hanging.
     for (const [rid, entry] of this.inFlight) {
       if (entry.roomKey !== room.key || entry.agentId !== agentId) continue;
-      this.inFlight.delete(rid);
-      clearTimeout(entry.timeout);
+      this.finishRequest(rid);
       if (entry.guest) {
         this.send(entry.ui, this.resultError(entry.uiId, 'UNKNOWN_AGENT', '分享者的电脑已离线'));
         continue;

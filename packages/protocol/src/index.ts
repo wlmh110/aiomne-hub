@@ -47,6 +47,7 @@ import type {
   AiSessionDetail,
   AiSessionsArgs,
   AiSessionsData,
+  AiShareAttachmentsData,
   AiProviderListData,
   AiSteerArgs,
   AiSteerData,
@@ -415,6 +416,8 @@ export interface OpMap {
   'ai.sessions': { args: AiSessionsArgs; data: AiSessionsData };
   /** One session: classified events, paged with a real offset/limit/kinds filter. */
   'ai.session': { args: AiSessionArgs; data: AiSessionDetail };
+  /** Discover shareable attachments from a session over its owner's encrypted paired-device channel. */
+  'ai.shareAttachments': { args: { provider: AiProviderId; id: string }; data: AiShareAttachmentsData };
   /** Start a brand-new provider session/thread (write op; capability `create`). */
   'ai.new': { args: AiNewArgs; data: AiNewData };
   /** Full-text search across normalized sessions (titles, cwd, event text). */
@@ -538,6 +541,7 @@ export const CAPS = {
   /** Normalized AI-session data layer (ai.providers / ai.sessions / ai.session). */
   ai: 'ai',
   aiModels: 'ai.models',
+  aiShareAttachments: 'ai.shareAttachments',
   aiSkipQuestion: 'ai.skipQuestion',
   aiSetModel: 'ai.setModel',
   /** `ai.session` event subscription (ai.watch). */

@@ -27,6 +27,7 @@ export interface Link {
   ticketHash?: string;
   agentId: string;
   grant?: Sealed;
+  attachmentsRevision?: number;
 }
 
 export interface Device extends DeviceGrant {
@@ -207,6 +208,10 @@ export class LinkStore {
         return ownerRecord(revoked);
       }
       if (op !== 'hub.link.update') throw new Error('仅可修改会话分享');
+      // Compare at commit time. A concurrent time-only edit must not restore
+      // an older encrypted selection after another tab has removed a file.
+      if (args.prevGrantIv !== undefined && args.prevGrantIv !== old.grant?.enc.iv)
+        throw new Error('分享设置已在其他页面修改，请重新打开后再保存。');
     } else {
       if (this.rows.has(id) || kind !== 'share' || typeof proof !== 'string' || !secretPattern.test(proof))
         throw new Error('仅支持单会话分享，请在本地客户端配对设备。');
@@ -227,6 +232,7 @@ export class LinkStore {
       agentId: agent!.id, label: envelope(args.label), box: envelope(args.box), proofHash: hash(proof as string),
     };
     const share: Link = { ...base, permission, expiresAt, grant: envelope(args.grant) };
+    if (old && args.attachmentsChanged === true) share.attachmentsRevision = (old.attachmentsRevision ?? 0) + 1;
     this.commit(share);
     return ownerRecord(share);
   }
