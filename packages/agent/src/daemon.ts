@@ -37,7 +37,7 @@ import { SessionShares } from './ai/session-share.js';
 import { decodePayload, encodePayload, initE2e, e2eEnabled, prepareE2e } from './e2e.js';
 import { codexSpeechAvailable } from './ai/transcribe.js';
 import { canConnectCodexDesktop } from './ai/codex-desktop-link.js';
-import { AI_PAGE_ENCODING } from '@aiomne/protocol';
+import { AI_PAGE_ENCODING, AI_TOOL_OUTPUT_ENCODING } from '@aiomne/protocol';
 import { packAiPage } from './ai/pack.js';
 import {
   LOCAL_API_PORT,
@@ -188,6 +188,9 @@ const caps: Capabilities = {
   'sessions.search': 1,
   /** Normalized AI-session data layer (ai.providers / ai.sessions / ai.session). */
   ai: 1,
+  'ai.models': 1,
+  'ai.sessionPreview': 1,
+  'ai.skipQuestion': 1,
   /** `ai.session` watch subscription (newly appended normalized events). */
   'ai.watch': 1,
   /** Provider control: ai.new / ai.send / ai.queue / ai.steer / ai.approve / ai.interrupt (capability-gated per provider). */
@@ -297,10 +300,12 @@ async function connect(): Promise<void> {
   if (dictation) caps['ai.codexDictation'] = 1;
   else delete caps['ai.codexDictation'];
   if (e2eEnabled()) {
+    caps['ai.setModel'] = 1;
     caps['ai.sessionShare'] = 1;
     caps['device.pair'] = 1;
   } else {
     delete caps['ai.sessionShare'];
+    delete caps['ai.setModel'];
     delete caps['device.pair'];
   }
   let sock: WebSocket;
@@ -505,14 +510,16 @@ async function executeCmd(sock: WebSocket, cmd: CmdFrame): Promise<void> {
     // Settings can change while a Codex request runs. Never return a
     // plaintext transcript if encryption was switched off during the request.
     if (op === 'ai.codexDictation' && !e2eEnabled()) throw new AgentError('MODE_DENIED', 'Codex 听写需要端到端加密。');
+    if (op === 'ai.setModel' && !e2eEnabled()) throw new AgentError('MODE_DENIED', '修改模型需要端到端加密。');
     if ((op === 'ai.codexApprovalAlerts' || op === 'ai.setCodexApproval') && !e2eEnabled()) {
       throw new AgentError('MODE_DENIED', 'Codex 审批同步需要端到端加密。');
     }
     if (opNeedsWrite(op)) logs.push('info', `op ${op} ok (${Date.now() - started}ms)`);
     else logs.push('debug', `op ${op} ok (${Date.now() - started}ms)`);
     if (current()) {
-      const pack = (op === 'ai.session' || op === 'ai.sessions') && args?.acceptEncoding === AI_PAGE_ENCODING;
-      const payload = pack ? await packAiPage(data) : data;
+      const gzip = (op === 'ai.session' || op === 'ai.sessions') && args?.acceptEncoding === AI_PAGE_ENCODING;
+      const toolOutputRefs = op === 'ai.session' && args?.acceptToolOutput === AI_TOOL_OUTPUT_ENCODING;
+      const payload = gzip || toolOutputRefs ? await packAiPage(data, { gzip, toolOutputRefs }) : data;
       if (!current()) return;
       const encoded = reply ? await seal(reply.key, { kind: 'result', requestIv: reply.requestIv, data: payload })
         : await encodePayload(payload);

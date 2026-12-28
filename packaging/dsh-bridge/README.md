@@ -55,6 +55,35 @@ and `text: ""` for image-only input. Each message accepts up to eight
 images of 8 MiB each, up to 20 MiB total. The response includes `images`
 with the number of attachments saved by the host.
 
+### Choose a model for one session
+
+When discovery includes `modelApi: 1`, the host provides a live model catalog,
+session resolution and model validation. Send this request to the same route.
+
+```json
+{"mode":"models"}
+```
+
+Each entry in `models` has a display name, an opaque `id` encoding the provider
+and model as a JSON pair, and an `efforts` array. An empty array means the
+model has no selectable reasoning levels. Optional `effortNames`,
+`defaultEffort` and `isDefault` describe the available choices. Copy the exact
+ID from the live catalog, even if multiple providers use the same model name.
+
+```json
+{"mode":"setModel","sessionId":"session-example","model":"[\"provider\",\"model\"]","effort":"high"}
+```
+
+Omit `effort` to let the provider choose its default. The bridge validates
+the route and optional effort, resolves the session's own Agent and checks
+its current selection after changing it. Success returns `ok`, `sessionId`,
+`model` and the selected `effort` when supplied. The operation leaves the
+global default and other sessions unchanged and sends no message. A stale
+selection returns HTTP 400, an unavailable route returns 422 and an
+unconfirmed change returns 409. Refresh before choosing again. Hosts missing
+the model services return 503. Prompt, queue, steer and attach requests
+cannot change the model.
+
 ### Create a session in a desktop workspace
 
 Discovery advertises `workspaceApi: 1` once the native workspace registry,
@@ -72,6 +101,12 @@ desktop model and preset. The bridge sends the first message once. HTTP 200
 returns `{ok:true,sessionId,delivered:true}`. An empty or whitespace-only
 `text` creates a blank session with `delivered:false`. DSH may hide blank
 sessions until their first turn starts.
+
+With both `workspaceApi: 1` and `modelApi: 1`, a create request also accepts
+the same `model` and optional `effort`. The bridge checks availability before
+creating a workspace and confirms the new session's selection before sending
+its first message. A selection failure after creation returns HTTP 502 with
+the session ID and `delivered: false`. Open that session to continue.
 
 If creation or delivery is unconfirmed, HTTP 502 includes `ok:false` and
 the new `sessionId` when known. Keep that id and check the session before

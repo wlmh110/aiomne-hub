@@ -29,6 +29,9 @@ import type {
   AiInterruptData,
   AiMetaArgs,
   AiMetaData,
+  AiModelsData,
+  AiSetModelArgs,
+  AiSetModelData,
   AiNewArgs,
   AiNewData,
   AiProviderId,
@@ -405,6 +408,9 @@ export interface OpMap {
   /* ------------------------------------------------------------- ai sessions */
   /** Registered AI providers + their control capabilities. */
   'ai.providers': { args: Record<string, never>; data: AiProviderListData };
+  /** Read the provider's model picker without opening a session or starting a turn. */
+  'ai.models': { args: { provider: AiProviderId; id?: string }; data: AiModelsData };
+  'ai.setModel': { args: AiSetModelArgs; data: AiSetModelData };
   /** Normalized session index across providers (title/cwd/stats/controls). */
   'ai.sessions': { args: AiSessionsArgs; data: AiSessionsData };
   /** One session: classified events, paged with a real offset/limit/kinds filter. */
@@ -494,6 +500,7 @@ export const WRITE_OPS = [
   'ai.codexDictation',
   'ai.connectCodexDesktop',
   'ai.setCodexApproval',
+  'ai.setModel',
   // Creating a session spawns a provider run (and writes a transcript).
   'ai.new',
   // Session management mutates AIOmne metadata and/or provider transcripts.
@@ -530,6 +537,9 @@ export const CAPS = {
   sessionsSearch: 'sessions.search',
   /** Normalized AI-session data layer (ai.providers / ai.sessions / ai.session). */
   ai: 'ai',
+  aiModels: 'ai.models',
+  aiSkipQuestion: 'ai.skipQuestion',
+  aiSetModel: 'ai.setModel',
   /** `ai.session` event subscription (ai.watch). */
   aiWatch: 'ai.watch',
   /** Two-way control: `ai.new` / `ai.send` / `ai.queue` / `ai.steer` / `ai.approve` / `ai.interrupt` (capability-gated). */

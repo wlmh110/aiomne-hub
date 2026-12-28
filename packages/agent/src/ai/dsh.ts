@@ -43,12 +43,13 @@
 //   ai.interrupt -> kill the active headless child (whole process tree)
 // Live run events (stdout JSON) are forwarded to `ai.session` watchers with
 // synthetic live seqs from ./control.ts, which never collide with transcript seqs.
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import childProcess, { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { dshModelRoute } from '@aiomne/protocol';
 import type {
   AiApproveArgs,
   AiApproveData,
@@ -57,6 +58,7 @@ import type {
   AiInterruptArgs,
   AiInterruptData,
   AiLastTurnStatus,
+  AiModelOption,
   AiNewArgs,
   AiNewData,
   AiPendingApproval,
@@ -69,6 +71,8 @@ import type {
   AiUpdateQueueData,
   AiSendArgs,
   AiSendData,
+  AiSetModelArgs,
+  AiSetModelData,
   AiSessionDetail,
   AiSessionStats,
   AiSessionSummary,
@@ -190,15 +194,20 @@ function commonInstallRoots(): string[] {
   return roots;
 }
 
+// Keep a single search order for synchronous command-line diagnostics and the
+// asynchronous Agent. A file probe returns the path or '', a command its stdout.
+interface DshLookup { tool: string; args: string[]; timeout: number }
+type DshSearch<T = DshCli | null> = Generator<string | DshLookup, T, string>;
+
 /** Best launcher for one install root (Electron host entry preferred if reachable). */
-function cliFromInstallRoot(root: string, via: string): DshCli | null {
-  const cmd = path.join(root, 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd');
-  if (!isFileSync(cmd)) return null;
+function* cliFromInstallRoot(root: string, via: string): DshSearch {
+  const cmd = launcherIn(root);
+  if (!(yield cmd)) return null;
   const exe = path.join(root, 'DeepSeek Harness.exe');
   const cli = path.join(root, 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js');
   // A plain Node agent cannot stat inside app.asar; only use the Electron entry
   // when it really resolves (an Electron-hosted agent can).
-  if (process.platform === 'win32' && isFileSync(exe) && isFileSync(cli)) {
+  if (process.platform === 'win32' && (yield exe) && (yield cli)) {
     return { kind: 'electron', exe, cli, cmd, via };
   }
   return { kind: 'cmd', cmd, via };
@@ -209,11 +218,11 @@ function cliFromInstallRoot(root: string, via: string): DshCli | null {
  * (`DeepSeek Harness.exe`) is resolved through its install root so the shipped
  * `dsh.cmd` launcher is used; anything else is treated as the launcher itself.
  */
-function cliFromFile(file: string, via: string): DshCli | null {
-  if (!file || !isFileSync(file)) return null;
+function* cliFromFile(file: string, via: string): DshSearch {
+  if (!file || !(yield file)) return null;
   const base = path.basename(file).toLowerCase();
   if (base.endsWith('.exe') && !base.startsWith('dsh')) {
-    return cliFromInstallRoot(path.dirname(file), via);
+    return yield* cliFromInstallRoot(path.dirname(file), via);
   }
   return { kind: 'cmd', cmd: file, via };
 }
@@ -224,29 +233,20 @@ function launcherIn(root: string): string {
 }
 
 /** `dsh` on PATH; `where dsh` / `which dsh` as a fallback for shell-resolved names. */
-function findDshOnPath(): string | null {
+function* findDshOnPath(): DshSearch<string | null> {
   const names = process.platform === 'win32' ? ['dsh.cmd', 'dsh.exe', 'dsh.bat', 'dsh'] : ['dsh'];
   for (const dir of (process.env.PATH || '').split(path.delimiter)) {
     if (!dir) continue;
     for (const name of names) {
       const candidate = path.join(dir, name);
-      if (isFileSync(candidate)) return candidate;
+      if (yield candidate) return candidate;
     }
   }
-  try {
-    const tool = process.platform === 'win32' ? 'where.exe' : 'which';
-    const out = execFileSync(tool, ['dsh'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 3000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    for (const line of String(out).split(/\r?\n/)) {
-      const candidate = line.trim();
-      if (candidate && isFileSync(candidate)) return candidate;
-    }
-  } catch {
-    /* not on PATH */
+  const tool = process.platform === 'win32' ? 'where.exe' : 'which';
+  const out = yield { tool, args: ['dsh'], timeout: 3000 };
+  for (const line of out.split(/\r?\n/)) {
+    const candidate = line.trim();
+    if (candidate && (yield candidate)) return candidate;
   }
   return null;
 }
@@ -257,7 +257,7 @@ function findDshOnPath(): string | null {
  * executable) under the per-user or machine uninstall keys; one `reg.exe`
  * query finds it even when the app lives on an unusual drive/path.
  */
-function dshFromRegistry(): DshCli | null {
+function* dshFromRegistry(): DshSearch {
   if (process.platform !== 'win32') return null;
   const bases = [
     'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
@@ -265,21 +265,7 @@ function dshFromRegistry(): DshCli | null {
     'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
   ];
   for (const base of bases) {
-    let out = '';
-    try {
-      out = String(
-        execFileSync('reg.exe', ['query', base, '/s', '/f', 'deepseekharness', '/t', 'REG_SZ'], {
-          encoding: 'utf8',
-          windowsHide: true,
-          timeout: 4000,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }),
-      );
-    } catch (e) {
-      // reg.exe exits 1 when nothing matched; keep whatever it printed.
-      const stdout = (e as { stdout?: unknown }).stdout;
-      out = typeof stdout === 'string' ? stdout : '';
-    }
+    const out = yield { tool: 'reg.exe', args: ['query', base, '/s', '/f', 'deepseekharness', '/t', 'REG_SZ'], timeout: 4000 };
     for (const line of out.split(/\r?\n/)) {
       const match = /^\s*(InstallLocation|DisplayIcon|UninstallString)\s+REG_SZ\s+(.+)$/i.exec(line);
       if (!match) continue;
@@ -287,7 +273,7 @@ function dshFromRegistry(): DshCli | null {
       const exe = (/^"(.*?)"/.exec(raw)?.[1] ?? raw.split(',')[0] ?? '').trim();
       if (!exe) continue;
       const root = /\.[a-z0-9]{2,4}$/i.test(exe) ? path.dirname(exe) : exe;
-      const cli = cliFromInstallRoot(root, `registry (${base.split('\\')[0]})`);
+      const cli = yield* cliFromInstallRoot(root, `registry (${base.split('\\')[0]})`);
       if (cli) return cli;
     }
   }
@@ -312,20 +298,20 @@ function dshFromRegistry(): DshCli | null {
  * when it is actually reachable; otherwise the shipped `dsh.cmd` is used.
  * Callers that need caching use `DshCliResolver` (below).
  */
-export function resolveDshCli(): DshCli | null {
+function* searchDshCli(explicitOnly = false): DshSearch {
   // 1) explicit override
   const override = process.env.AIOMNE_DSH_BIN?.trim();
-  if (override) return cliFromFile(override, 'AIOMNE_DSH_BIN');
+  if (override) return yield* cliFromFile(override, 'AIOMNE_DSH_BIN');
 
   // 2) legacy explicit + DSH_* based discovery (kept for the desktop-hosted agent)
   const explicit = process.env.DSH_CLI?.trim();
   if (explicit) {
-    const cli = cliFromFile(explicit, 'DSH_CLI');
+    const cli = yield* cliFromFile(explicit, 'DSH_CLI');
     if (cli) return cli;
   }
   const nodeExe = process.env.DSH_NODE_EXECUTABLE;
   if (nodeExe) {
-    const cli = cliFromFile(nodeExe, `DSH_NODE_EXECUTABLE (${path.basename(nodeExe)})`);
+    const cli = yield* cliFromFile(nodeExe, `DSH_NODE_EXECUTABLE (${path.basename(nodeExe)})`);
     if (cli) return cli;
   }
   const installDir = process.env.DSH_INSTALL_DIR;
@@ -334,25 +320,74 @@ export function resolveDshCli(): DshCli | null {
     const at = installDir.indexOf(marker);
     const root =
       at > 0 ? installDir.slice(0, at) : path.dirname(path.dirname(path.dirname(path.dirname(path.dirname(installDir)))));
-    const cli = cliFromInstallRoot(root, 'DSH_INSTALL_DIR');
+    const cli = yield* cliFromInstallRoot(root, 'DSH_INSTALL_DIR');
     if (cli) return cli;
   }
+  if (explicitOnly) return null;
   const homeLauncher = launcherIn(DSH_HOME);
-  if (isFileSync(homeLauncher)) return { kind: 'cmd', cmd: homeLauncher, via: 'DSH_HOME runtime' };
+  if (yield homeLauncher) return { kind: 'cmd', cmd: homeLauncher, via: 'DSH_HOME runtime' };
 
   // 3) PATH / `where dsh`
-  const onPath = findDshOnPath();
+  const onPath = yield* findDshOnPath();
   if (onPath) {
-    const cli = cliFromFile(onPath, 'PATH');
+    const cli = yield* cliFromFile(onPath, 'PATH');
     if (cli) return cli;
   }
 
   // 4) common install locations, then bounded registry lookup
   for (const root of commonInstallRoots()) {
-    const cli = cliFromInstallRoot(root, root);
+    const cli = yield* cliFromInstallRoot(root, root);
     if (cli) return cli;
   }
-  return dshFromRegistry();
+  return yield* dshFromRegistry();
+}
+
+/** Standalone diagnostics retain the legacy synchronous interface. */
+export function resolveDshCli(): DshCli | null {
+  const search = searchDshCli();
+  let step = search.next();
+  while (!step.done) {
+    const probe = step.value;
+    let result = '';
+    if (typeof probe === 'string') result = isFileSync(probe) ? probe : '';
+    else {
+      try {
+        result = childProcess.execFileSync(probe.tool, probe.args, {
+          encoding: 'utf8', windowsHide: true, timeout: probe.timeout, stdio: ['ignore', 'pipe', 'ignore'],
+        });
+      } catch (e) {
+        const stdout = (e as { stdout?: unknown }).stdout;
+        if (probe.tool === 'reg.exe' && typeof stdout === 'string') result = stdout;
+      }
+    }
+    step = search.next(result);
+  }
+  return step.value;
+}
+
+function runDshLookup({ tool, args, timeout }: DshLookup): Promise<string> {
+  return new Promise(resolve => {
+    try {
+      childProcess.execFile(tool, args, { encoding: 'utf8', windowsHide: true, timeout }, (error, out) => {
+        // reg.exe can return a non-zero exit code with useful matches.
+        resolve(!error || (tool === 'reg.exe' && error.code === 1) ? out : '');
+      });
+    } catch {
+      resolve('');
+    }
+  });
+}
+
+async function discoverDshCli(): Promise<DshCli | null> {
+  const search = searchDshCli();
+  let step = search.next();
+  while (!step.done) {
+    const probe = step.value;
+    step = search.next(typeof probe === 'string'
+      ? (await statOrNull(probe))?.isFile() ? probe : ''
+      : await runDshLookup(probe));
+  }
+  return step.value;
 }
 
 /**
@@ -364,6 +399,8 @@ export function resolveDshCli(): DshCli | null {
  */
 export class DshCliResolver {
   private cached: { at: number; cli: DshCli | null } | null = null;
+  private pending?: Promise<DshCli | null>;
+  private configuration?: string;
 
   constructor(
     private readonly successTtlMs = 5 * 60_000,
@@ -371,19 +408,58 @@ export class DshCliResolver {
   ) {}
 
   resolve(force = false): DshCli | null {
-    const now = Date.now();
-    if (!force && this.cached) {
-      const ttl = this.cached.cli ? this.successTtlMs : this.failureTtlMs;
-      if (now - this.cached.at < ttl) return this.cached.cli;
+    if (this.fresh() && !force) return this.cached!.cli;
+    this.pending = undefined;
+    return this.remember(resolveDshCli());
+  }
+
+  private fresh(): boolean {
+    const key = JSON.stringify([process.env.AIOMNE_DSH_BIN, process.env.DSH_CLI,
+      process.env.DSH_NODE_EXECUTABLE, process.env.DSH_INSTALL_DIR]);
+    if (key !== this.configuration) {
+      this.invalidate();
+      this.configuration = key;
     }
-    const cli = resolveDshCli();
-    this.cached = { at: now, cli };
+    return !!this.cached && Date.now() - this.cached.at < (this.cached.cli ? this.successTtlMs : this.failureTtlMs);
+  }
+
+  private remember(cli: DshCli | null): DshCli | null {
+    this.cached = { at: Date.now(), cli };
     return cli;
+  }
+
+  /** Capability getters may be read before describe(). Honor explicit paths
+   * immediately, but never scan PATH, launch commands or walk drives here. */
+  current(): DshCli | null {
+    if (this.fresh() || this.pending) return this.cached?.cli ?? null;
+    if (!this.cached) {
+      const search = searchDshCli(true);
+      let step = search.next();
+      while (!step.done && typeof step.value === 'string') {
+        step = search.next(isFileSync(step.value) ? step.value : '');
+      }
+      if (step.done && (step.value || process.env.AIOMNE_DSH_BIN?.trim())) return this.remember(step.value);
+    }
+    void this.resolveAsync();
+    return this.cached?.cli ?? null;
+  }
+
+  /** In-flight commands and provider probes share one asynchronous discovery. */
+  resolveAsync(): Promise<DshCli | null> {
+    if (this.fresh()) return Promise.resolve(this.cached!.cli);
+    if (this.pending) return this.pending;
+    const pending = discoverDshCli().catch(() => null).then(cli => {
+      if (this.pending !== pending) return this.cached?.cli ?? null;
+      this.pending = undefined;
+      return this.remember(cli);
+    });
+    return this.pending = pending;
   }
 
   /** Drop the cache so the next `resolve()` re-probes the filesystem/registry. */
   invalidate(): void {
     this.cached = null;
+    this.pending = undefined;
   }
 }
 
@@ -404,13 +480,54 @@ interface DshHeader {
 interface DshModel {
   model: string;
   provider?: string;
+  reasoningEffort?: string;
   seq?: number;
+}
+
+/** A side conversation or delegated writer must not be promoted to a main Agent. */
+function editableModelSession(header: DshHeader): boolean {
+  return !header.parentSession && !header.delegationDepth &&
+    (!header.origin || header.origin === 'rewind' || header.origin === 'main');
 }
 
 function dshModel(value: unknown, seq?: number): DshModel | undefined {
   const data = asRecord(value);
   const model = str(data?.model)?.trim();
-  return model ? { model, provider: str(data?.provider), seq } : undefined;
+  return model ? { model, provider: str(data?.provider), reasoningEffort: str(data?.reasoningEffort), seq } : undefined;
+}
+
+function validEffort(value: unknown): value is string {
+  return typeof value === 'string' && !!value && value.trim() === value && value.length <= 80 && !/[\x00-\x1f\x7f]/.test(value);
+}
+
+function checkedSelection(model: string, effort?: string): { model: string; effort?: string } {
+  if (!dshModelRoute(model) || (effort !== undefined && !validEffort(effort))) {
+    throw new AgentError('BAD_REQUEST', '请从 DSH 可用列表中选择服务商、模型及推理强度。');
+  }
+  return { model, ...(effort && { effort }) };
+}
+
+/** Keep only advertised routes and display fields. Provider configuration never leaves DSH. */
+function bridgeModels(raw: unknown): AiModelOption[] {
+  const result = new Map<string, AiModelOption>();
+  for (const value of asArray(raw)) {
+    const row = asRecord(value);
+    const id = str(row?.id);
+    const route = dshModelRoute(id);
+    if (!row || !id || !route || result.has(id)) continue;
+    const efforts = [...new Set(asArray(row.efforts).filter(validEffort))];
+    const names = asRecord(row.effortNames);
+    const defaultEffort = str(row.defaultEffort);
+    result.set(id, {
+      id, name: str(row.name)?.trim().slice(0, 520) || route.provider + ' · ' + route.model,
+      efforts, ...(row.isDefault === true && { isDefault: true }),
+      ...(efforts.length && { effortNames: Object.fromEntries(efforts.map(level =>
+        [level, str(names?.[level])?.trim().slice(0, 256) || level])) }),
+      ...(defaultEffort && efforts.includes(defaultEffort) && { defaultEffort }),
+    });
+  }
+  if (!result.size) throw new AgentError('UNSUPPORTED', 'DSH 未返回可用模型，请先检查本机模型配置。');
+  return [...result.values()];
 }
 
 interface DshState {
@@ -434,6 +551,7 @@ interface DshState {
   lastTurnEndedAt?: number;
   title?: string;
   model?: DshModel;
+  pendingModel?: DshModel;
   modelChangedSeq?: number;
   permissionPreset?: string;
   sandboxMode?: string;
@@ -481,7 +599,7 @@ interface ProjCache {
   sandboxMode?: string;
   approvalPolicy?: string;
   agentPreset?: string;
-  lastUsedModel?: string;
+  lastUsedModel?: DshModel;
   pendingModel?: DshModel;
   cwd?: string;
   inbox?: AiQueuedItem[];
@@ -490,14 +608,16 @@ interface ProjCache {
 
 /** A pending desktop selection is for the next request. A projection can
  * lag behind the log or be rewritten without any change to its selection. */
-function displayModel(parsed: DshState | undefined, projection: ProjCache | undefined, cached?: string): string | undefined {
-  if (!projection?.pendingModel) return parsed?.model?.model ?? cached ?? projection?.lastUsedModel;
+function displaySelection(parsed: DshState | undefined, projection: ProjCache | undefined, cached?: string): DshModel | undefined {
+  // A context record from a call already in flight can arrive after the
+  // selection for the next step. Only a matching request header consumes it.
+  const current = parsed?.pendingModel ?? parsed?.model;
+  if (!projection?.pendingModel) return current ?? (cached ? { model: cached } : projection?.lastUsedModel);
   const pending = projection.pendingModel;
-  if (!parsed?.model) return pending.model;
-  const current = parsed.model;
+  if (!parsed || !current) return pending;
   const fresh = pending.seq !== undefined && current.seq !== undefined
     ? pending.seq >= current.seq : projection.mtimeMs >= parsed.mtimeMs;
-  return fresh ? pending.model : current.model;
+  return fresh ? pending : current;
 }
 
 /* --------------------------------------------------------------- adapter */
@@ -526,13 +646,21 @@ export class DshAdapter implements AiProviderAdapter {
   private acpRuns = new Map<string, Promise<string>>();
   /** In-process queue drained when an ACP prompt finishes. */
   private acpPending = new Map<string, PendingMessage[]>();
+  private readonly changingModels = new Set<string>();
+  private readonly submitting = new Set<string>();
+  /** Headless resume replaces the chosen route with its global default. */
+  private readonly modelWriters = new Map<string, 'desktop' | 'acp'>();
 
   /**
    * Resolved DSH CLI (cached by `DshCliResolver`; re-probed after a failure, so
    * an agent that starts before the app is installed/path is ready recovers).
    */
   private cli(): DshCli | null {
-    return this.cliResolver.resolve();
+    return this.cliResolver.current();
+  }
+
+  async ensureCapabilities(): Promise<void> {
+    if (!this.cli()) await this.cliResolver.resolveAsync();
   }
 
   /* --------------------------------------------------------------- ACP ---- */
@@ -754,6 +882,7 @@ export class DshAdapter implements AiProviderAdapter {
    */
   get capabilities(): AiProviderCapabilities {
     const hasCli = this.cli() !== null;
+    const bridge = this.bridgeCapabilities();
     return {
       read: true,
       watch: true,
@@ -762,9 +891,11 @@ export class DshAdapter implements AiProviderAdapter {
       fork: false,
       // The bridge (a host plugin) carries images through the app's attachment
       // store; the headless CLI has no attachment channel at all.
-      attach: this.bridgeAvailable(),
-      queueAttachments: hasCli && this.bridgeAvailable(),
+      attach: bridge.ok,
+      queueAttachments: hasCli && bridge.ok,
       modelSwitch: false,
+      sessionModelSwitch: bridge.models || [...this.acpResumed].some(id => !!this.acpControl?.currentModel(id)),
+      createModelSwitch: hasCli && bridge.models && bridge.workspace,
       send: hasCli,
       // queue: ACP FIFO drained when the running prompt ends (headless: same
       // idea around the child). interrupt: session/cancel (headless: kill).
@@ -839,7 +970,7 @@ export class DshAdapter implements AiProviderAdapter {
             sandboxMode: typeof sandbox === 'string' ? sandbox : typeof permissions?.sandbox === 'string' ? permissions.sandbox : undefined,
             approvalPolicy: typeof approval?.policy === 'string' ? approval.policy : typeof permissions?.approval === 'string' ? permissions.approval : undefined,
             agentPreset: typeof val('agentPreset') === 'string' ? String(val('agentPreset')) : undefined,
-            lastUsedModel: dshModel(modelSelection?.lastUsed)?.model,
+            lastUsedModel: dshModel(modelSelection?.lastUsed),
             pendingModel: dshModel(modelSelection?.pending, numOr(asRecord(rows.modelSelection)?.seq)),
             cwd: typeof identity.cwd === 'string' ? identity.cwd : typeof val('workingDirectory') === 'string' ? String(val('workingDirectory')) : undefined,
             inboxSeq: numOr(asRecord(rows.inbox)?.seq),
@@ -936,6 +1067,8 @@ export class DshAdapter implements AiProviderAdapter {
   }
 
   async describe(): Promise<AiProviderDescriptor> {
+    await this.cliResolver.resolveAsync();
+    this.bridgeReady = undefined;
     // Probe the ACP control channel once: approve is only real when it answers.
     if (this.acpEnabled() && this.acpProbe === 'unknown') {
       try {
@@ -1133,6 +1266,7 @@ export class DshAdapter implements AiProviderAdapter {
     state.toolNames.clear();
     state.title = undefined;
     state.model = undefined;
+    state.pendingModel = undefined;
     state.modelChangedSeq = undefined;
     state.permissionPreset = undefined;
     state.sandboxMode = undefined;
@@ -1210,16 +1344,28 @@ export class DshAdapter implements AiProviderAdapter {
       case 'request/context':
       case 'model/selection': {
         ev.kind = 'session.meta';
-        const fields = type === 'request/header' ? asRecord(asRecord(data.header)?.config) : data;
+        const header = type === 'request/header' ? asRecord(data.header) : undefined;
+        const fields = type === 'request/header' ? asRecord(header?.config) : data;
         const next = dshModel(fields, seq);
         const prev = state.model;
+        if (next && asRecord(header?.adapterDefaults)?.reasoningEffort === true) next.reasoningEffort = undefined;
+        if (type === 'request/context' && next && prev?.model === next.model && (!next.provider || next.provider === prev.provider)) {
+          next.provider ??= prev.provider;
+          next.reasoningEffort ??= prev.reasoningEffort;
+        }
+        if (type === 'model/selection' && next) state.pendingModel = next;
+        const pending = state.pendingModel;
+        if (type === 'request/header' && next && pending && pending.model === next.model &&
+            pending.provider === next.provider && pending.reasoningEffort === next.reasoningEffort) {
+          state.pendingModel = undefined;
+        }
         if (type === 'model/selection' && next && prev && (next.model !== prev.model ||
             (next.provider && prev.provider && next.provider !== prev.provider))) state.modelChangedSeq = seq;
         if (next) state.model = next;
         ev.control = compactControl({
           provider: next?.provider,
           model: next?.model,
-          reasoningEffort: str(fields?.reasoningEffort),
+          reasoningEffort: next?.reasoningEffort,
           contextWindow: numOr(fields?.contextWindow),
           systemPromptUpdate: str(fields?.systemPromptUpdate),
         });
@@ -1628,7 +1774,7 @@ export class DshAdapter implements AiProviderAdapter {
     return {
       ...summary, title, origin, queued,
       cwd: summary.cwd || proj?.cwd || '',
-      model: displayModel(parsed, proj, summary.model),
+      model: displaySelection(parsed, proj, summary.model)?.model,
       turns: proj?.turns ?? summary.turns,
       tokens: proj?.tokens,
       control: compactControl({
@@ -1721,6 +1867,13 @@ export class DshAdapter implements AiProviderAdapter {
         { openTurn: state.openTurn, doneMarked: state.doneMarked });
     }
     const summary = this.withDesktopMetadata(facts, ref, index, cache, children.length);
+    const selection = displaySelection(state, cache);
+    const modelId = selection?.provider && JSON.stringify([selection.provider, selection.model]);
+    const owned = this.acpResumed.has(id);
+    const liveModel = owned ? this.acpControl?.currentModel(id) : undefined;
+    const current = liveModel?.model;
+    const currentRoute = dshModelRoute(current);
+    if (currentRoute) summary.model = currentRoute.model;
     const kinds = query.kinds?.length ? new Set<string>(query.kinds) : null;
     const all = kinds ? state.events.filter((e) => kinds.has(e.kind)) : state.events;
     const limit = Math.min(5000, Math.max(1, Math.trunc(query.limit ?? 500)));
@@ -1751,6 +1904,10 @@ export class DshAdapter implements AiProviderAdapter {
         delegationDepth: state.header.delegationDepth,
         agentPreset: state.agentPreset ?? state.header.agentPreset ?? cache?.agentPreset,
         model: summary.model,
+        modelId: current ?? (dshModelRoute(modelId) ? modelId : undefined),
+        reasoningEffort: liveModel ? liveModel.effort : selection?.reasoningEffort,
+        sessionModelSwitch: editableModelSession(ref.header) && !aiControl.get(PROVIDER, id) &&
+          (owned ? !!currentRoute : this.bridgeCapabilities().models),
         cwd: state.cwd || cache?.cwd,
         origin: state.header.origin,
         parentSession: state.header.parentSession,
@@ -1789,7 +1946,7 @@ export class DshAdapter implements AiProviderAdapter {
         depth: delegationDepth,
         sessionId: id,
         provider: 'local-file',
-        model: displayModel(child, cache),
+        model: displaySelection(child, cache)?.model,
         status: child ? sessionStatus(child.openTurn, child.openTurn ? child.mtimeMs : child.activityAt || createdAt, child.doneMarked) : existing?.status ?? 'unknown',
         startedAt: existing?.startedAt ?? createdAt,
         endedAt: child ? child.lastTurnEndedAt : existing?.endedAt,
@@ -1903,8 +2060,70 @@ export class DshAdapter implements AiProviderAdapter {
 
   private validateSessionId(value: string, op: string): string {
     const id = String(value ?? '');
-    if (!/^[A-Za-z0-9._-]{1,200}$/.test(id)) throw new AgentError('BAD_REQUEST', `${op}: invalid session id`);
+    if (id === '.' || id === '..' || !/^[A-Za-z0-9._-]{1,200}$/.test(id)) throw new AgentError('BAD_REQUEST', `${op}: invalid session id`);
     return id;
+  }
+
+  /** Only an already-owned ACP session or an explicitly model-aware bridge
+   * can supply a catalog. Never open a writer to populate a picker. */
+  async listModels(id?: string): Promise<AiModelOption[]> {
+    if (id !== undefined) {
+      this.validateSessionId(id, 'ai.models');
+      if (this.acpResumed.has(id)) {
+        const options = this.acpControl?.modelOptions(id);
+        if (!options?.length) throw new AgentError('UNSUPPORTED', '当前 DSH ACP 会话未提供可用模型。');
+        return options;
+      }
+    }
+    const response = await this.postToBridge({ mode: 'models' });
+    if (!response?.ok || response.result?.ok !== true) {
+      throw new AgentError('UNSUPPORTED', '未获得 DSH 模型列表，请更新桥接插件并打开 DSH 桌面端。');
+    }
+    return bridgeModels(response.result.models);
+  }
+
+  async setModel(args: AiSetModelArgs): Promise<AiSetModelData> {
+    const id = this.validateSessionId(args.id, 'ai.setModel');
+    if (args.provider !== PROVIDER) throw new AgentError('BAD_REQUEST', '请指定 DSH 会话。');
+    const choice = checkedSelection(args.model, args.effort);
+    if (this.changingModels.has(id) || this.submitting.has(id) || aiControl.get(PROVIDER, id) || this.acpRuns.has(id)) {
+      throw new AgentError('BUSY', 'DSH 正在处理这个会话，请稍后再试。', true);
+    }
+    this.changingModels.add(id);
+    try {
+      const ref = (await this.discover()).find(entry => entry.header.id === id);
+      if (!ref) throw new AgentError('NOT_FOUND', '未找到 DSH 会话，请刷新列表。');
+      if (!editableModelSession(ref.header)) {
+        throw new AgentError('MODE_DENIED', '不能通过主会话接口修改 DSH 子代理或内部会话的模型。');
+      }
+      let actual: { model: string; effort?: string };
+      const owned = this.acpResumed.has(id);
+      if (owned) {
+        const control = this.acpControl;
+        if (!control) throw new AgentError('BUSY', 'DSH ACP 连接已断开，请刷新会话。');
+        actual = await control.setModel(id, choice.model, choice.effort);
+        if (this.acpControl !== control || actual.model !== choice.model ||
+            (choice.effort && actual.effort !== choice.effort) || (actual.effort !== undefined && !validEffort(actual.effort))) {
+          throw new AgentError('TIMEOUT', 'DSH ACP 未确认所选模型和推理强度，请刷新核对。');
+        }
+      } else {
+        const reply = await this.postToBridge({ mode: 'setModel', sessionId: id, ...choice });
+        if (!reply) throw new AgentError('UNSUPPORTED', '请先打开 DSH 桌面端并更新模型切换插件。');
+        const { result } = reply;
+        if (!reply.ok || result?.ok !== true || result.sessionId !== id ||
+            result.model !== choice.model || result.effort !== choice.effort) {
+          throw new AgentError('TIMEOUT', 'DSH 桌面端未确认所选模型和推理强度，请刷新核对。');
+        }
+        actual = choice;
+      }
+      this.modelWriters.set(id, owned ? 'acp' : 'desktop');
+      return { provider: PROVIDER, id, ...actual, appliesFrom: 'nextStep', via: owned ? 'DSH ACP' : 'DSH desktop' };
+    } finally {
+      // A failed acknowledgement may follow a successful change.
+      this.changingModels.delete(id);
+      this.projCache = null;
+      this.discoverCache = null;
+    }
   }
 
   private spawnControlChild(cli: DshCli, cliArgs: string[], cwd?: string): ChildProcess {
@@ -1927,8 +2146,22 @@ export class DshAdapter implements AiProviderAdapter {
    * of the run lands in the session log (which `follow` tails).
    */
   async send(args: AiSendArgs, emit: AiLiveEmit): Promise<AiSendData> {
+    const id = this.validateSessionId(args.id, 'ai.send');
+    if (this.changingModels.has(id) || this.submitting.has(id)) {
+      throw new AgentError('BUSY', 'DSH 正在切换模型或提交消息，请稍后重试。', true);
+    }
+    this.submitting.add(id);
+    try {
+      return await this.dispatchSend(args, emit);
+    } finally {
+      this.submitting.delete(id);
+    }
+  }
+
+  private async dispatchSend(args: AiSendArgs, emit: AiLiveEmit): Promise<AiSendData> {
+    if (!this.cli()) await this.ensureCapabilities();
     this.requireCli('ai.send');
-    if (args.attachments?.length && !this.bridgeAvailable()) {
+    if (args.attachments?.length && !this.bridgeCapabilities().ok) {
       throw new AgentError(
         'UNSUPPORTED',
         'ai.send: the DSH headless CLI has no attachment channel; images need the AIOmne DSH bridge plugin installed in the desktop app',
@@ -1958,7 +2191,11 @@ export class DshAdapter implements AiProviderAdapter {
     const bridged = await this.sendViaBridge(id, args.text, 'prompt', args.attachments);
     if (bridged) return bridged;
     if (args.attachments?.length) throw this.bridgeImageError();
-    if (this.acpEnabled() && this.acpProbe !== 'failed') {
+    const owned = this.acpResumed.has(id);
+    if (!owned && this.modelWriters.get(id) === 'desktop') {
+      throw new AgentError('BUSY', '未连接到已选择模型的 DSH 桌面端，消息未发送。请恢复连接后重试。', true);
+    }
+    if (owned || (this.acpEnabled() && this.acpProbe !== 'failed')) {
       try {
         // The ACP child handshake can wedge (a crashed/blocked `dsh --profile
         // acp`), and that must not leave the send pending forever: the UI would
@@ -1969,6 +2206,9 @@ export class DshAdapter implements AiProviderAdapter {
           'ai.send: DSH ACP did not answer in 20s (the ACP child may be wedged)',
         );
       } catch (error) {
+        // An existing ACP writer owns the selected route. Even a failed prompt
+        // can have reached it. Do not resend via headless or reset its model.
+        if (owned || this.acpResumed.has(id) || this.modelWriters.has(id)) throw error;
         if (error instanceof AgentError && (error.code === 'BUSY' || error.code === 'BAD_REQUEST')) throw error;
         if (error instanceof AgentError && error.code === 'TIMEOUT') {
           // Drop the wedged ACP child so the next attach starts a fresh one.
@@ -1986,6 +2226,9 @@ export class DshAdapter implements AiProviderAdapter {
         // back to the one-shot headless CLI instead of failing the send.
         this.acpProbe = 'failed';
       }
+    }
+    if (this.modelWriters.has(id) || await this.hasPendingModel(id)) {
+      throw new AgentError('BUSY', '当前 DSH 连接无法保留会话所选模型，消息未发送。请打开桌面端后重试。');
     }
     const baseline = this.states.get(id)?.events.length ?? 0;
     const result = await this.startRun(
@@ -2019,26 +2262,47 @@ export class DshAdapter implements AiProviderAdapter {
 
   /* --------------------------------------------------------- DSH bridge */
 
+  /** Headless replaces the route on resume. After an agent restart, check
+   * only this session's projection rather than scanning every transcript. */
+  private async hasPendingModel(id: string): Promise<boolean> {
+    const parsed = this.states.get(id);
+    if (parsed?.pendingModel) return true;
+    try {
+      const raw = await fs.promises.readFile(path.join(PROJCACHE_ROOT, id + '.json'), 'utf8');
+      const record = asRecord(asRecord(JSON.parse(raw))?.record);
+      const row = asRecord(asRecord(record?.rows)?.modelSelection);
+      const pending = dshModel(asRecord(row?.val)?.pending, numOr(row?.seq));
+      if (!pending) return false;
+      return pending.seq === undefined || parsed?.model?.seq === undefined || pending.seq >= parsed.model.seq;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw new AgentError('BUSY', '暂时无法核对 DSH 待用模型，请刷新后重试。', true);
+    }
+  }
+
   /** Cached "the bridge plugin is installed" answer (its discovery file). */
-  private bridgeReady: { at: number; ok: boolean } | undefined;
+  private bridgeReady: { at: number; ok: boolean; workspace: boolean; models: boolean } | undefined;
+
+  private desktopHome(): boolean {
+    return process.env.AIOMNE_DSH_CONTROL !== 'headless' && path.resolve(DSH_HOME) === path.resolve(homedir(), '.dsh');
+  }
 
   /** Whether the AIOmne DSH bridge plugin published a discovery file. */
-  private bridgeAvailable(): boolean {
+  private bridgeCapabilities() {
     const now = Date.now();
-    if (this.bridgeReady && now - this.bridgeReady.at < 10_000) return this.bridgeReady.ok;
-    let ok = false;
+    if (this.bridgeReady && now - this.bridgeReady.at < 10_000) return this.bridgeReady;
+    let info: Record<string, unknown> | undefined;
     try {
-      const info = JSON.parse(fs.readFileSync(path.join(homedir(), '.aiomne', 'dsh-bridge.json'), 'utf8')) as {
-        token?: unknown;
-        port?: unknown;
-        path?: unknown;
-      };
-      ok = typeof info?.token === 'string' && typeof info.port === 'number' && typeof info.path === 'string';
+      info = asRecord(JSON.parse(fs.readFileSync(path.join(homedir(), '.aiomne', 'dsh-bridge.json'), 'utf8')));
     } catch {
-      ok = false;
+      // A missing or temporarily unreadable discovery file advertises no bridge.
     }
-    this.bridgeReady = { at: now, ok };
-    return ok;
+    const ok = typeof info?.token === 'string' && info.token.length >= 32 && info.path === '/aiomne/prompt' &&
+      typeof info.port === 'number' && Number.isInteger(info.port) && info.port >= 1 && info.port <= 65535;
+    return this.bridgeReady = {
+      at: now, ok, workspace: ok && info?.workspaceApi === 1,
+      models: ok && this.desktopHome() && info?.modelApi === 1,
+    };
   }
 
   private bridgeImageError(): AgentError {
@@ -2053,7 +2317,8 @@ export class DshAdapter implements AiProviderAdapter {
   ): Promise<AiSendData | null> {
     // Queue and steer must stay with the active local writer, even if a
     // desktop bridge was installed after the run started.
-    if (this.acpRuns.has(id) || aiControl.get(PROVIDER, id)) return null;
+    if (this.changingModels.has(id)) throw new AgentError('BUSY', 'DSH 正在切换模型，请稍后重试。', true);
+    if (this.acpResumed.has(id) || this.acpRuns.has(id) || aiControl.get(PROVIDER, id)) return null;
     const reply = await this.postToBridge({
       sessionId: id, text, mode,
       ...(attachments?.length
@@ -2076,6 +2341,8 @@ export class DshAdapter implements AiProviderAdapter {
    * request, a lost reply must never trigger a second submission via ACP/CLI. */
   private async postToBridge(body: Record<string, unknown>) {
     const creating = body.mode === 'create';
+    const models = body.mode === 'models' || body.mode === 'setModel' || (creating && body.model !== undefined);
+    if (models && !this.desktopHome()) return;
     let info: Record<string, unknown> | undefined;
     try {
       info = asRecord(JSON.parse(await fs.promises.readFile(path.join(homedir(), '.aiomne', 'dsh-bridge.json'), 'utf8')));
@@ -2084,6 +2351,9 @@ export class DshAdapter implements AiProviderAdapter {
       throw new AgentError('BUSY', '暂时无法读取 DSH 桌面桥接状态，请稍后重试。', true);
     }
     if (creating && info?.workspaceApi !== 1) return;
+    // Legacy plugins ignore unknown create fields and would run the first
+    // prompt with their own default model. Require the explicit handshake.
+    if (models && info?.modelApi !== 1) return;
     const { port, token } = info ?? {};
     if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535 ||
         typeof token !== 'string' || token.length < 32 || info?.path !== '/aiomne/prompt') {
@@ -2098,9 +2368,11 @@ export class DshAdapter implements AiProviderAdapter {
       });
     } catch (error) {
       if ((error as { cause?: NodeJS.ErrnoException }).cause?.code === 'ECONNREFUSED') {
+        if (models) throw new AgentError('BUSY', 'DSH 桌面端未连接，请先打开 DeepSeek Harness。', true);
         if (!creating) return;
         throw new AgentError('BUSY', 'DSH 桌面端未连接。请先在这台电脑上打开 DeepSeek Harness，再新建会话。', true);
       }
+      if (models && !creating) throw new AgentError('TIMEOUT', '未收到 DSH 模型请求的结果，请刷新核对。');
       throw new AgentError('TIMEOUT', creating
         ? '未收到 DSH 桌面端的创建结果。请先刷新会话列表，避免重复创建。'
         : '未收到 DSH 桌面端的发送结果。请先核对原会话，避免重复发送。');
@@ -2114,7 +2386,11 @@ export class DshAdapter implements AiProviderAdapter {
         throw new AgentError('INTERNAL', 'DSH 桌面端拒绝了桥接请求，请更新 AIOmne DSH 桥接插件并重启 DSH。');
       }
       if (status === 409) {
+        if (models) throw new AgentError('BUSY', 'DSH 无法确认模型变更，请刷新并核对原会话。');
         throw new AgentError('BUSY', 'DSH 桌面端无法恢复此会话，请先在桌面端打开原会话。');
+      }
+      if (models && (status === 400 || status === 422)) {
+        throw new AgentError('BAD_REQUEST', 'DSH 模型或推理强度不可用，请检查模型配置或刷新列表。');
       }
       if (body.attachments) {
         throw new AgentError('UNSUPPORTED', `DSH 拒绝接收图片（HTTP ${status}），请检查图片格式和大小。`);
@@ -2127,20 +2403,24 @@ export class DshAdapter implements AiProviderAdapter {
 
   /* ------------------------------------------------------------- ai.new */
 
-  private async createOnDesktop(cwd: string, text: string): Promise<AiNewData | undefined> {
-    if (process.env.AIOMNE_DSH_CONTROL === 'headless' ||
-        path.resolve(DSH_HOME) !== path.resolve(homedir(), '.dsh')) return;
-    const response = await this.postToBridge({ mode: 'create', cwd, text });
+  private async createOnDesktop(cwd: string, text: string, choice?: { model: string; effort?: string }): Promise<AiNewData | undefined> {
+    if (!this.desktopHome()) return;
+    const response = await this.postToBridge({ mode: 'create', cwd, text, ...choice });
     if (!response) return;
     const { result } = response;
     const id = str(result?.sessionId);
-    if (!id || !/^[A-Za-z0-9._-]{1,200}$/.test(id)) {
+    if (!id || id === '.' || id === '..' || !/^[A-Za-z0-9._-]{1,200}$/.test(id)) {
       throw new AgentError('INTERNAL', 'DSH 桌面端未确认创建会话。请检查工作目录和桌面端列表，避免重复提交。');
     }
-    const started = response.ok && result?.ok === true && result.delivered === true;
+    if (choice) this.modelWriters.set(id, 'desktop');
+    const confirmed = response.ok && result?.ok === true &&
+      (!choice || (result.model === choice.model && result.effort === choice.effort));
+    const started = confirmed && result.delivered === true;
     return {
       provider: PROVIDER, id, started, via: 'dsh desktop workspace',
-      ...(text && !started ? { warning: 'DSH 已创建会话，但未确认收到首条消息。请核对会话内容后再发送。' } : {}),
+      ...(choice && !confirmed
+        ? { warning: 'DSH 已创建会话，但未确认所选模型和首条消息。请核对原会话后再发送。' }
+        : text && !started ? { warning: 'DSH 已创建会话，但未确认收到首条消息。请核对会话内容后再发送。' } : {}),
     };
   }
 
@@ -2155,6 +2435,8 @@ export class DshAdapter implements AiProviderAdapter {
   }
 
   private async createSession(args: AiNewArgs, emit: AiNewEmit): Promise<AiNewData> {
+    const choice = args.model !== undefined || args.effort !== undefined ? checkedSelection(args.model ?? '', args.effort) : undefined;
+    if (!this.cli()) await this.ensureCapabilities();
     const cli = this.requireCli('ai.new');
     if (args.text !== undefined && !args.text.trim()) {
       throw new AgentError('BAD_REQUEST', 'ai.new: text must not be empty when provided');
@@ -2169,20 +2451,15 @@ export class DshAdapter implements AiProviderAdapter {
     if (approvalPolicy !== undefined && !/^(ask|never)$/.test(approvalPolicy)) {
       throw new AgentError('BAD_REQUEST', 'ai.new: approvalPolicy must be "ask" or "never"');
     }
-    if (args.model !== undefined && args.model.trim()) {
-      throw new AgentError('UNSUPPORTED', 'ai.new: the DSH headless CLI has no model flag — pick the model inside DSH instead');
-    }
-    if (args.effort !== undefined && args.effort.trim()) {
-      throw new AgentError('UNSUPPORTED', 'ai.new: the DSH headless CLI has no effort flag (capabilities.modelSwitch is false)');
-    }
     if (args.attachments?.length) {
       throw new AgentError('UNSUPPORTED', 'ai.new: the DSH headless CLI has no attachment channel (capabilities.attach is false)');
     }
     const cwd = await this.validateCreateCwd(args.cwd);
     if (!permissionMode && !approvalPolicy) {
-      const desktop = await this.createOnDesktop(cwd ?? process.cwd(), text);
+      const desktop = await this.createOnDesktop(cwd ?? process.cwd(), text, choice);
       if (desktop) return desktop;
     }
+    if (choice) throw new AgentError('UNSUPPORTED', '指定模型新建会话需要支持模型选择的 DSH 桌面桥接插件，未提交消息。');
     if (this.acpEnabled() && this.acpProbe !== 'failed') {
       let requested = false;
       try {
@@ -2412,6 +2689,7 @@ export class DshAdapter implements AiProviderAdapter {
    * to queue into — the caller should use `ai.send`.
    */
   async queue(args: AiQueueArgs, emit: AiLiveEmit): Promise<AiQueueData> {
+    if (!this.cli()) await this.ensureCapabilities();
     this.requireCli('ai.queue');
     const id = this.validateSessionId(args.id, 'ai.queue');
     const text = String(args.text ?? '');
@@ -2472,6 +2750,7 @@ export class DshAdapter implements AiProviderAdapter {
    * `turn.end`, then the new run. `capabilities.steerMode` says so.
    */
   async steer(args: AiSteerArgs, emit: AiLiveEmit): Promise<AiSteerData> {
+    if (!this.cli()) await this.ensureCapabilities();
     this.requireCli('ai.steer');
     const id = this.validateSessionId(args.id, 'ai.steer');
     const text = String(args.text ?? '').trim();
@@ -2536,7 +2815,9 @@ export class DshAdapter implements AiProviderAdapter {
   }
 
   /** Kill the active headless child for this session (whole process tree). */
-  async interrupt(args: AiInterruptArgs): Promise<AiInterruptData> {    this.requireCli('ai.interrupt');
+  async interrupt(args: AiInterruptArgs): Promise<AiInterruptData> {
+    if (!this.cli()) await this.ensureCapabilities();
+    this.requireCli('ai.interrupt');
     const id = this.validateSessionId(args.id, 'ai.interrupt');
     if (this.acpEnabled() && this.acpProbe !== 'failed' && this.acpRuns.has(id)) {
       await this.acpControl?.cancel(id);
@@ -2880,7 +3161,7 @@ function projectedUsage(session: LocalSessionUsage, projection?: ProjCache): Loc
   }
   if (!delta.input && !delta.output && !delta.cached) return session;
   const conflict = delta.input < 0 || delta.output < 0 || delta.cached < 0;
-  const hint = projection?.lastUsedModel?.trim();
+  const hint = projection?.lastUsedModel?.model.trim();
   const model = session.models.length > 1 ? undefined : hint || session.models[0]?.model;
   const missing = { ...(model && { model, estimated: true }), tokens: conflict ? totals : delta };
   const models = combineModels(conflict ? [missing] : [...session.models, missing]);

@@ -21,6 +21,9 @@ import type {
   AiCancelQueuedArgs,
   AiCancelQueuedData,
   AiInterruptData,
+  AiModelOption,
+  AiSetModelArgs,
+  AiSetModelData,
   AiNewArgs,
   AiNewData,
   AiPendingApproval,
@@ -50,6 +53,7 @@ export type AiLiveEmit = (event: AiEvent) => void;
 export type AiNewEmit = (id: string, event: AiEvent) => void;
 
 export interface AiSessionQuery {
+  acceptPreview?: boolean;
   /** Return the last limit matching events and their actual offset. */
   tail?: boolean;
   /** 0-based event offset (default 0). */
@@ -82,12 +86,18 @@ export interface AiProviderAdapter {
   readonly label: string;
   readonly kind: 'local-file' | 'process';
   readonly capabilities: AiProviderCapabilities;
+  /** Wait for cold CLI discovery only when a control action needs it. */
+  ensureCapabilities?(): Promise<void>;
 
   /** Local data roots, for `ai.providers` display/debug. */
   roots(): string[];
 
   /** Cheap availability + session count probe (no full transcript parse). */
   describe(): Promise<AiProviderDescriptor>;
+
+  /** Optional provider catalog. Keep network calls off session discovery. */
+  listModels?(id?: string): Promise<AiModelOption[]>;
+  setModel?(args: AiSetModelArgs): Promise<AiSetModelData>;
 
   /** All sessions, newest first (full classified event counts in each summary). */
   listSessions(): Promise<AiSessionSummary[]>;

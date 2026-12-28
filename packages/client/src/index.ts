@@ -2,6 +2,7 @@
 // Runs in a browser or Node 22+ (both have a global WebSocket + WebCrypto).
 import {
   AI_PAGE_ENCODING,
+  AI_TOOL_OUTPUT_ENCODING,
   opNeedsWrite,
   type AgentInfo,
   type ClientFrame,
@@ -304,8 +305,13 @@ export class FleetClient {
     const seq = this.nextId++;
     const id = `r${seq}`;
     const aiPage = op === 'ai.sessions' || op === 'ai.session';
-    const acceptsPage = aiPage && typeof DecompressionStream === 'function';
-    const request = acceptsPage ? { ...args, acceptEncoding: AI_PAGE_ENCODING } : args;
+    const gzip = aiPage && typeof DecompressionStream === 'function';
+    const toolOutputRefs = op === 'ai.session';
+    const request = aiPage ? {
+      ...args,
+      ...(gzip ? { acceptEncoding: AI_PAGE_ENCODING } : {}),
+      ...(toolOutputRefs ? { acceptToolOutput: AI_TOOL_OUTPUT_ENCODING } : {}),
+    } : args;
     let requestIv: string | undefined;
     return new Promise<T>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -337,7 +343,7 @@ export class FleetClient {
             const value = to === 'hub' && this.opts.device ? frame.data : await this.maybeOpen(frame.data, 'result', requestIv);
             if ((aiPage || this.opts.device) && !this.pending.has(id)) return;
             progress('decoded');
-            const data = acceptsPage ? await unpackAiPage(value) : value;
+            const data = aiPage ? await unpackAiPage(value, { gzip, toolOutputRefs }) : value;
             release();
             resolve(data as T);
           }).catch(fail);

@@ -78,3 +78,18 @@ export function asyncReplyText(request: AiPendingQuestion, args: AiAnswerArgs): 
   const json = JSON.stringify(checkedReplies(request, args)).replace(/</g, '\\u003c');
   return '<send_user_message_question_reply>\n' + json + '\n</send_user_message_question_reply>';
 }
+
+/** The tool's native no-answer response is an empty map. No option is selected. */
+export function directReply(request: AiPendingQuestion, args: AiAnswerArgs) {
+  if (args.mode !== 'direct' || request.mode !== 'direct' || args.provider !== 'codex' ||
+      request.requestId !== args.requestId || !Array.isArray(args.answers) ||
+      (args.skip !== undefined && typeof args.skip !== 'boolean')) {
+    throw new AgentError('BAD_REQUEST', '无效的提问请求');
+  }
+  if (args.skip === true) {
+    if (!request.canSkip || args.answers.length) throw new AgentError('BAD_REQUEST', '此请求不能跳过或包含答案');
+    return { answers: {} };
+  }
+  const entries = checkedReplies(request, args).map(r => [r.questionItemId, { answers: [r.answer] }]);
+  return { answers: Object.fromEntries(entries) };
+}

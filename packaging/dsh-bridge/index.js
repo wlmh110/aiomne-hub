@@ -36,11 +36,12 @@ function loadToken() {
 }
 
 /** Publish port + token so AIOmne can find this endpoint without probing ports. */
-function publish(port, token, workspaceApi) {
+function publish(port, token, workspaceApi, modelApi) {
   try {
     mkdirSync(STATE_DIR, { recursive: true });
     writeFileSync(DISCOVERY, JSON.stringify({
-      token, port, path: PATH, since: new Date().toISOString(), ...(workspaceApi ? { workspaceApi: 1 } : {}),
+      token, port, path: PATH, since: new Date().toISOString(),
+      ...(workspaceApi && { workspaceApi: 1 }), ...(modelApi && { modelApi: 1 }),
     }), {
       encoding: 'utf8',
       mode: 0o600,
@@ -96,12 +97,127 @@ function workspaceHost(ctx) {
   }
 }
 
+const modelServices = ['modelController', 'sessionController', 'llm'];
+function modelHost(ctx) {
+  const [models, controller, llm] = modelServices.map(key => ctx[key] ?? ctx.get?.(key));
+  if (typeof models?.catalog === 'function' && typeof controller?.resolveAgent === 'function' &&
+      typeof llm?.resolveCallConfig === 'function') {
+    return { models, controller, llm, sessions: ctx.get?.('sessions') ?? ctx.sessions };
+  }
+}
+
+const validId = value => typeof value === 'string' && value.length <= 256 && !!value.trim() &&
+  value === value.trim() && !/[\x00-\x1f\x7f]/.test(value);
+const label = item => validId(item.name) ? item.name : item.id;
+
+// The host exposes provider-specific effort IDs. Project just their labels and
+// routes, without forwarding provider errors, config, credentials or metadata.
+async function modelOptions(host) {
+  const catalog = await host.models.catalog();
+  const options = new Map();
+  for (const group of catalog.groups) {
+    if (!validId(group?.id) || !Array.isArray(group.models)) continue;
+    for (const model of group.models) {
+      if (!validId(model?.id)) continue;
+      const id = JSON.stringify([group.id, model.id]);
+      if (options.has(id)) continue;
+      const levels = new Map();
+      for (const level of model.reasoning?.efforts ?? []) {
+        if (validId(level?.id)) levels.set(level.id, label(level));
+      }
+      const defaultEffort = model.reasoning?.defaultEffort;
+      const isDefault = catalog.default?.provider === group.id && catalog.default.model === model.id;
+      options.set(id, {
+        id, name: label(group) + ' · ' + label(model), efforts: [...levels.keys()],
+        ...(levels.size && { effortNames: Object.fromEntries(levels) }),
+        ...(levels.has(defaultEffort) && { defaultEffort }), ...(isDefault && { isDefault: true }),
+      });
+    }
+  }
+  return options;
+}
+
+// Always re-check live availability before acquiring a Session or creating a
+// Workspace. The resolved call config stays with DSH and is never serialized.
+async function prepareModel(host, body, res) {
+  if (!host) return send(res, 503, { ok: false, error: 'DSH model services unavailable' });
+  const { model, effort } = body;
+  if (typeof model !== 'string' || !model || (effort !== undefined && !validId(effort))) {
+    return send(res, 400, { ok: false, error: 'invalid model request' });
+  }
+  try {
+    const option = (await modelOptions(host)).get(model);
+    if (!option || (effort !== undefined && !option.efforts.includes(effort))) {
+      return send(res, 400, { ok: false, error: 'unknown model or reasoning effort' });
+    }
+    const [provider, name] = JSON.parse(option.id);
+    const selected = { provider, model: name, ...(effort !== undefined && { reasoningEffort: effort }) };
+    await host.llm.resolveCallConfig(selected);
+    return selected;
+  } catch {
+    return send(res, 422, { ok: false, error: 'DSH model unavailable' });
+  }
+}
+
+async function selectSessionModel(host, sessionId, selected) {
+  const resolved = await host.controller.resolveAgent(sessionId);
+  const agent = resolved?.agent;
+  if (resolved?.error || typeof agent?.model?.select !== 'function' || typeof agent.model.current !== 'function' ||
+      (agent.session?.id !== undefined && agent.session.id !== sessionId)) {
+    throw new Error('session model selection unavailable');
+  }
+  // sessionController.selectModel also saves a global preference. Use only
+  // the Agent's durable selection and confirm it before delivering any input.
+  await agent.model.select(selected);
+  // Session.append updates projections synchronously, but an external reader
+  // can still see the old file until this session's persistence barrier passes.
+  if (typeof host.sessions?.flush === 'function' &&
+      (!agent.session || await host.sessions.flush(agent.session) !== true)) {
+    throw new Error('session persistence unconfirmed');
+  }
+  const current = await agent.model.current();
+  if (current?.provider !== selected.provider || current.model !== selected.model ||
+      current.reasoningEffort !== selected.reasoningEffort) throw new Error('session model unconfirmed');
+  return agent;
+}
+
+function modelResult(selected) {
+  return { model: JSON.stringify([selected.provider, selected.model]),
+    ...(selected.reasoningEffort !== undefined && { effort: selected.reasoningEffort }) };
+}
+
+async function modelRequest(host, body, res) {
+  if (!host) return send(res, 503, { ok: false, error: 'DSH model services unavailable' });
+  if (body.mode === 'models') {
+    if (Object.keys(body).length !== 1) return send(res, 400, { ok: false, error: 'invalid catalog request' });
+    try {
+      return send(res, 200, { ok: true, models: [...(await modelOptions(host)).values()] });
+    } catch {
+      return send(res, 503, { ok: false, error: 'DSH model catalog unavailable' });
+    }
+  }
+  const { sessionId } = body;
+  if (typeof sessionId !== 'string' || !/^[A-Za-z0-9._-]{1,200}$/.test(sessionId) ||
+      sessionId === '.' || sessionId === '..' ||
+      Object.keys(body).some(k => !['mode', 'sessionId', 'model', 'effort'].includes(k))) {
+    return send(res, 400, { ok: false, error: 'invalid session model request' });
+  }
+  const selected = await prepareModel(host, body, res);
+  if (!selected) return;
+  try {
+    await selectSessionModel(host, sessionId, selected);
+    return send(res, 200, { ok: true, sessionId, ...modelResult(selected) });
+  } catch {
+    return send(res, 409, { ok: false, error: 'session model change unconfirmed' });
+  }
+}
+
 function absolute(value) {
   // Reject drive-relative and root-relative Windows paths.
   return typeof value === 'string' && isAbsolute(value) && (process.platform !== 'win32' || parse(value).root.length > 1);
 }
 
-async function workspaceRequest(host, body, res) {
+async function workspaceRequest(host, models, body, res) {
   if (!host) return send(res, 503, { ok: false, error: 'DSH workspace services unavailable' });
   const { mode, cwd, text } = body;
   if (!absolute(cwd) || body.attachments !== undefined ||
@@ -136,6 +252,11 @@ async function workspaceRequest(host, body, res) {
     }
   }
 
+  let selected;
+  if (body.model !== undefined || body.effort !== undefined) {
+    selected = await prepareModel(models, body, res);
+    if (!selected) return;
+  }
   // sessionController creates and attaches the new Session using the desktop
   // preset and model. Never create a second Session after a partial failure.
   let sessionId;
@@ -145,8 +266,9 @@ async function workspaceRequest(host, body, res) {
     const created = await host.controller.create({ workspaceId: workspace.id });
     if (typeof created?.sessionId !== 'string' || !created.sessionId.trim()) throw new Error('missing session id');
     sessionId = created.sessionId;
+    const selectedAgent = selected && await selectSessionModel(models, sessionId, selected);
     if (text.trim()) {
-      const agent = host.agents.get(sessionId);
+      const agent = selectedAgent ?? host.agents.get(sessionId);
       await agent.followup(userMessage([{ type: 'text', text }]));
     }
   } catch (error) {
@@ -158,7 +280,7 @@ async function workspaceRequest(host, body, res) {
       error: sessionId ? 'session created, delivery unconfirmed' : 'desktop session creation unconfirmed',
     });
   }
-  return send(res, 200, { ok: true, sessionId, delivered: !!text.trim() });
+  return send(res, 200, { ok: true, sessionId, delivered: !!text.trim(), ...(selected && modelResult(selected)) });
 }
 
 /**
@@ -168,7 +290,9 @@ export function apply(ctx) {
   const token = loadToken();
   const port = ctx.webServer.port;
   let host;
+  let models;
   let active = true;
+  const advertise = () => { if (active) publish(port, token, !!host, !!models); };
 
   ctx.effect(() => {
     const dispose = ctx.webServer.register({
@@ -191,7 +315,11 @@ export function apply(ctx) {
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
           return send(res, 400, { ok: false, error: 'expected a JSON object' });
         }
-        if (payload.mode === 'create' || payload.mode === 'attach') return workspaceRequest(host, payload, res);
+        if (payload.mode === 'models' || payload.mode === 'setModel') return modelRequest(models, payload, res);
+        if (payload.mode !== 'create' && (payload.model !== undefined || payload.effort !== undefined)) {
+          return send(res, 400, { ok: false, error: 'model options require create or setModel' });
+        }
+        if (payload.mode === 'create' || payload.mode === 'attach') return workspaceRequest(host, models, payload, res);
         if (payload.mode !== undefined && !['prompt', 'queue', 'steer'].includes(payload.mode)) {
           return send(res, 400, { ok: false, error: 'invalid mode' });
         }
@@ -276,7 +404,7 @@ export function apply(ctx) {
         }
       },
     });
-    publish(port, token, false);
+    advertise();
     return () => { active = false; dispose(); };
   });
 
@@ -287,16 +415,29 @@ export function apply(ctx) {
       child.effect(() => {
         const current = workspaceHost(child);
         host = current;
-        publish(port, token, !!host);
+        advertise();
         return () => {
           if (host !== current) return;
           host = undefined;
-          if (active) publish(port, token, false);
+          advertise();
+        };
+      });
+    });
+    ctx.inject(modelServices, child => {
+      child.effect(() => {
+        const current = modelHost(child);
+        models = current;
+        advertise();
+        return () => {
+          if (models !== current) return;
+          models = undefined;
+          advertise();
         };
       });
     });
   } else {
     host = workspaceHost(ctx);
-    if (host) publish(port, token, true);
+    models = modelHost(ctx);
+    advertise();
   }
 }

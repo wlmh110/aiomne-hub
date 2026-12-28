@@ -1,27 +1,33 @@
 // One private local channel per desktop app-server. Only normalized approval
-// state, explicit decisions, preset choices and turn identifiers cross it. No transcript or raw RPC.
+// state, questions, explicit replies, model/preset choices and turn identifiers cross it. No transcript or raw RPC.
 import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import type { AiApproveArgs, AiApproveData, AiCodexApprovalMode, AiCodexApprovalSettings, AiPendingApproval } from '@aiomne/protocol';
+import type { AiAnswerArgs, AiAnswerData, AiApproveArgs, AiApproveData, AiCodexApprovalMode, AiCodexApprovalSettings, AiPendingApproval } from '@aiomne/protocol';
 import { AgentError } from '../errors.js';
-import type { DesktopApprovalBroker, DesktopTurnEnd } from './codex-desktop-broker.js';
+import { desktopModelPatch, type DesktopApprovalBroker, type DesktopModel, type DesktopQuestion, type DesktopTurnEnd } from './codex-desktop-broker.js';
 import { codexSettingsMatch, codexSettingsOf } from './codex-settings.js';
 
 type Peer = { id: string; key: string; pid: number; home: string };
 type Command = { op: 'list' } | { op: 'decide'; args: AiApproveArgs } |
+  { op: 'answer'; args: AiAnswerArgs } |
   { op: 'interrupt'; id: string; turnId: string } |
+  ({ op: 'model'; id: string } & DesktopModel) |
   { op: 'settings'; id: string; mode: AiCodexApprovalMode; current: AiCodexApprovalSettings };
 type Snapshot = {
   items: AiPendingApproval[];
+  questions?: DesktopQuestion[];
+  modelSwitch?: boolean;
   threads?: Array<{ id: string; settings: AiCodexApprovalSettings; activeTurnId?: string }>;
   waiting?: string[];
 };
 type Reply = Snapshot & {
   answer?: AiApproveData;
+  inputResult?: AiAnswerData;
   updated?: { id: string; settings: AiCodexApprovalSettings };
+  modelUpdated?: { id: string } & DesktopModel;
   stopped?: { id: string; turnId: string; outcome: DesktopTurnEnd | 'notActive' };
   rejected?: boolean;
   timeout?: boolean;
@@ -66,7 +72,9 @@ export async function listenDesktopApprovals(broker: DesktopApprovalBroker, dir 
     socket.write(challenge + '\n');
     socket.on('data', function read(chunk) {
       buf += chunk;
-      if (buf.length > 8192) return socket.destroy();
+      // Bound normal requests tightly. A multi-question reply can contain
+      // 256 KiB of answers plus JSON escapes and validated question IDs.
+      if (buf.length > (buf.startsWith('{"op":"answer",', 64) ? 3 * 1024 * 1024 : 8192)) return socket.destroy();
       if (!buf.includes('\n')) return;
       socket.removeListener('data', read);
       let req: Command;
@@ -76,14 +84,37 @@ export async function listenDesktopApprovals(broker: DesktopApprovalBroker, dir 
       const reply = (r: Reply) => {
         if (!socket.destroyed) socket.end(frame(peer.key, 'reply:' + challenge, r));
       };
-      const snapshot = (): Snapshot => ({ items: broker.list(), threads: broker.threads(), waiting: broker.waitingIds() });
+      const snapshot = (): Snapshot => ({ items: broker.list(), questions: broker.questions(),
+        threads: broker.threads(), waiting: broker.waitingIds(),
+        ...(broker.canUpdateModel && { modelSwitch: true }) });
       if (req?.op === 'list') return reply(snapshot());
+      if (req?.op === 'answer') {
+        socket.setTimeout(6500);
+        void broker.answer(req.args).then(
+          inputResult => reply({ ...snapshot(), inputResult }),
+          error => reply({ ...snapshot(), rejected: true, timeout: error instanceof AgentError && error.code === 'TIMEOUT' }),
+        );
+        return;
+      }
       if (req?.op === 'interrupt') {
         socket.setTimeout(6500);
         const { id, turnId } = req;
         void broker.interrupt(id, turnId).then(
           outcome => reply({ ...snapshot(), stopped: { id, turnId, outcome } }),
           error => reply({ ...snapshot(), rejected: true, timeout: error instanceof AgentError && error.code === 'TIMEOUT' }),
+        );
+        return;
+      }
+      if (req?.op === 'model') {
+        if (!broker.canUpdateModel || Object.keys(req).some(k => !['op', 'id', 'model', 'effort'].includes(k))) {
+          return reply({ ...snapshot(), rejected: true });
+        }
+        socket.setTimeout(6500);
+        const { id, model, effort } = req;
+        void broker.updateModel(id, model, effort).then(
+          applied => reply({ ...snapshot(), modelUpdated: { id, ...applied } }),
+          error => reply({ ...snapshot(), rejected: true, timeout: error instanceof AgentError && error.code === 'TIMEOUT',
+            restricted: error instanceof AgentError && error.code === 'MODE_DENIED' }),
         );
         return;
       }
@@ -173,6 +204,28 @@ export class DesktopApprovals {
     return [...this.peers.values()].flatMap(p => p.items.filter(i => !id || i.id === id));
   }
 
+  questions(id?: string): DesktopQuestion[] {
+    if (!this.connected) return [];
+    return [...this.peers.values()].flatMap(p => (p.questions ?? []).filter(row => !id || row.id === id));
+  }
+
+  async answer(args: AiAnswerArgs): Promise<AiAnswerData> {
+    if (!this.enabled()) throw new AgentError('MODE_DENIED', '桌面问题需要端到端加密。');
+    await this.refresh(true);
+    const owners = [...this.peers.values()].filter(p => p.questions?.some(q =>
+      q.id === args.id && q.request.requestId === args.requestId));
+    const owner = owners[0];
+    const expired = () => new AgentError('NOT_FOUND', '桌面问题已处理、已过期或不属于当前会话，请刷新确认。');
+    if (!this.enabled() || !owner || owners.length !== 1) throw expired();
+    const result = await exchange(this.dir, owner.peer, { op: 'answer', args });
+    this.apply(owner.peer, result);
+    if (result.timeout) throw new AgentError('TIMEOUT', '未确认 Codex 已收到回复，请到桌面端核实。');
+    const reply = result.inputResult;
+    if (result.rejected || !reply || reply.requestId !== args.requestId ||
+        (args.skip ? reply.skipped !== true || reply.answered !== false : reply.answered !== true || reply.skipped)) throw expired();
+    return reply;
+  }
+
   waitingIds(): string[] {
     if (!this.connected) return [];
     const notices = new Set([...this.peers.values()].flatMap(p => p.waiting ?? []));
@@ -218,11 +271,35 @@ export class DesktopApprovals {
     return stopped.outcome;
   }
 
-  private apply(peer: Peer, { items, threads, waiting }: Snapshot) {
+  private apply(peer: Peer, { items, questions, threads, waiting, modelSwitch }: Snapshot) {
     // Prevent an older list poll from restoring an answered card or old settings.
     this.epoch++;
     this.at = 0;
-    if (this.peers.has(peer.id)) this.peers.set(peer.id, { peer, items, threads, waiting });
+    if (this.peers.has(peer.id)) this.peers.set(peer.id, { peer, items, questions, threads, waiting, modelSwitch });
+  }
+
+  async updateModel(id: string, model: string, effort?: string): Promise<DesktopModel | undefined> {
+    if (!this.enabled()) return;
+    const patch = desktopModelPatch(model, effort);
+    await this.refresh(true);
+    if (!this.enabled()) throw new AgentError('MODE_DENIED', '桌面连接已停用。');
+    const owners = this.owners(id);
+    const owner = owners[0];
+    if (!owner) return;
+    if (owners.length !== 1) throw new AgentError('BUSY', '多个桌面连接加载了该会话，暂时不能确定修改目标。');
+    // An older bridge can still handle approvals. Never probe it with a write
+    // or let the caller open a competing writer for an already-owned thread.
+    if (owner.modelSwitch !== true) throw new AgentError('UNSUPPORTED', '当前桌面连接不支持切换模型，请更新后重新连接。');
+    const result = await exchange(this.dir, owner.peer, { op: 'model', id, ...patch });
+    this.apply(owner.peer, result);
+    if (result.timeout) throw new AgentError('TIMEOUT', '未收到桌面端的模型设置确认，请刷新核实。');
+    if (result.restricted) throw new AgentError('MODE_DENIED', 'Codex 返回了不同的模型或推理强度。');
+    const applied = result.modelUpdated;
+    if (result.rejected || !result.threads?.some(row => row.id === id) || applied?.id !== id ||
+        applied.model !== model || (effort !== undefined && applied.effort !== effort)) {
+      throw new AgentError('BUSY', '桌面端未确认新的模型设置，请刷新核实。');
+    }
+    return desktopModelPatch(applied.model, applied.effort);
   }
 
   async updateSettings(id: string, mode: AiCodexApprovalMode, current: AiCodexApprovalSettings):
@@ -268,8 +345,8 @@ export class DesktopApprovals {
         if (!valid(peer.id) || !valid(peer.key) || name !== peer.id + '.json' || peer.home !== home() ||
             !Number.isSafeInteger(peer.pid) || peer.pid < 1) return;
         process.kill(peer.pid, 0); // Liveness check only, never signal or stop the desktop.
-        const { items, threads, waiting } = await exchange(this.dir, peer, { op: 'list' });
-        next.set(peer.id, { peer, items, threads, waiting });
+        const { items, questions, threads, waiting, modelSwitch } = await exchange(this.dir, peer, { op: 'list' });
+        next.set(peer.id, { peer, items, questions, threads, waiting, modelSwitch });
       } catch { /* Incomplete discovery or stopped desktop. Never replay an old prompt. */ }
     }));
     if (this.epoch !== epoch) return;

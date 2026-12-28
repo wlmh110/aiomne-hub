@@ -49,7 +49,7 @@ function wave(pcm: Buffer): Uint8Array<ArrayBuffer> {
 // Only read the current Codex file login. Never cache, refresh, log or forward
 // credentials to the Hub or client. A key-only login cannot enable dictation.
 async function login() {
-  if (process.env.AIOMNE_CODEX_DISABLE === '1' || !cli.resolve()) return;
+  if (process.env.AIOMNE_CODEX_DISABLE === '1' || !await cli.resolveAsync()) return;
   const home = process.env.CODEX_HOME || join(homedir(), '.codex');
   const auth = JSON.parse(await readFile(join(home, 'auth.json'), 'utf8'));
   if (auth?.auth_mode != null && auth.auth_mode !== 'chatgpt') return;

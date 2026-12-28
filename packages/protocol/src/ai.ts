@@ -41,12 +41,17 @@ export interface AiProviderCapabilities {
   attach: boolean;
   /** Can switch model / reasoning effort / permission per turn. */
   modelSwitch: boolean;
+  /** Native model selection for a session, independent of per-turn overrides. */
+  sessionModelSwitch?: boolean;
+  createModelSwitch?: boolean;
   /** Can deliver a new user message to a session (`ai.send`). */
   send: boolean;
   /** Can accept a queued input. Idle Codex sessions may start immediately. */
   queue: boolean;
   /** Explicit opt-in. Older agents silently ignored attachments on ai.queue. */
   queueAttachments?: boolean;
+  /** The agent preserves explicit model and effort choices until this message starts. */
+  queueModelSwitch?: boolean;
   /** Can steer a running turn. */
   steer: boolean;
   /**
@@ -86,6 +91,45 @@ export interface AiProviderDescriptor {
   projectRoot?: string;
   /** Present when status is `unavailable`/`error`, or for partial support. */
   error?: string;
+}
+
+/** Available models on this machine, fetched on demand by the model picker. */
+export interface AiModelOption {
+  /** Exact value for the provider's model override, separate from its display label. */
+  id: string;
+  name: string;
+  isDefault?: boolean;
+  isCurrent?: boolean;
+  efforts?: string[];
+  effortNames?: Record<string, string>;
+  defaultEffort?: string;
+}
+
+export interface AiModelsData {
+  models: AiModelOption[];
+}
+
+/** Change a single thread's settings without submitting a user message. */
+export interface AiSetModelArgs {
+  provider: AiProviderId;
+  id: string;
+  model: string;
+  effort?: string;
+}
+
+export interface AiSetModelData extends AiSetModelArgs {
+  appliesFrom: 'nextTurn' | 'nextStep';
+  via: string;
+}
+
+/** A DSH model name alone cannot distinguish providers or accounts. */
+export function dshModelRoute(id: unknown): { provider: string; model: string } | undefined {
+  if (typeof id !== 'string' || id.length > 512 || !id.startsWith('[')) return;
+  let pair: unknown;
+  try { pair = JSON.parse(id); } catch { return; }
+  if (!Array.isArray(pair) || pair.length !== 2 || JSON.stringify(pair) !== id ||
+      !pair.every(s => typeof s === 'string' && s.trim() === s && s.length > 0 && s.length <= 256 && !/[\x00-\x1f\x7f]/.test(s))) return;
+  return { provider: pair[0], model: pair[1] };
 }
 
 /* ---------------------------------------------------------------- taxonomy */
@@ -412,6 +456,9 @@ export interface AiQueuedItem {
   canEditText?: boolean;
   /** Count only. The queue never returns image bytes or local paths. */
   images?: number;
+  /** Explicit next-turn choices, not a prediction of the provider's defaults. */
+  model?: string;
+  effort?: string;
   /** The owner can move this exact item into its running turn. */
   canSteer?: boolean;
   text: string;
@@ -433,6 +480,8 @@ export interface AiSessionPagination {
 }
 
 export interface AiSessionDetail extends AiSessionPagination {
+  /** Read-only first paint. Fetch the same page without acceptPreview for authoritative state and cursors. */
+  preview?: true;
   summary: AiSessionSummary;
   /** The requested page of classified events (ALL events are addressable). */
   events: AiEvent[];
@@ -467,6 +516,8 @@ export interface AiPendingQuestion {
   turnId?: string;
   time: number;
   mode: 'direct' | 'steer' | 'queue' | 'desktop';
+  /** Explicit opt-in. Observed-only desktop questions cannot be dismissed remotely. */
+  canSkip?: boolean;
   questions: AiQuestion[];
 }
 
@@ -475,12 +526,15 @@ export interface AiAnswerArgs {
   id: string;
   requestId: string;
   mode: AiPendingQuestion['mode'];
+  /** Skip all outstanding questions in this request. Requires answers: []. */
+  skip?: boolean;
   answers: { questionId: string; answer: string }[];
 }
 
 export interface AiAnswerData {
   requestId: string;
   answered: boolean;
+  skipped?: boolean;
   queued?: boolean;
 }
 
@@ -493,6 +547,8 @@ export interface AiProviderListData {
 /** Opt-in encoding of large list/detail responses, inside the existing E2E envelope. */
 export const AI_PAGE_ENCODING = 'gzip-json-v1';
 export const AI_PAGE_MAX_BYTES = 32 * 1024 * 1024;
+/** A session page plus the event indexes whose text is identical to tool.output. */
+export const AI_TOOL_OUTPUT_ENCODING = 'tool-output-refs-v1';
 
 export interface AiSessionsArgs {
   /** Allow an empty providers array while control channels are still starting. */
@@ -515,6 +571,10 @@ export interface AiSessionsData {
 export interface AiSessionArgs {
   provider: AiProviderId;
   id: string;
+  /** Negotiate lossless tool output references independently of gzip. */
+  acceptToolOutput?: typeof AI_TOOL_OUTPUT_ENCODING;
+  /** Opt in to a short display-only preview of a cold Codex tail. */
+  acceptPreview?: boolean;
   /** Return the newest page after filtering, ignoring offset. */
   tail?: boolean;
   /** Skip loading backing payloads for the conversation and status views. */
@@ -813,6 +873,9 @@ export interface AiQueueArgs {
   provider: AiProviderId;
   id: string;
   text: string;
+  /** Requires queueModelSwitch. Fixed when enqueued, including while waiting for a writer. */
+  model?: string;
+  effort?: string;
   /** May accompany text or be the entire message when queueAttachments is set. */
   attachments?: AiAttachment[];
 }

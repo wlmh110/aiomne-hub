@@ -36,6 +36,12 @@ function b64(bytes: Uint8Array): string {
   // Avoid building one string node per byte on large encrypted responses.
   const native = (bytes as Uint8Array & { toBase64?(): string }).toBase64;
   if (native) return native.call(bytes);
+  // Node 22 has Buffer but not Uint8Array.toBase64. Encode the exact view
+  // directly so large conversation replies don't block the agent building strings.
+  const buffer = (globalThis as { Buffer?: {
+    from(data: ArrayBufferLike, offset: number, length: number): { toString(encoding: 'base64'): string };
+  } }).Buffer;
+  if (buffer) return buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
   const parts: string[] = [];
   for (let i = 0; i < bytes.length; i += 16384) {
     parts.push(String.fromCharCode(...bytes.subarray(i, i + 16384)));

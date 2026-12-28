@@ -20,7 +20,7 @@
 //   code; the adapter's `close` handler publishes the final events through the
 //   stored `emit` callback, which is the `ai.session` watch bus from
 //   `AiRegistry.emitSessionEvent`.
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -130,26 +130,38 @@ function findCodexInWindowsApps(): CodexCli | null {
   return null;
 }
 
+const registrationArgs = ['-NoProfile', '-NonInteractive', '-Command',
+  '[Console]::OutputEncoding = [Text.Encoding]::UTF8; ' +
+  'Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | ForEach-Object { $_.InstallLocation }'];
+const registrationOptions = { encoding: 'utf8', windowsHide: true, timeout: 8000 } as const;
+
+function registeredInstall(out: string): CodexCli | null {
+  for (const line of out.split(/\r?\n/)) {
+    const dir = line.trim();
+    if (!path.isAbsolute(dir)) continue;
+    const exe = path.join(dir, 'app', 'resources', 'codex.exe');
+    if (cliFile(exe)) return { path: exe, via: 'WindowsApps package (Get-AppxPackage)' };
+  }
+  return null;
+}
+
 function registeredCodexCli(): CodexCli | null {
   try {
-    const script = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; ' +
-      'Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | ForEach-Object { $_.InstallLocation }';
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 8000,
+    const out = execFileSync('powershell.exe', registrationArgs, {
+      ...registrationOptions,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    for (const line of String(out).split(/\r?\n/)) {
-      const dir = line.trim();
-      if (!path.isAbsolute(dir)) continue;
-      const exe = path.join(dir, 'app', 'resources', 'codex.exe');
-      if (cliFile(exe)) return { path: exe, via: 'WindowsApps package (Get-AppxPackage)' };
-    }
+    return registeredInstall(out);
   } catch {
     /* PowerShell unavailable or no packaged Codex app */
   }
   return null;
+}
+
+function registeredCodexCliAsync(): Promise<CodexCli | null> {
+  return new Promise<string>((resolve) => {
+    execFile('powershell.exe', registrationArgs, registrationOptions, (err, stdout) => resolve(err ? '' : stdout));
+  }).then(registeredInstall, () => null);
 }
 
 /**
@@ -173,7 +185,7 @@ export function preferNewerCodexInstall(local: CodexCli | null, packaged: CodexC
  * `AIOMNE_CODEX_DISABLE=1` forces "no control CLI" (capability gating tests,
  * read-only agents).
  */
-export function resolveCodexCli(): CodexCli | null {
+function findCliCandidate(): CodexCli | null | { legacy: CodexCli | null } {
   if (process.env.AIOMNE_CODEX_DISABLE === '1') return null;
   const explicit = process.env.AIOMNE_CODEX_BIN?.trim();
   if (explicit) return cliFile(explicit) ? { path: explicit, via: 'AIOMNE_CODEX_BIN' } : null;
@@ -200,36 +212,88 @@ export function resolveCodexCli(): CodexCli | null {
     }
   }
   if (process.platform !== 'win32') return null;
-  return registeredCodexCli() ?? preferNewerCodexInstall(findCodexInLocalAppData(), findCodexInWindowsApps()) ?? legacy;
+  return { legacy };
+}
+
+function fallbackInstall(legacy: CodexCli | null): CodexCli | null {
+  return preferNewerCodexInstall(findCodexInLocalAppData(), findCodexInWindowsApps()) ?? legacy;
+}
+
+/** Synchronous entry point for standalone tools only. */
+export function resolveCodexCli(): CodexCli | null {
+  const hit = findCliCandidate();
+  if (!hit || !('legacy' in hit)) return hit;
+  return registeredCodexCli() ?? fallbackInstall(hit.legacy);
 }
 
 /** Cached resolver (the LocalAppData/WindowsApps probes can cost a few hundred ms). */
 export class CodexCliResolver {
   private cached: { at: number; cli: CodexCli | null; explicit: string | undefined } | null = null;
+  private pending?: Promise<CodexCli | null>;
 
   constructor(private readonly ttlMs = 60_000) {}
 
   invalidate(): void {
     this.cached = null;
+    this.pending = undefined;
   }
 
-  resolve(force = false): CodexCli | null {
+  private lookup(): CodexCli | null | undefined {
     if (process.env.AIOMNE_CODEX_DISABLE === '1') {
       this.invalidate();
       return null;
     }
-    const explicit = process.env.AIOMNE_CODEX_BIN?.trim();
+    const explicit = process.env.AIOMNE_CODEX_BIN?.trim() || undefined;
     const cached = this.cached;
-    if (!force && cached && cached.explicit === explicit) {
+    if (cached && cached.explicit === explicit) {
       const age = Date.now() - cached.at;
       if (cached.cli) {
         const file = cliFile(cached.cli.path);
         if (file === undefined || (file && age < this.ttlMs)) return cached.cli;
+        if (!file) this.cached = null;
       } else if (age < Math.min(this.ttlMs, 5_000)) return null;
     }
+    return undefined;
+  }
+
+  resolve(force = false): CodexCli | null {
+    const hit = force ? undefined : this.lookup();
+    if (hit !== undefined) return hit;
+    this.invalidate();
     const cli = resolveCodexCli();
-    this.cached = { at: Date.now(), cli, explicit };
+    this.cached = { at: Date.now(), cli, explicit: process.env.AIOMNE_CODEX_BIN?.trim() || undefined };
     return cli;
+  }
+
+  /** Capability reads can use a still-installed build during a background refresh. */
+  current(): CodexCli | null {
+    const hit = this.lookup();
+    if (hit !== undefined) return hit;
+    if (process.platform !== 'win32' || process.env.AIOMNE_CODEX_BIN?.trim()) return this.resolve(true);
+    if (this.cached?.explicit) this.invalidate();
+    if (!this.pending) {
+      const candidate = findCliCandidate();
+      if (!candidate || !('legacy' in candidate)) {
+        this.cached = { at: Date.now(), cli: candidate, explicit: undefined };
+        return candidate;
+      }
+      const probe = registeredCodexCliAsync().then((found) => {
+        // A replacement probe or an explicit override supersedes this lookup.
+        if (this.pending !== probe) return this.cached?.cli ?? null;
+        this.pending = undefined;
+        if (process.env.AIOMNE_CODEX_DISABLE === '1' || process.env.AIOMNE_CODEX_BIN?.trim()) return this.current();
+        const cli = found ?? fallbackInstall(candidate.legacy);
+        this.cached = { at: Date.now(), cli, explicit: undefined };
+        return cli;
+      });
+      this.pending = probe;
+    }
+    return this.cached?.cli ?? null;
+  }
+
+  resolveAsync(): Promise<CodexCli | null> {
+    const cli = this.current();
+    return this.pending ?? Promise.resolve(cli);
   }
 }
 

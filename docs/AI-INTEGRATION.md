@@ -277,7 +277,7 @@ Stats derived from events: turns, steps, tool calls, input/output/cached tokens.
 | claude | ✅ | ✅ tail | ✖ (no CLI installed) | ✖ (no CLI installed) | ✖ | ✖ | ✖ | ✖ |
 
 Anything the provider cannot do is reported honestly in `ai.providers`
-(`capabilities {read, watch, create, manage, fork, attach, modelSwitch, send, queue, steer, steerMode?, interrupt, approve}`) and
+(`capabilities {read, watch, create, manage, fork, attach, modelSwitch, sessionModelSwitch?, createModelSwitch?, queueModelSwitch?, send, queue, steer, steerMode?, interrupt, approve}`) and
 the UI disables that control instead of pretending.
 
 ### Codex desktop updates on Windows
@@ -621,15 +621,49 @@ Ops (all read ops are mode-agnostic; control ops are gated as write ops):
 | `ai.export` | `{provider, id, format?, limit?}` | markdown / JSONL transcript export |
 | `ai.usage` | `{provider?}` | token totals per provider |
 | `ai.send` | `{provider, id, text, model?, effort?, attachments?, permissionMode?, approvalPolicy?}` | write op |
-| `ai.queue` | `{provider, id, text, attachments?}` | write op, image support advertised by `queueAttachments` |
+| `ai.models` | `{provider, id?}` | read the selected machine’s visible models and reasoning levels. Include the session ID only for an existing DSH conversation |
+| `ai.setModel` | `{provider, id, model, effort?}` | encrypted write. Codex confirms the next turn (`nextTurn`), DSH confirms the next model call (`nextStep`) |
+| `ai.queue` | `{provider, id, text, attachments?, model?, effort?}` | check `queueAttachments` for images and `queueModelSwitch` for explicit model choices |
 | `ai.cancelQueued` | `{provider, id, pendingId}` | Withdraw an agent-held writer wait |
 | `ai.steer` | `{provider, id, text, expectedTurnId?, queueId?}` | write op, Codex turn/steer or DSH interrupt + resume |
-| `ai.answer` | `{provider, id, requestId, mode, answers: [{questionId, answer}]}` | write op, answers a pending Codex question |
+| `ai.answer` | `{provider, id, requestId, mode, answers: [{questionId, answer}], skip?}` | respond to a pending Codex question or explicitly skip its remaining group |
 | `ai.approve` | `{provider, id, requestId, decision, scope?}` | write op, answers a provider approval |
 | `ai.setCodexApproval` | `{provider: "codex", id, mode}` | encrypted write op, sets manual, auto, never or full for subsequent turns |
 | `ai.codexApprovalAlerts` | `{}` | encrypted read op, returns pending thread IDs, short titles, counts and request keys |
 | `ai.connectCodexDesktop` | `{}` | encrypted write op, start Codex with desktop approval support when closed |
 | `ai.interrupt` | `{provider, id}` | write op, kills the AIOmne-driven run |
+
+### Choosing a model
+
+The conversation header lets writers change the model without sending a message.
+Only show the reasoning levels reported by the client. Check
+`createModelSwitch` for new sessions and `sessionModelSwitch` for existing
+ones. Check `modelSwitch` separately for a per-message override, and
+`queueModelSwitch` for preserving a selection in the queue. Steering an
+active Codex turn keeps its current model.
+
+DSH uses the session-specific `controls.sessionModelSwitch` flag and treats
+each catalog ID as an opaque provider/model pair. Use `controls.modelId`
+to match that ID, and the catalog label for display. The desktop bridge
+must advertise `modelApi: 1` and also `workspaceApi: 1` for creation.
+An already connected ACP session can offer its own catalog. Reading a
+catalog never starts or resumes a conversation. Some ACP clients only
+report reasoning levels for the active model, so reopen the picker after
+switching to see its levels. DSH changes stay in the selected session.
+Claude history is read-only.
+
+### Skipping a Codex question
+
+Show Skip only for a writer whose machine reports `ai.skipQuestion` and
+whose request has `canSkip: true`. Send `skip: true` with an empty
+`answers` array and the original request ID and mode. Check the returned
+ID and `skipped: true` before removing the question. Normal answers must
+still cover the outstanding questions.
+
+A direct request receives an empty answer map through the connection that
+owns it. A question observed only in a desktop log requires the original
+client. For asynchronous questions, AIOmne remembers dismissal locally and
+does not inject text, steer or queue a turn. Approvals are handled separately.
 
 ### Opening history
 
@@ -643,6 +677,14 @@ its actual offset and total. When an older agent returns the first page with
 `hasMore`, the UI requests the last offset explicitly. For tool-heavy turns the
 UI displays the answer first and fetches up to three earlier pages in the
 background to locate the prompt. All earlier history remains pageable.
+
+For a cold Codex conversation, a client can request `acceptPreview: true`
+with a filtered, non-raw tail from a machine advertising `ai.sessionPreview`.
+Large paginated JSONL transcripts can return a display-only `preview: true`
+from the most recent complete desktop messages. Immediately request the same
+tail without that option. Only the full reply supplies authoritative cursors,
+watch subscriptions, unread state, questions and controls. A warm session,
+older client or unsupported transcript uses ordinary paging.
 
 The phone conversation view opens with the most recent 80 events. After five
 seconds a reader can request a fresh 40-event tail. The loading screen shows

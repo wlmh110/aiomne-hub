@@ -190,8 +190,10 @@ export class AiRegistry {
     const offset = Math.max(0, Math.trunc(query.offset ?? 0));
     const kinds: readonly AiEventKind[] | undefined = query.kinds?.length ? query.kinds : undefined;
     // Keep metadata overlays off provider-owned objects, including cached details.
-    const detail = { ...await adapter.getSession(id, { offset, limit, kinds, withRaw: query.withRaw, tail: query.tail }) };
+    const detail = { ...await adapter.getSession(id, { offset, limit, kinds, withRaw: query.withRaw, tail: query.tail,
+      ...(query.acceptPreview && { acceptPreview: true }) }) };
     if (detail.summary) detail.summary = applySessionMeta(detail.summary);
+    if (detail.preview) return detail;
     // Approval requests block the provider turn; expose them on the session
     // detail so a UI can render/answer them (adapter-owned, live state).
     if (!detail.pendingApprovals || detail.pendingApprovals.length === 0) {
@@ -269,6 +271,7 @@ export class AiRegistry {
   async newSession(args: AiNewArgs): Promise<AiNewData> {
     const adapter = this.byId.get(args.provider);
     if (!adapter) throw new AgentError('UNSUPPORTED', `unknown AI provider: ${args.provider}`);
+    if (!adapter.capabilities.create) await adapter.ensureCapabilities?.();
     if (!adapter.capabilities.create || !adapter.create) {
       throw new AgentError(
         'UNSUPPORTED',
@@ -625,6 +628,7 @@ export class AiRegistry {
   async send(args: AiSendArgs): Promise<AiSendData> {
     const adapter = this.byId.get(args.provider);
     if (!adapter) throw new AgentError('UNSUPPORTED', `unknown AI provider: ${args.provider}`);
+    if (!adapter.capabilities.send) await adapter.ensureCapabilities?.();
     if (!adapter.capabilities.send || !adapter.send) {
       throw new AgentError('UNSUPPORTED', `provider ${args.provider} does not support ai.send (read-only in this phase)`);
     }
@@ -637,18 +641,24 @@ export class AiRegistry {
   async queue(args: AiQueueArgs): Promise<AiQueueData> {
     const adapter = this.byId.get(args.provider);
     if (!adapter) throw new AgentError('UNSUPPORTED', `unknown AI provider: ${args.provider}`);
+    if (!adapter.capabilities.queue) await adapter.ensureCapabilities?.();
     if (!adapter.capabilities.queue || !adapter.queue) {
       throw new AgentError(
         'UNSUPPORTED',
         `provider ${args.provider} does not support ai.queue: no queue channel is available (see ai.providers error field)`,
       );
     }
+    const customTurn = args.model || args.effort;
+    // A Codex helper retires when idle so the desktop can resume writing.
+    if (adapter.id === 'codex' && ((args.attachments?.length && !adapter.capabilities.queueAttachments) ||
+        (customTurn && !adapter.capabilities.queueModelSwitch))) {
+      await adapter.describe();
+    }
     if (args.attachments?.length && !adapter.capabilities.queueAttachments) {
-      // A Codex helper retires when idle so the desktop can resume writing.
-      if (adapter.id === 'codex') await adapter.describe();
-      if (!adapter.capabilities.queueAttachments) {
-        throw new AgentError('UNSUPPORTED', '当前客户端不支持图片排队，消息未提交');
-      }
+      throw new AgentError('UNSUPPORTED', '当前客户端不支持图片排队，消息未提交');
+    }
+    if (customTurn && !adapter.capabilities.queueModelSwitch) {
+      throw new AgentError('UNSUPPORTED', '当前客户端不支持为排队消息指定模型或推理强度，消息未提交');
     }
     return adapter.queue(args, (event) => this.emitSessionEvent(args.provider, args.id, event));
   }
@@ -664,6 +674,7 @@ export class AiRegistry {
   async interrupt(args: AiInterruptArgs): Promise<AiInterruptData> {
     const adapter = this.byId.get(args.provider);
     if (!adapter) throw new AgentError('UNSUPPORTED', `unknown AI provider: ${args.provider}`);
+    if (!adapter.capabilities.interrupt) await adapter.ensureCapabilities?.();
     if (!adapter.capabilities.interrupt || !adapter.interrupt) {
       throw new AgentError(
         'UNSUPPORTED',
@@ -687,6 +698,7 @@ export class AiRegistry {
     // The Codex helper retires after an idle period. Re-probe before using
     // its transient readiness as the capability gate.
     if (adapter.id === 'codex' && adapter.steer && !adapter.capabilities.steer) await adapter.describe();
+    if (!adapter.capabilities.steer) await adapter.ensureCapabilities?.();
     if (!adapter.capabilities.steer || !adapter.steer) {
       throw new AgentError(
         'UNSUPPORTED',
@@ -707,6 +719,7 @@ export class AiRegistry {
   async approve(args: AiApproveArgs): Promise<AiApproveData> {
     const adapter = this.byId.get(args.provider);
     if (!adapter) throw new AgentError('UNSUPPORTED', `unknown AI provider: ${args.provider}`);
+    if (!adapter.capabilities.approve) await adapter.ensureCapabilities?.();
     if (!adapter.capabilities.approve || !adapter.approve) {
       throw new AgentError(
         'UNSUPPORTED',

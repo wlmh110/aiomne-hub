@@ -29,6 +29,26 @@ after(async () => {
 
 const denied = { code: 'MODE_DENIED' };
 
+test('large conversation frames round trip using standard Base64 in Node and the browser fallback', async () => {
+  const key = await deriveE2eKey(random());
+  const content = { text: '会话 😊'.repeat(100_000) };
+  const native = await seal(key, content);
+  const original = globalThis.Buffer;
+  let portable;
+  try {
+    // Match browsers without either Buffer or Uint8Array.toBase64.
+    Object.defineProperty(globalThis, 'Buffer', { configurable: true, writable: true, value: undefined });
+    portable = await seal(key, content);
+    assert.deepEqual(await open(key, native), content);
+  } finally {
+    globalThis.Buffer = original;
+  }
+  for (const frame of [native, portable]) {
+    assert.equal(Buffer.from(frame.enc.ct, 'base64').toString('base64'), frame.enc.ct);
+    assert.deepEqual(await open(key, frame), content);
+  }
+});
+
 test('invitation wraps one device key, changing its mode preserves that key', async () => {
   const sent: any[] = [];
   const expiresAt = Date.now() + 10 * 60000;

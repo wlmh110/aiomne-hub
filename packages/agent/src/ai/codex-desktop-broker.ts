@@ -1,9 +1,11 @@
 // One broker per Codex desktop connection. A Web decision answers an original
 // server request. Settings and interrupts use distinct, narrowly scoped client RPCs.
 import { randomUUID } from 'node:crypto';
-import type { AiApproveArgs, AiApproveData, AiCodexApprovalMode, AiCodexApprovalSettings, AiPendingApproval } from '@aiomne/protocol';
+import type { AiAnswerArgs, AiAnswerData, AiApproveArgs, AiApproveData, AiCodexApprovalMode, AiCodexApprovalSettings, AiPendingApproval, AiPendingQuestion } from '@aiomne/protocol';
 import { AgentError } from '../errors.js';
 import { codexApprovalCapabilities, codexApprovalDetails, codexApprovalKind, codexApprovalResponse } from './codex-approvals.js';
+import { CODEX_EFFORTS, CODEX_MODEL_ID } from './codex-models.js';
+import { codexQuestions, directReply } from './codex-questions.js';
 import { codexSettingsMatch, codexSettingsOf, codexSettingsParams } from './codex-settings.js';
 import { asRecord, str } from './util.js';
 
@@ -23,11 +25,22 @@ interface Interrupt {
   finish: (error?: AgentError) => void;
 }
 
+export type DesktopModel = { model: string; effort?: string };
+
+// Validate again at the desktop boundary. Do not copy a caller's settings
+// object, even when the local transport has authenticated the request.
+export function desktopModelPatch(model: string, effort?: string): DesktopModel {
+  if (typeof model !== 'string' || !CODEX_MODEL_ID.test(model) || model.startsWith('-') ||
+      (effort !== undefined && (typeof effort !== 'string' || !CODEX_EFFORTS.includes(effort)))) {
+    throw new AgentError('BAD_REQUEST', '无效的 Codex 模型或推理强度。');
+  }
+  return { model, ...(effort !== undefined && { effort }) };
+}
+
 interface Update {
-  mode: AiCodexApprovalMode;
   rpc: string;
-  acknowledged: boolean;
-  observed?: AiCodexApprovalSettings;
+  acknowledge: () => void;
+  observe: (raw: Frame) => void;
   finish: (error?: AgentError) => void;
 }
 
@@ -41,6 +54,13 @@ interface Pending {
   params: Frame;
   writing: boolean;
 }
+
+export type DesktopQuestion = { id: string; itemId: string; request: AiPendingQuestion };
+type PendingQuestion = DesktopQuestion & {
+  wireId: WireId;
+  writing: boolean;
+  resolve?: (confirmed: boolean) => void;
+};
 
 function wireId(value: unknown): value is WireId {
   return typeof value === 'string' || (typeof value === 'number' && Number.isSafeInteger(value));
@@ -80,6 +100,7 @@ function approvalOf(id: WireId, method: string, raw: Frame): Pending | undefined
 
 export class DesktopApprovalBroker {
   private readonly pending = new Map<WireId, Pending>();
+  private readonly inputs = new Map<WireId, PendingQuestion>();
   // Some native approvals cannot be represented by Web buttons. Remember
   // their identity only, so a matching resolution can clear a status notice.
   private readonly nativeOnly = new Map<WireId, { id: string; turnId?: string }>();
@@ -114,7 +135,12 @@ export class DesktopApprovalBroker {
     return [...notices];
   }
 
-  private resolved(key: WireId, expectedThread?: string): void {
+  private resolved(key: WireId, expectedThread?: string, serverConfirmed = false): void {
+    const input = this.inputs.get(key);
+    if (input && (serverConfirmed ? expectedThread === input.id : !expectedThread || input.id === expectedThread)) {
+      this.inputs.delete(key);
+      input.resolve?.(serverConfirmed);
+    }
     const id = this.pending.get(key)?.approval.id ?? this.nativeOnly.get(key)?.id;
     if (!id || (expectedThread && id !== expectedThread)) return;
     this.pending.delete(key);
@@ -134,6 +160,7 @@ export class DesktopApprovalBroker {
   }
 
   private detach(id: string): void {
+    for (const [key, row] of this.inputs) if (row.id === id) this.resolved(key, id);
     this.loaded.delete(id);
     this.activeTurns.delete(id);
     const interrupt = this.interrupts.get(id);
@@ -158,34 +185,59 @@ export class DesktopApprovalBroker {
     } else this.waiting.delete(id);
   }
 
-  private verify(id: string) {
-    const update = this.updates.get(id);
-    if (!update?.acknowledged || !update.observed) return;
-    update.finish(codexSettingsMatch(update.mode, update.observed) ? undefined :
-      new AgentError('MODE_DENIED', 'Codex 返回了不同的有效审批设置。'));
+  async updateSettings(id: string, mode: AiCodexApprovalMode, current: AiCodexApprovalSettings): Promise<AiCodexApprovalSettings> {
+    if (!['manual', 'auto', 'never', 'full'].includes(mode)) throw new AgentError('BAD_REQUEST', '无效的审批模式。');
+    const params = codexSettingsParams(mode, { ...current, ...this.loaded.get(id) });
+    const settings = await this.requestSettings(id, params, raw => {
+      const observed = codexSettingsOf(raw);
+      return Object.keys(observed).length ? observed : undefined;
+    });
+    if (!codexSettingsMatch(mode, settings)) throw new AgentError('MODE_DENIED', 'Codex 返回了不同的有效审批设置。');
+    return settings;
   }
 
-  async updateSettings(id: string, mode: AiCodexApprovalMode, current: AiCodexApprovalSettings): Promise<AiCodexApprovalSettings> {
-    const existing = this.loaded.get(id);
+  get canUpdateModel(): boolean { return !!this.writeControl; }
+
+  async updateModel(id: string, model: string, effort?: string): Promise<DesktopModel> {
+    const params = desktopModelPatch(model, effort);
+    const observed = await this.requestSettings(id, params, raw => {
+      if (typeof raw.model !== 'string') return;
+      return { model: raw.model, effort: str(raw.effort) };
+    });
+    if (observed.model !== model || (effort !== undefined && observed.effort !== effort)) {
+      throw new AgentError('MODE_DENIED', 'Codex 返回了不同的模型或推理强度。');
+    }
+    return desktopModelPatch(observed.model, observed.effort);
+  }
+
+  // Both settings operations share a single exclusive slot per thread. An
+  // acknowledgment alone does not prove which settings Codex actually applied.
+  private async requestSettings<T>(id: string, params: Frame, read: (raw: Frame) => T | undefined): Promise<T> {
     const send = this.writeControl;
-    if (!existing || !send) throw new AgentError('NOT_FOUND', '该会话未在当前桌面连接加载。');
-    if (!['manual', 'auto', 'never', 'full'].includes(mode)) throw new AgentError('BAD_REQUEST', '无效的审批模式。');
+    if (!threadId(id) || !this.loaded.has(id) || !send) throw new AgentError('NOT_FOUND', '该会话未在当前桌面连接加载。');
     if (this.updates.has(id) || this.ownRequests.size >= 128 ||
         [...this.desktopRequests.values()].some(v => v.method === 'thread/settings/update' && v.thread === id)) {
       throw new AgentError('BUSY', '桌面端正在更新设置，请稍后刷新。');
     }
     // No arbitrary method, request ID or raw settings come from the client.
-    const params = codexSettingsParams(mode, { ...current, ...existing });
     const rpc = settingsPrefix + randomUUID();
-    return new Promise<AiCodexApprovalSettings>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
+      let acknowledged = false;
+      let observed: T | undefined;
       const update: Update = {
-        rpc, mode, acknowledged: false,
+        rpc,
+        acknowledge: () => { acknowledged = true; update.finish(); },
+        observe: raw => {
+          const value = read(raw);
+          if (value !== undefined) { observed = value; update.finish(); }
+        },
         finish: error => {
           if (this.updates.get(id) !== update) return;
+          if (!error && (!acknowledged || observed === undefined)) return;
           this.updates.delete(id);
           clearTimeout(timer);
           if (error) reject(error);
-          else resolve({ ...update.observed });
+          else resolve(observed!);
         },
       };
       const timer = setTimeout(() => update.finish(new AgentError('TIMEOUT', '未收到 Codex 设置确认，请刷新核实。')), this.timeoutMs);
@@ -250,10 +302,7 @@ export class DesktopApprovalBroker {
       const update = this.updates.get(thread);
       if (update?.rpc === key) {
         if ('error' in message || !asRecord(message.result)) update.finish(new AgentError('BUSY', 'Codex 未接受设置变更。'));
-        else {
-          update.acknowledged = true;
-          this.verify(thread);
-        }
+        else update.acknowledge();
       }
       return false;
     }
@@ -287,6 +336,18 @@ export class DesktopApprovalBroker {
       this.resolved(message.id);
       if (!params) return;
       try {
+        if (method === 'item/tool/requestUserInput') {
+          const { threadId: id, itemId, turnId } = params;
+          if (!threadId(id) || !threadId(itemId) || !threadId(turnId) ||
+              (params.conversationId != null && params.conversationId !== id)) return;
+          const questions = codexQuestions(params.questions);
+          if (!questions.length) return;
+          this.attach(id);
+          this.inputs.set(message.id, { id, itemId, wireId: message.id, writing: false, request: {
+            requestId: 'desktop-input:' + randomUUID(), mode: 'direct', canSkip: true, turnId, time: Date.now(), questions,
+          } });
+          return;
+        }
         const row = approvalOf(message.id, method, params);
         if (row) {
           this.attach(row.approval.id);
@@ -304,7 +365,7 @@ export class DesktopApprovalBroker {
     if (!params) return;
     const thread = str(params.threadId) ?? str(asRecord(params.thread)?.id);
     if (method === 'serverRequest/resolved' && wireId(params.requestId)) {
-      this.resolved(params.requestId, thread);
+      this.resolved(params.requestId, thread, true);
       return;
     }
     if (!threadId(thread)) return;
@@ -320,13 +381,9 @@ export class DesktopApprovalBroker {
     if (method === 'thread/settings/updated') {
       const raw = asRecord(params.threadSettings);
       if (!raw || this.released.has(thread)) return;
-      const settings = codexSettingsOf(raw);
-      this.loaded.set(thread, settings);
-      const update = this.updates.get(thread);
-      if (update) {
-        update.observed = settings;
-        this.verify(thread);
-      }
+      // Model-only notifications do not erase existing approval settings.
+      this.loaded.set(thread, { ...this.loaded.get(thread), ...codexSettingsOf(raw) });
+      this.updates.get(thread)?.observe(raw);
       return;
     }
     if (method === 'turn/started') {
@@ -358,6 +415,9 @@ export class DesktopApprovalBroker {
     }
     for (const [key, row] of this.nativeOnly) {
       if (row.id === thread && (!turnId || !row.turnId || row.turnId === turnId)) this.nativeOnly.delete(key);
+    }
+    for (const [key, row] of this.inputs) {
+      if (row.id === thread && (!turnId || row.request.turnId === turnId)) this.resolved(key, thread);
     }
     for (const [id, { approval }] of this.pending) {
       if (approval.id !== thread || (turnId && approval.turnId && turnId !== approval.turnId)) continue;
@@ -409,6 +469,40 @@ export class DesktopApprovalBroker {
     return [...this.pending.values()].filter(row => !row.writing).map(row => ({ ...row.approval }));
   }
 
+  questions(): DesktopQuestion[] {
+    return [...this.inputs.values()].map(({ id, itemId, request, writing }) => ({
+      id, itemId, request: writing ? { ...structuredClone(request), mode: 'desktop', canSkip: false } : structuredClone(request),
+    }));
+  }
+
+  async answer(args: AiAnswerArgs): Promise<AiAnswerData> {
+    const row = [...this.inputs.values()].find(p => p.request.requestId === args.requestId);
+    if (!row || row.writing || row.id !== args.id) {
+      throw new AgentError('NOT_FOUND', '问题已处理、已过期或不属于本会话，请刷新确认。');
+    }
+    const result = directReply(row.request, args);
+    // Install the waiter before the pipe write: the server can answer before
+    // the write callback. Closing a thread or reusing the wire ID isn't a receipt.
+    const confirmed = new Promise<boolean>(resolve => { row.resolve = resolve; });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const receipt = await Promise.race([
+        Promise.all([this.writeOnce(row, result), confirmed]).then(([, ok]) => ok),
+        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), this.timeoutMs); }),
+      ]);
+      if (receipt !== true) {
+        // Do not replay an uncertain write. Leave the desktop in control.
+        if (this.inputs.get(row.wireId) === row) this.receipts.delete(row.wireId);
+        throw new AgentError(receipt === false ? 'NOT_FOUND' : 'TIMEOUT', '未确认 Codex 已收到回复，请到桌面端核实。');
+      }
+    } finally {
+      clearTimeout(timer);
+      delete row.resolve;
+    }
+    return args.skip ? { requestId: args.requestId, answered: false, skipped: true }
+      : { requestId: args.requestId, answered: true };
+  }
+
   async decide(args: AiApproveArgs): Promise<AiApproveData> {
     const { provider, id, requestId, decision, scope = 'once' } = args;
     const row = [...this.pending.values()].find(p => p.approval.requestId === requestId);
@@ -419,6 +513,11 @@ export class DesktopApprovalBroker {
       throw new AgentError('BAD_REQUEST', '无效的审批操作。');
     }
     const result = codexApprovalResponse(row.approval.kind, row.params, decision, scope);
+    await this.writeOnce(row, result);
+    return { provider, id, requestId, decision, scope, answered: true, via: 'Codex desktop approval' };
+  }
+
+  private async writeOnce(row: Pending | PendingQuestion, result: Frame): Promise<void> {
     const key = row.wireId;
     // Claim synchronously before the writer can yield. A newer ID owner or
     // server withdrawal must win over a late callback from this write.
@@ -430,16 +529,17 @@ export class DesktopApprovalBroker {
     } catch {
       if (this.receipts.get(key) === receipt) this.receipts.delete(key);
       row.writing = false;
-      throw new AgentError('INTERNAL', '无法确认 Codex 已收到审批回复，请刷新后核对。');
+      throw new AgentError('INTERNAL', '无法确认 Codex 已收到回复，请刷新后核对。');
     }
     if (this.pending.get(key) === row) this.resolved(key);
     receipt.expires = Date.now() + 60_000;
     if (this.receipts.size > 256) this.receipts.delete(this.receipts.keys().next().value!);
-    return { provider, id, requestId, decision, scope, answered: true, via: 'Codex desktop approval' };
   }
 
   clear(keepResponseIds = false): void {
     this.pending.clear();
+    for (const row of this.inputs.values()) row.resolve?.(false);
+    this.inputs.clear();
     this.nativeOnly.clear();
     this.receipts.clear();
     for (const update of this.updates.values()) update.finish(new AgentError('BUSY', '桌面连接已断开。'));

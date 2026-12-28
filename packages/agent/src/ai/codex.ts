@@ -57,14 +57,15 @@
 // the handshake + a cheap protocol method succeeds, so unknown/older codex
 // binaries degrade to the CLI path instead of lying about capabilities.
 import type { ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyQuestionReply, asyncReplyText, checkedReplies, codexQuestions, visibleUserText } from './codex-questions.js';
+import { applyQuestionReply, asyncReplyText, codexQuestions, directReply, visibleUserText } from './codex-questions.js';
 import { codexApprovalCapabilities, codexApprovalDetails, codexApprovalKind, codexApprovalResponse } from './codex-approvals.js';
 import { SummaryCache } from './summary-cache.js';
 import { CodexUsageReader, codexUsage } from './codex-usage.js';
+import { CODEX_EFFORTS, CODEX_MODEL_ID, codexModels } from './codex-models.js';
 import { renameCodexProject } from './codex-projects.js';
 import { desktopApprovals } from './codex-desktop-link.js';
 import { CodexSettingsReader, codexSettingsOf, codexSettingsParams, codexSettingsMatch } from './codex-settings.js';
@@ -79,6 +80,8 @@ import type {
   AiCodexApprovalAlert,
   AiSetCodexApprovalArgs,
   AiSetCodexApprovalData,
+  AiSetModelArgs,
+  AiSetModelData,
   AiApproveArgs,
   AiApproveData,
   AiApproveScope,
@@ -92,6 +95,7 @@ import type {
   AiCancelQueuedData,
   AiInterruptData,
   AiLastTurnStatus,
+  AiModelOption,
   AiNewArgs,
   AiNewData,
   AiPendingApproval,
@@ -230,6 +234,7 @@ interface CodexState {
   titleFromIndex?: string;
   firstUserText?: string;
   model?: string;
+  effort?: string;
   settings: AiCodexApprovalSettings;
   settingsOwner?: string;
   agentPreset?: string;
@@ -307,6 +312,12 @@ interface PendingWrite {
   emit: AiLiveEmit;
 }
 
+interface QueuedTurn extends Pick<AiQueueArgs, 'text' | 'attachments' | 'model' | 'effort'> {
+  id: string;
+  time: number;
+  emit: AiLiveEmit;
+}
+
 interface NativeMessage {
   id: string;
   images?: number;
@@ -325,13 +336,16 @@ export class CodexAdapter implements AiProviderAdapter {
   readonly kind = 'local-file' as const;
 
   private readonly cliResolver = new CodexCliResolver();
+  private readonly invalidatedRuntimes = new WeakSet<CodexAppServer>();
   private readonly usageReader = new CodexUsageReader();
   private readonly turnTail = new CodexTurnTail();
+  /** A sidebar scan and a simultaneous open can share a single per-file refresh. */
+  private readonly refreshedTurns = new WeakMap<CodexFileRef, Promise<void>>();
   private readonly settingsReader = new CodexSettingsReader();
   private readonly reviewers = new Map<string, { file: string; reviewer: string }>();
   private warmingReviewers?: Promise<void[]>;
   private readonly liveSettings = new Map<string, AiCodexApprovalSettings>();
-  private readonly awaitingSettings = new Map<string, (settings?: AiCodexApprovalSettings) => void>();
+  private readonly awaitingSettings = new Map<string, (raw?: unknown) => void>();
   private readonly waitingApproval = new Set<string>();
   private states = new Map<string, CodexState>();
   private fileIds = new Map<string, { id: string; mtimeMs: number; updatedAt: number }>();
@@ -346,6 +360,7 @@ export class CodexAdapter implements AiProviderAdapter {
   /** Probe outcome for the app-server handshake (capabilities gate on it). */
   private appServerState: 'unknown' | 'probing' | 'ready' | 'unsupported' = 'unknown';
   private appServerProbe: Promise<CodexAppServer | null> | null = null;
+  private modelRead?: Promise<AiModelOption[]>;
   private appServerError: string | undefined;
   /** `thread/resume` cache for the current app-server connection generation. */
   private appServerResumed = new Set<string>();
@@ -368,7 +383,7 @@ export class CodexAdapter implements AiProviderAdapter {
   /** Terminal notifications seen while each thread's turn/start request is pending. */
   private endedDuringStart = new Map<string, Set<string>>();
   /** FIFO for turns already running in this agent. */
-  private queuedTurns = new Map<string, { id: string; text: string; attachments?: AiAttachment[]; time: number; emit: AiLiveEmit }[]>();
+  private queuedTurns = new Map<string, QueuedTurn[]>();
   private steering = new Set<string>();
   /** Native submissions belong to Codex. Track them for display, never replay them. */
   private nativeQueues = new Map<string, NativeMessage[]>();
@@ -400,7 +415,11 @@ export class CodexAdapter implements AiProviderAdapter {
 
   /** Resolved Codex CLI (cached) or null when no control channel exists. */
   cli(): CodexCli | null {
-    return this.cliResolver.resolve();
+    return this.cliResolver.current();
+  }
+
+  async ensureCapabilities(): Promise<void> {
+    if (!this.appServerReady() && !this.cli()) await this.cliResolver.resolveAsync();
   }
 
   /** True when the app-server handshake succeeded and the child is alive. */
@@ -427,7 +446,10 @@ export class CodexAdapter implements AiProviderAdapter {
       fork: appServer,
       attach: appServer,
       queueAttachments: appServer,
+      queueModelSwitch: appServer,
       modelSwitch: appServer,
+      sessionModelSwitch: appServer,
+      createModelSwitch: appServer,
       send: appServer || hasCli,
       queue: appServer || hasCli,
       steer: appServer,
@@ -460,7 +482,26 @@ export class CodexAdapter implements AiProviderAdapter {
     return names;
   }
 
-  private async discover(force = false): Promise<CodexFileRef[]> {
+  private refreshTurn(ref: CodexFileRef): Promise<void> {
+    if (ref.catalog?.projectedBytes === undefined) return Promise.resolve();
+    let refresh = this.refreshedTurns.get(ref);
+    if (!refresh) {
+      refresh = this.turnTail.refresh(ref.file, ref.catalog);
+      this.refreshedTurns.set(ref, refresh);
+    }
+    return refresh;
+  }
+
+  private async discover(force = false, filesOnly = false): Promise<CodexFileRef[]> {
+    const refs = await this.discoverFiles(force);
+    // Conversation reads verify just their own leaf. A cold sidebar refresh
+    // may still be checking hundreds of other archives at this point.
+    if (!filesOnly) await mapLimit(refs.filter(ref => ref.catalog?.projectedBytes !== undefined), 3,
+      ref => this.refreshTurn(ref));
+    return refs;
+  }
+
+  private async discoverFiles(force: boolean): Promise<CodexFileRef[]> {
     if (!force && this.discoverCache && Date.now() - this.discoverCache.at < 1500) return this.discoverCache.files;
     if (this.discovering) return this.discovering;
     this.discovering = this.scanRollouts().finally(() => { this.discovering = null; });
@@ -525,9 +566,6 @@ export class CodexAdapter implements AiProviderAdapter {
       refs.push({ file, id: cached.id, updatedAt: st.mtimeMs, catalog: catalog.get(cached.id) });
     }
     this.physicalRollouts = physical;
-    await mapLimit(refs.filter(ref => ref.catalog?.projectedBytes !== undefined), 3, async ref => {
-      await this.turnTail.refresh(ref.file, ref.catalog!);
-    });
     refs.sort((a, b) => b.updatedAt - a.updatedAt);
     this.discoverCache = { at: Date.now(), files: refs };
     return refs;
@@ -1134,6 +1172,9 @@ export class CodexAdapter implements AiProviderAdapter {
         ev.kind = 'permission.preset';
         const model = str(settings.model);
         if (model) state.model = model;
+        if (model || 'reasoning_effort' in settings || 'effort' in settings) {
+          state.effort = str(settings.reasoning_effort ?? settings.effort);
+        }
         ev.control = compactControl({
           model,
           modelProviderId: str(settings.model_provider_id),
@@ -1246,6 +1287,7 @@ export class CodexAdapter implements AiProviderAdapter {
     ev.turn = this.turnFor(state, str(payload.turn_id));
     const model = str(payload.model);
     if (model) state.model = model;
+    state.effort = str(payload.effort ?? payload.reasoning_effort);
     ev.control = compactControl({
       turnId: str(payload.turn_id),
       model,
@@ -1455,9 +1497,12 @@ export class CodexAdapter implements AiProviderAdapter {
     }
     // A server request can arrive before the first history flush, including
     // for a new child thread. Keep a real request addressable during that gap.
-    for (const id of this.approvalIds()) {
+    const liveRequests = this.approvalIds();
+    for (const { id } of this.inputs.values()) liveRequests.add(id);
+    for (const { id } of desktopApprovals.questions()) liveRequests.add(id);
+    for (const id of liveRequests) {
       if (parents.has(id)) continue;
-      const row = this.approvalOnlySummary(id);
+      const row = this.requestOnlySummary(id);
       if (row) summaries.push(row);
     }
     // Second-resolution end times can tie. Don't inherit the native recency order.
@@ -1544,10 +1589,14 @@ export class CodexAdapter implements AiProviderAdapter {
   private queueItems(id: string): AiQueuedItem[] {
     const items = queueGroupItems('native', this.visibleNativeQueue(id));
     const held = this.pendingWrites.get(id);
-    if (held) items.push(...queueGroupItems('waiting', [{ id: held.pendingId, text: held.args.text, ...imageCount(held.args.attachments?.length), time: held.at, target: 'next-turn', status: 'queued' }]));
+    if (held) items.push(...queueGroupItems('waiting', [{
+      id: held.pendingId, text: held.args.text, model: held.args.model, effort: held.args.effort,
+      ...imageCount(held.args.attachments?.length), time: held.at, target: 'next-turn', status: 'queued',
+    }]));
     const local: AiQueuedItem[] = [];
-    for (const { id: key, text, time, attachments } of this.queuedTurns.get(id) ?? []) {
-      local.push({ id: key, canSteer: this.activeTurns.has(id), text, time, ...imageCount(attachments?.length), target: 'next-turn', status: 'queued' });
+    for (const { id: key, text, time, attachments, model, effort } of this.queuedTurns.get(id) ?? []) {
+      local.push({ id: key, canSteer: this.activeTurns.has(id) && !model && !effort, text, time, model, effort,
+        ...imageCount(attachments?.length), target: 'next-turn', status: 'queued' });
     }
     items.push(...queueGroupItems('local', local));
     return items.map(item => {
@@ -1563,12 +1612,13 @@ export class CodexAdapter implements AiProviderAdapter {
     return (this.summaryCacheRef ??= new SummaryCache(path.join(os.homedir(), '.aiomne', 'ai-summaries-codex-v3.json')));
   }
 
-  private approvalOnlySummary(id: string): AiSessionSummary | undefined {
+  private requestOnlySummary(id: string): AiSessionSummary | undefined {
     const [first] = this.pendingApprovals(id);
-    if (!first && !this.isWaitingApproval(id)) return;
-    const time = first?.time ?? Date.now();
+    const [input] = this.pendingQuestions(id);
+    if (!first && !input && !this.isWaitingApproval(id)) return;
+    const time = first?.time ?? input?.time ?? Date.now();
     return {
-      id, provider: PROVIDER, title: 'Codex · 等待审批', cwd: first?.cwd ?? '',
+      id, provider: PROVIDER, title: !first && input ? 'Codex · 等待回答' : 'Codex · 等待审批', cwd: first?.cwd ?? '',
       createdAt: time, updatedAt: time, status: 'active', lastTurnStatus: 'inProgress',
       turns: 0, events: 0, queued: 0, subagents: 0, control: {},
     };
@@ -1577,22 +1627,40 @@ export class CodexAdapter implements AiProviderAdapter {
   async getSession(id: string, query: AiSessionQuery = {}): Promise<AiSessionDetail> {
     // Parse only the requested transcript: a detail read must not pay for every
     // other session in the workspace (that made the first click take seconds).
-    const [refs] = await Promise.all([this.discover(), desktopApprovals.refresh()]);
+    const refs = await this.discover(false, true);
     const ref = refs.find((candidate) => candidate.id === id);
     if (!ref) {
-      const partial = this.approvalOnlySummary(id);
+      await desktopApprovals.refresh();
+      const partial = this.requestOnlySummary(id);
       if (!partial) throw new AgentError('NOT_FOUND', `codex session not found: ${id}`);
       return {
         summary: this.withQueue(partial), events: [], total: 0, offset: 0, limit: query.limit ?? 500, hasMore: false,
         stats: { turns: 0, steps: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
         subagents: [], queue: this.queueItems(id), controls: {}, providers: [PROVIDER],
         pendingApprovals: this.pendingApprovals(id),
+        pendingQuestions: this.pendingQuestions(id),
       };
     }
     const state = await this.stateFor(ref);
+    if (query.acceptPreview && query.tail && query.withRaw === false && ref.catalog &&
+        (!state.events.length || state.parsing) && (query.limit ?? 500) > 1 &&
+        query.kinds?.includes('message.user') && query.kinds.includes('message.assistant')) {
+      const events = await latestCodexMessages(ref.file, id);
+      if (events.length && (!state.events.length || state.parsing)) {
+        // The regular page shares this parser. Never put preview records in
+        // its event array, read cursor, pending questions or approval state.
+        void this.ensureParsed(state).catch(() => { if (this.states.get(id) === state) this.states.delete(id); });
+        return {
+          preview: true, summary: this.catalogSummary(ref.catalog), events,
+          offset: 0, total: events.length, limit: events.length, hasMore: false,
+          stats: { turns: 0, steps: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
+          subagents: [], queue: [], controls: {}, providers: [PROVIDER],
+        };
+      }
+    }
     const [, names] = await Promise.all([
       this.ensureParsed(state), this.threadNames(),
-      this.observeNativeQueue(id),
+      this.observeNativeQueue(id), this.refreshTurn(ref), desktopApprovals.refresh(),
     ]);
     state.titleFromIndex = names.get(state.id);
     const parsed = this.summaryOf(state);
@@ -1729,6 +1797,7 @@ export class CodexAdapter implements AiProviderAdapter {
       ...state.settings,
       delegationDepth: spawn ? spawn.depth : 0,
       model: state.model,
+      reasoningEffort: state.effort,
       cwd: state.cwd,
       title: state.titleFromIndex ?? state.firstUserText,
       source: str(state.meta.source),
@@ -1784,11 +1853,26 @@ export class CodexAdapter implements AiProviderAdapter {
     return cwd;
   }
 
+  /** Share simultaneous picker opens, but refresh on the next request after a login change. */
+  listModels(): Promise<AiModelOption[]> {
+    return this.modelRead ??= this.readModels().finally(() => { this.modelRead = undefined; });
+  }
+
+  private async readModels(): Promise<AiModelOption[]> {
+    const server = await this.ensureAppServer();
+    if (!server) throw new AgentError('UNSUPPORTED', '当前设备没有可用的 Codex 模型选择接口。');
+    try {
+      return await codexModels(server);
+    } catch (error) {
+      throw this.mapAppServerError(error, 'ai.models');
+    }
+  }
+
   /** `ai.new` model: providers take a plain model name, never argv flags. */
   private validateModel(value: string | undefined, op: string): string | undefined {
     if (value === undefined || !value.trim()) return undefined;
     const model = String(value).trim();
-    if (!/^[A-Za-z0-9._:@/-]{1,128}$/.test(model)) throw new AgentError('BAD_REQUEST', `${op}: invalid model name`);
+    if (!CODEX_MODEL_ID.test(model)) throw new AgentError('BAD_REQUEST', `${op}: invalid model name`);
     return model;
   }
 
@@ -1796,8 +1880,8 @@ export class CodexAdapter implements AiProviderAdapter {
   private validateEffort(value: string | undefined, op: string): string | undefined {
     if (value === undefined || !value.trim()) return undefined;
     const effort = String(value).trim().toLowerCase();
-    if (!/^(none|minimal|low|medium|high|xhigh|max)$/.test(effort)) {
-      throw new AgentError('BAD_REQUEST', `${op}: invalid effort (none|minimal|low|medium|high|xhigh|max)`);
+    if (!CODEX_EFFORTS.includes(effort)) {
+      throw new AgentError('BAD_REQUEST', `${op}: invalid effort (${CODEX_EFFORTS.join('|')})`);
     }
     return effort;
   }
@@ -1882,6 +1966,8 @@ export class CodexAdapter implements AiProviderAdapter {
       if (this.disposed) return null;
       let appServer: CodexAppServer | null = null;
       try {
+        await this.ensureCapabilities();
+        if (this.disposed) return null;
         if (process.env.AIOMNE_CODEX_APP_SERVER_DISABLE === '1') {
           throw new Error('disabled by AIOMNE_CODEX_APP_SERVER_DISABLE');
         }
@@ -1965,7 +2051,12 @@ export class CodexAdapter implements AiProviderAdapter {
   }
 
   private canReplaceRuntime(server: CodexAppServer): boolean {
-    if (server.runtimeChanged) this.cliResolver.invalidate();
+    // Invalidate once per retired runtime. Repeated checks during the async
+    // lookup must not discard the in-flight probe or its result.
+    if (server.runtimeChanged && !this.invalidatedRuntimes.has(server)) {
+      this.invalidatedRuntimes.add(server);
+      this.cliResolver.invalidate();
+    }
     const next = this.cli();
     if (!next) return false;
     // Don't turn a partially removed installation into a fresh "healthy"
@@ -2229,7 +2320,9 @@ export class CodexAdapter implements AiProviderAdapter {
       text: next.text,
       control: { source: 'codex queue', live: true, queueId: next.id, ...imageCount(next.attachments?.length) },
     });
-    void this.send({ provider: PROVIDER, id, text: next.text, attachments: next.attachments }, next.emit).catch((error: unknown) => {
+    void this.send({
+      provider: PROVIDER, id, text: next.text, attachments: next.attachments, model: next.model, effort: next.effort,
+    }, next.emit).catch((error: unknown) => {
       next.emit({
         seq: nextLiveSeq(),
         time: Date.now(),
@@ -2462,10 +2555,15 @@ export class CodexAdapter implements AiProviderAdapter {
           // submission, preserving its approvals, conversation and context.
           return this.queueForWriter(appServer, args, emit, overrides);
         }
-        this.logControl('warn', `app-server send failed before the turn started (${error.message}); using the CLI fallback`);
+        if (!options.model && !options.effort) {
+          this.logControl('warn', `app-server send failed before the turn started (${error.message}); using the CLI fallback`);
+        }
       }
     } else {
       appServerFailure = this.appServerError ?? 'app-server unavailable';
+    }
+    if (options.model || options.effort) {
+      throw new AgentError('UNSUPPORTED', '当前 Codex 连接无法按指定的模型或推理强度继续会话，消息未发送。请重新连接后重试。');
     }
     if (!text && args.attachments?.length) {
       throw new AgentError('UNSUPPORTED', '仅图片消息需要 Codex 应用服务，请重新连接或添加文字后重试');
@@ -2590,6 +2688,9 @@ export class CodexAdapter implements AiProviderAdapter {
         if (!(error instanceof CodexAppServerError) || error.timeout) throw this.mapAppServerError(error, 'ai.new');
         this.logControl('warn', `app-server thread/start failed (${error.message}); using the CLI fallback`);
       }
+    }
+    if (effort) {
+      throw new AgentError('UNSUPPORTED', '当前 Codex 连接无法指定推理强度，未创建会话。请重新连接后重试。');
     }
     if (args.attachments?.length || approvalPolicy || sandbox) {
       throw new AgentError(
@@ -2984,6 +3085,9 @@ export class CodexAdapter implements AiProviderAdapter {
       if (args.queueId !== undefined && (!item || visibleUserText(item.text) !== text)) {
         throw new AgentError('NOT_FOUND', '这条消息已不在本机待发队列中，未重复提交');
       }
+      if (item?.model || item?.effort) {
+        throw new AgentError('UNSUPPORTED', '引导无法更改当前回合的模型或推理强度，这条消息已保留在队列中。');
+      }
       // Block drain until the result arrives. A rejection leaves the original
       // entry in place. On an ambiguous outcome never automatically send twice.
       const takeItem = () => {
@@ -3023,10 +3127,20 @@ export class CodexAdapter implements AiProviderAdapter {
     }
   }
 
-  /** Rollout questions can be observed by any local client. Only an RPC on
-   * this connection is actionable as a direct tool response. */
+  /** Async questions are optional notifications, not outstanding server RPCs.
+   * A zero-byte local receipt survives reconnects without storing any content. */
+  private skipReceipt(id: string, request: AiPendingQuestion): string {
+    const key = createHash('sha256').update(JSON.stringify([
+      os.hostname(), path.resolve(CODEX_HOME), id, request.turnId, request.requestId,
+    ])).digest('hex');
+    return path.join(HOME, '.aiomne', 'codex-skipped-questions', key);
+  }
+
+  /** Rollout-only questions are observable. A live request on the helper or
+   * linked desktop connection is required for a direct tool response. */
   private pendingQuestions(id: string, state = this.states.get(id)): AiPendingQuestion[] {
-    const result: AiPendingQuestion[] = [];
+    const linked = desktopApprovals.questions(id);
+    const result = linked.map(row => row.request);
     const owned = this.activeTurns.get(id);
     for (const pending of this.inputs.values()) {
       if (pending.id === id) result.push(pending.request);
@@ -3041,9 +3155,11 @@ export class CodexAdapter implements AiProviderAdapter {
       if (this.resolvedInputs.has(id + ':' + request.requestId)) continue;
       if (owned && request.turnId && owned !== request.turnId) continue;
       if (request.mode === 'desktop') {
+        if (linked.some(row => request.requestId === 'desktop:' + row.itemId)) continue;
         if (state.openTurn && !owned && !this.appServerResumed.has(id)) result.push(request);
       } else {
-        result.push({ ...request, mode: owned && owned === request.turnId ? 'steer' : 'queue' });
+        if (fs.existsSync(this.skipReceipt(id, request))) continue;
+        result.push({ ...request, canSkip: true, mode: owned && owned === request.turnId ? 'steer' : 'queue' });
       }
     }
     return result.sort((a, b) => a.time - b.time);
@@ -3077,27 +3193,54 @@ export class CodexAdapter implements AiProviderAdapter {
     const id = this.validateSessionId(args.id, 'ai.answer');
     const { requestId, mode } = args;
     const expired = () => new AgentError('NOT_FOUND', '问题已解决、已过期或不属于本会话，请刷新后确认');
+    if (args.provider !== PROVIDER || !Array.isArray(args.answers) ||
+        (args.skip !== undefined && typeof args.skip !== 'boolean') ||
+        (args.skip ? args.answers.length !== 0 : !args.answers.length)) {
+      throw new AgentError('BAD_REQUEST', '请提交完整答案，或明确选择跳过整组问题');
+    }
     if (mode === 'direct') {
+      if (requestId.startsWith('desktop-input:')) {
+        const linked = desktopApprovals.questions(id).find(row => row.request.requestId === requestId);
+        if (!linked) throw expired();
+        directReply(linked.request, args);
+        const result = await desktopApprovals.answer(args);
+        this.rememberInput(id, 'desktop:' + linked.itemId);
+        this.signalInput(id, false, emit);
+        return result;
+      }
       const input = this.inputs.get(requestId);
       const server = this.appServer;
       if (!input || input.id !== id || !server?.ready || server.getServerRequest(input.rpc.id) !== input.rpc) throw expired();
-      const entries = checkedReplies(input.request, args).map((r) => [r.questionItemId, { answers: [r.answer] }]);
+      const result = directReply(input.request, args);
       // Synchronous claim and response. No answer values enter the event stream or the agent log.
-      const accepted = server.respond(input.rpc.id, { answers: Object.fromEntries(entries) });
+      const accepted = server.respond(input.rpc.id, result);
       this.closeInputs(id, undefined, input.rpc.id);
       if (!accepted) throw expired();
-      return { requestId, answered: true };
+      return args.skip ? { requestId, answered: false, skipped: true } : { requestId, answered: true };
     }
     if (!requestId.startsWith('async:') || (mode !== 'steer' && mode !== 'queue')) throw expired();
     const key = id + ':' + requestId;
     if (this.answering.has(key)) throw new AgentError('BUSY', '此问题正在提交中');
     this.answering.add(key);
     try {
-      const server = await this.ensureAppServer();
-      if (!server) throw new AgentError('UNSUPPORTED', this.appServerUnavailableMessage('ai.answer'));
+      const server = args.skip ? null : await this.ensureAppServer();
       const detail = await this.getSession(id, { limit: 1, withRaw: false, tail: true });
       const request = detail.pendingQuestions?.find((q) => q.requestId === requestId);
       if (!request || this.resolvedInputs.has(key)) throw expired();
+      if (args.skip) {
+        if (!request.canSkip || request.mode !== mode) throw expired();
+        const file = this.skipReceipt(id, request);
+        try {
+          fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+          fs.writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw expired();
+          throw new AgentError('INTERNAL', '无法在此电脑保存跳过状态，请重试。', true);
+        }
+        this.signalInput(id, false, emit);
+        return { requestId, answered: false, skipped: true };
+      }
+      if (!server) throw new AgentError('UNSUPPORTED', this.appServerUnavailableMessage('ai.answer'));
       const text = this.validateText(asyncReplyText(request, args), 'ai.answer');
       if (mode === 'steer') {
         await this.steer({ provider: PROVIDER, id, expectedTurnId: request.turnId, text }, emit);
@@ -3218,35 +3361,74 @@ export class CodexAdapter implements AiProviderAdapter {
 
   private captureSettings(id: string, raw: unknown, notification = false): void {
     const settings = codexSettingsOf(raw);
-    if (!settings.approvalPolicy) return;
-    this.liveSettings.set(id, settings);
-    if (notification) this.awaitingSettings.get(id)?.(settings);
+    if (settings.approvalPolicy) this.liveSettings.set(id, settings);
+    if (notification) this.awaitingSettings.get(id)?.(raw);
   }
 
-  /** A settings update affects subsequent turns. Never answer or replay a
-   * pending decision, edit a transcript or start a model turn as a fallback. */
   async setCodexApproval(args: AiSetCodexApprovalArgs): Promise<AiSetCodexApprovalData> {
     const op = 'ai.setCodexApproval';
+    const id = this.validateSessionId(args.id, op);
+    const { mode } = args;
+    if (args.provider !== 'codex' || !['auto', 'manual', 'never', 'full'].includes(mode)) {
+      throw new AgentError('BAD_REQUEST', '不支持的 Codex 审批模式。');
+    }
+    const { settings, via } = await this.applyThreadSettings(id, op,
+      ref => desktopApprovals.updateSettings(id, mode, ref?.catalog?.settings ?? {}),
+      async ref => {
+        const current = this.liveSettings.get(id) ?? (ref && await this.settingsReader.read(ref.file, id));
+        return codexSettingsParams(mode, { ...ref?.catalog?.settings, ...current });
+      }, raw => {
+        const settings = codexSettingsOf(raw);
+        if (!codexSettingsMatch(mode, settings)) {
+          throw new AgentError('MODE_DENIED', 'Codex 返回了不同的有效权限。请检查当前模型或组织策略。');
+        }
+        return settings;
+      });
+    return { provider: 'codex', id, settings, via, appliesFrom: 'nextTurn' };
+  }
+
+  async setModel(args: AiSetModelArgs): Promise<AiSetModelData> {
+    const op = 'ai.setModel';
+    const id = this.validateSessionId(args.id, op);
+    const model = this.validateModel(args.model, op);
+    const effort = this.validateEffort(args.effort, op);
+    if (args.provider !== PROVIDER || !model) throw new AgentError('BAD_REQUEST', '请选择一个 Codex 模型。');
+    const { settings, via } = await this.applyThreadSettings(id, op,
+      () => desktopApprovals.updateModel(id, model, effort),
+      async () => ({ model, ...(effort && { effort }) }),
+      raw => {
+        const current = asRecord(asRecord(raw)?.threadSettings);
+        const actual = str(current?.effort ?? current?.reasoningEffort);
+        if (current?.model !== model || (effort && actual !== effort)) {
+          throw new AgentError('MODE_DENIED', 'Codex 未采用所选模型或推理强度，请刷新后核对。');
+        }
+        return { model, ...(actual && { effort: actual }) };
+      });
+    return { provider: PROVIDER, id, ...settings, via, appliesFrom: 'nextTurn' };
+  }
+
+  /** Only the owner may update settings. Require the acknowledgement and
+   * the effective settings event, never replay an input or start a turn. */
+  private async applyThreadSettings<T>(id: string, op: string,
+    desktop: (ref?: CodexFileRef) => Promise<T | undefined>,
+    params: (ref?: CodexFileRef) => Promise<Record<string, unknown>>,
+    verify: (raw: unknown) => T,
+  ): Promise<{ settings: T; via: string }> {
     const deadline = Date.now() + 15_000;
     const remaining = () => {
       const ms = deadline - Date.now();
       if (ms < 1) throw new AgentError('TIMEOUT', '连接 Codex 超时，未提交新设置。请刷新后重试。', true);
       return ms;
     };
-    const id = this.validateSessionId(args.id, op);
-    const { mode } = args;
-    if (args.provider !== 'codex' || !['auto', 'manual', 'never', 'full'].includes(mode)) {
-      throw new AgentError('BAD_REQUEST', '不支持的 Codex 审批模式。');
-    }
     if (this.sending.has(id) || this.steering.has(id) || this.pendingWrites.has(id) || aiControl.get(PROVIDER, id)) {
       throw new AgentError('BUSY', '当前会话正在提交消息，请稍后再试。', true);
     }
     this.sending.add(id);
     let helper: CodexAppServer | null = null;
-    const done = (settings: AiCodexApprovalSettings, via: string): AiSetCodexApprovalData => {
+    const done = (settings: T, via: string) => {
       this.discoverCache = null;
       this.reviewers.delete(id);
-      return { provider: 'codex', id, settings, via, appliesFrom: 'nextTurn' };
+      return { settings, via };
     };
     const busy = () => new AgentError('BUSY', '此会话由未连接的 Codex 桌面端占用。请在原窗口调整，或等它释放会话后重试。', true);
     try {
@@ -3255,7 +3437,7 @@ export class CodexAdapter implements AiProviderAdapter {
       const owned = this.appServerResumed.has(id) || this.activeTurns.has(id);
       if (!owned) {
         remaining();
-        const settings = await desktopApprovals.updateSettings(id, mode, ref?.catalog?.settings ?? {});
+        const settings = await desktop(ref);
         if (settings) return done(settings, 'Codex desktop');
         if (!ref) throw new AgentError('NOT_FOUND', '未找到该 Codex 会话，请刷新。');
         if (ref.catalog?.open && this.catalogSummary(ref.catalog).status === 'active') throw busy();
@@ -3268,14 +3450,13 @@ export class CodexAdapter implements AiProviderAdapter {
       if (!helper) throw new AgentError('UNSUPPORTED', this.appServerUnavailableMessage(op));
       this.requireCurrentRuntime(helper);
       if (!this.activeTurns.has(id)) await this.resumeAppServerThread(helper, id, remaining());
-      const current = this.liveSettings.get(id) ?? (ref && await this.settingsReader.read(ref.file, id));
+      const changes = await params(ref);
       if (helper !== this.appServer) throw busy();
-      const changes = codexSettingsParams(mode, { ...ref?.catalog?.settings, ...current });
       remaining();
       // The RPC ack is empty. The effective settings can precede the ack on
       // stdout, and a managed policy can select a different reviewer.
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const applied = new Promise<AiCodexApprovalSettings | undefined>(resolve => {
+      const applied = new Promise<unknown>(resolve => {
         this.awaitingSettings.set(id, resolve);
         timer = setTimeout(() => resolve(undefined), 12_000);
       });
@@ -3284,12 +3465,9 @@ export class CodexAdapter implements AiProviderAdapter {
         await helper.request('thread/settings/update', { threadId: id, ...changes }, 12_000);
         const settings = await applied;
         if (!settings || helper !== this.appServer) {
-          throw new AgentError('TIMEOUT', '未收到 Codex 的设置回执，请刷新后核对实际权限。');
+          throw new AgentError('TIMEOUT', '未收到 Codex 的设置回执，请刷新后核对实际设置。');
         }
-        if (!codexSettingsMatch(mode, settings)) {
-          throw new AgentError('MODE_DENIED', 'Codex 返回了不同的有效权限。请检查当前模型或组织策略。');
-        }
-        return done(settings, VIA_APP_SERVER);
+        return done(verify(settings), VIA_APP_SERVER);
       } finally {
         clearTimeout(timer);
         this.awaitingSettings.delete(id);
@@ -3517,7 +3695,7 @@ export class CodexAdapter implements AiProviderAdapter {
       }
       const requestId = randomUUID();
       this.inputs.set(requestId, { id, itemId, rpc, request: {
-        requestId, mode: 'direct', questions, turnId, time: rpc.receivedAt,
+        requestId, mode: 'direct', canSkip: true, questions, turnId, time: rpc.receivedAt,
       } });
       this.signalInput(id, true);
       return;
@@ -4077,8 +4255,10 @@ export class CodexAdapter implements AiProviderAdapter {
     const attachments = args.attachments?.map((image) => ({ ...image }));
     if (attachments?.length) this.validateImages(attachments, 'ai.queue');
     const text = attachments?.length && !args.text ? '' : this.validateText(args.text, 'ai.queue');
+    const model = this.validateModel(args.model, 'ai.queue');
+    const effort = this.validateEffort(args.effort, 'ai.queue');
     if (!this.activeTurns.has(id) && !aiControl.get(PROVIDER, id)) {
-      const result = await this.send({ provider: PROVIDER, id, text, attachments }, emit);
+      const result = await this.send({ provider: PROVIDER, id, text, attachments, model, effort }, emit);
       return {
         provider: PROVIDER, id, queued: !result.started, dispatched: result.started, via: result.via, activeTurnId: result.activeTurnId,
         ...(result.nativeQueued ? { nativeQueued: true } : {}),
@@ -4087,7 +4267,7 @@ export class CodexAdapter implements AiProviderAdapter {
     }
     const pending = this.queuedTurns.get(id) ?? [];
     const queueId = randomUUID();
-    pending.push({ id: queueId, text, attachments, time: Date.now(), emit });
+    pending.push({ id: queueId, text, attachments, model, effort, time: Date.now(), emit });
     this.queuedTurns.set(id, pending);
     emit({
       seq: nextLiveSeq(),
@@ -4096,11 +4276,14 @@ export class CodexAdapter implements AiProviderAdapter {
       text,
       control: { source: 'codex queue', target: 'next-turn', live: true, fifo: true, position: pending.length, queueId, ...imageCount(attachments?.length) },
     });
+    // A steer reuses the running turn, so it cannot apply a next-turn override.
+    const activeTurnId = this.activeTurns.get(id);
     return {
       provider: PROVIDER,
       id,
       queued: true,
-      ...(this.activeTurns.has(id) ? { queueId, activeTurnId: this.activeTurns.get(id) } : {}),
+      ...(activeTurnId ? { activeTurnId } : {}),
+      ...(activeTurnId && !model && !effort ? { queueId } : {}),
       position: pending.length,
       pending: pending.length,
       via: 'codex next-turn fifo',
@@ -4585,6 +4768,63 @@ function threadTokenUsageOf(value: Record<string, unknown> | undefined): AiUsage
 }
 
 /** Text of a `UserInput[]` content block list (user message items). */
+/** Only read the native desktop's projected chat messages. A cold multi-year
+ * history can take seconds to index. Raw model input may include instructions,
+ * tool payloads and images, so it must never serve as a preview fallback. */
+export async function latestCodexMessages(file: string, id: string): Promise<AiEvent[]> {
+  if (!file.endsWith('.jsonl')) return [];
+  const handle = await fs.promises.open(file, 'r').catch(() => undefined);
+  if (!handle) return [];
+  try {
+    const { size } = await handle.stat();
+    if (size < 4 * 1024 * 1024) return [];
+    const head = Buffer.allocUnsafe(128 * 1024);
+    const headerBytes = (await handle.read(head, 0, head.length, 0)).bytesRead;
+    const nl = head.subarray(0, headerBytes).indexOf(10);
+    if (nl < 0) return [];
+    const meta = asRecord(parseJsonLine(head.toString('utf8', 0, nl)));
+    const payload = asRecord(meta?.payload);
+    if (meta?.type !== 'session_meta' || payload?.id !== id || payload.history_mode !== 'paginated') return [];
+    // Work backwards from the last complete line. Bound both disk IO and
+    // serialization even when the tail is mostly screenshots or tool logs.
+    const tail = Buffer.allocUnsafe(2 * 1024 * 1024);
+    if ((await handle.read(tail, 0, tail.length, size - tail.length)).bytesRead !== tail.length) return [];
+    const events: AiEvent[] = [];
+    for (let end = tail.lastIndexOf(10); end > 0 && events.length < 2;) {
+      const start = tail.lastIndexOf(10, end - 1) + 1;
+      if (!start) break;
+      const line = tail.subarray(start, end);
+      end = start - 1;
+      if (!line.subarray(0, 512).includes('"item_completed"')) continue;
+      const entry = asRecord(parseJsonLine(line.toString('utf8')));
+      const event = asRecord(entry?.payload);
+      const item = asRecord(event?.item);
+      if (entry?.type !== 'event_msg' || event?.type !== 'item_completed' || event.thread_id !== id ||
+          !item || (item.type !== 'AgentMessage' && item.type !== 'UserMessage')) continue;
+      const user = item.type === 'UserMessage';
+      if (!user && events.length) continue;
+      const seq = num(entry.ordinal);
+      if (seq === undefined || !Number.isSafeInteger(seq) || seq < 0) return [];
+      const body = str(item.text) ?? userContentText(item.content);
+      const text = user ? visibleUserText(body) : body;
+      if (!text.trim() || (user && injectedContext(text))) continue;
+      events.unshift({
+        seq, time: timeOf(entry.timestamp), role: user ? 'user' : 'assistant',
+        kind: user ? 'message.user' : 'message.assistant',
+        text: text.length > 16_384 ? text.slice(0, 16_384) + '…' : text,
+        ...(!user && item.phase === 'commentary' && { control: { phase: 'commentary' } }),
+      });
+      if (user) break;
+    }
+    return events;
+  } catch {
+    // Rotation or a partial projection can always fall back to normal paging.
+    return [];
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
 function userContentText(content: unknown): string {
   return asArray(content).map((part) => {
     const type = str(asRecord(part)?.type);

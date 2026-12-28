@@ -9,7 +9,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { opNeedsFullAccess, opNeedsWrite, type AgentMode, type AiAttachment, type AiEventKind, type CmdFrame, type SysInfo } from '@aiomne/protocol';
-import { AI_DEFAULT_LIST, AI_DEFAULT_PAGE, AI_MAX_LIST, AI_MAX_PAGE, isAiEventKind } from '@aiomne/protocol';
+import { AI_DEFAULT_LIST, AI_DEFAULT_PAGE, AI_MAX_LIST, AI_MAX_PAGE, dshModelRoute, isAiEventKind } from '@aiomne/protocol';
 import { AgentError } from './errors.js';
 import type { LogBus } from './logbus.js';
 import { getStaticInfo, type MetricsSampler } from './metrics.js';
@@ -471,6 +471,32 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
     case 'ai.providers':
       return { providers: await aiRegistry.providers() };
 
+    case 'ai.models': {
+      const provider = reqString(args, 'provider', 64).trim();
+      const id = optString(args, 'id', 200);
+      if (!provider || (id !== undefined && !id.trim()) || Object.keys(args).some(key => key !== 'provider' && !(provider === 'dsh' && key === 'id'))) {
+        throw new AgentError('BAD_REQUEST', 'ai.models: invalid model catalog request');
+      }
+      const adapter = aiRegistry.getAdapter(provider);
+      if (!adapter?.listModels) throw new AgentError('UNSUPPORTED', '此客户端暂不支持获取可用模型。');
+      return { models: await adapter.listModels(id) };
+    }
+
+    case 'ai.setModel': {
+      if (!e2eEnabled()) throw new AgentError('MODE_DENIED', '修改模型需要端到端加密。');
+      const provider = reqString(args, 'provider', 64);
+      const id = reqString(args, 'id', 200);
+      const model = reqString(args, 'model', provider === 'dsh' ? 512 : 128).trim();
+      const effort = optString(args, 'effort', provider === 'dsh' ? 80 : 16)?.trim();
+      if (!id.trim() || !model || (provider !== 'codex' && provider !== 'dsh') ||
+          Object.keys(args).some(key => !['provider', 'id', 'model', 'effort'].includes(key))) {
+        throw new AgentError('BAD_REQUEST', '请选择有效的会话和模型。');
+      }
+      const adapter = aiRegistry.getAdapter(provider);
+      if (!adapter?.setModel) throw new AgentError('UNSUPPORTED', '当前客户端不支持修改会话模型。');
+      return adapter.setModel({ provider, id, model, effort });
+    }
+
     case 'ai.connectCodexDesktop': {
       if (Object.keys(args).length) throw new AgentError('BAD_REQUEST', '桌面审批连接不接受启动参数。');
       return connectCodexDesktop();
@@ -597,6 +623,7 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
         kinds = rawKinds as AiEventKind[];
       }
       return aiRegistry.getSession(provider, id, {
+        ...(provider === 'codex' && args.acceptPreview === true && { acceptPreview: true }),
         offset, limit, tail: args.tail === true, ...(kinds ? { kinds } : {}), withRaw: args.withRaw !== false,
       });
     }
@@ -610,8 +637,12 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
       if (provider === 'dsh' && !createProject && !cwd?.trim()) {
         throw new AgentError('BAD_REQUEST', '请刷新网页后新建独立项目，或明确选择已有目录。');
       }
-      const model = optString(args, 'model', 128);
-      const effort = optString(args, 'effort', 16);
+      const model = optString(args, 'model', provider === 'dsh' ? 512 : 128);
+      const effort = optString(args, 'effort', provider === 'dsh' ? 80 : 16);
+      if (provider === 'dsh' && (model !== undefined || effort !== undefined) &&
+          (!dshModelRoute(model) || (effort !== undefined && (!effort.trim() || effort.trim() !== effort)))) {
+        throw new AgentError('BAD_REQUEST', '请先从 DSH 的模型列表选择有效的模型和推理强度。');
+      }
       const permissionMode = optString(args, 'permissionMode', 64);
       const approvalPolicy = optString(args, 'approvalPolicy', 16);
       const attachments = optAttachments(args);
@@ -686,7 +717,14 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
       const text = reqString(args, 'text', 256 * 1024);
       const attachments = optAttachments(args);
       if (!text.trim() && !attachments) throw new AgentError('BAD_REQUEST', 'ai.queue: text or images required');
-      return aiRegistry.queue({ provider, id, text, ...(attachments ? { attachments } : {}) });
+      const model = optString(args, 'model', 128)?.trim();
+      const effort = optString(args, 'effort', 16)?.trim();
+      return aiRegistry.queue({
+        provider, id, text,
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(attachments ? { attachments } : {}),
+      });
     }
 
     case 'ai.steer': {
@@ -709,6 +747,14 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
       const mode = reqString(args, 'mode', 16);
       if (mode !== 'direct' && mode !== 'steer' && mode !== 'queue') {
         throw new AgentError('BAD_REQUEST', '此问题无法通过指定方式回答');
+      }
+      if (args.skip !== undefined && typeof args.skip !== 'boolean') throw new AgentError('BAD_REQUEST', '跳过标记必须为布尔值');
+      if (args.skip === true) {
+        if (provider !== 'codex' || !Array.isArray(args.answers) || args.answers.length ||
+            Object.keys(args).some(key => !['provider', 'id', 'requestId', 'mode', 'skip', 'answers'].includes(key))) {
+          throw new AgentError('BAD_REQUEST', '跳过问题不能同时提交答案或其他操作');
+        }
+        return aiRegistry.answer({ provider, id, requestId, mode, answers: [], skip: true });
       }
       if (!Array.isArray(args.answers) || !args.answers.length || args.answers.length > 64) {
         throw new AgentError('BAD_REQUEST', '请填写此请求中的所有问题');

@@ -11,9 +11,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
 import { client as createAcpClient, ndJsonStream } from '@agentclientprotocol/sdk';
-import type { AiApprovalKind, AiEvent, AiPendingApproval } from '@aiomne/protocol';
+import { dshModelRoute, type AiApprovalKind, type AiEvent, type AiModelOption, type AiPendingApproval } from '@aiomne/protocol';
 import { AgentError } from '../errors.js';
 import { nextLiveSeq, spawnCli } from './control.js';
+import { asArray, asRecord, str } from './util.js';
 
 /** Launcher the ACP child is started through (same resolution as headless). */
 export interface DshAcpLauncher {
@@ -45,6 +46,54 @@ interface PendingPermission {
 const APPROVAL_TIMEOUT_MS = Number(process.env.AIOMNE_DSH_APPROVAL_TIMEOUT_MS ?? 10 * 60 * 1000);
 /** Handshake deadline: a launcher that cannot speak ACP must not hang the agent. */
 const HANDSHAKE_TIMEOUT_MS = Number(process.env.AIOMNE_DSH_ACP_TIMEOUT_MS ?? 15_000);
+
+interface AcpModelState {
+  models: AiModelOption[];
+  current: string;
+  effort?: string;
+}
+
+/** DSH's ACP model selector is an opaque JSON pair. Never infer a route from a label. */
+function modelState(raw: unknown): AcpModelState | undefined {
+  const fields = asArray(raw).map(asRecord);
+  const selector = fields.find(field => field?.id === 'model');
+  const current = str(selector?.currentValue);
+  if (selector?.type !== 'select' || !current) return;
+  const models = new Map<string, AiModelOption>();
+  for (const group of asArray(selector.options).map(asRecord)) {
+    if (!group) continue;
+    for (const row of asArray(group.options).map(asRecord)) {
+      const id = str(row?.value);
+      const route = dshModelRoute(id);
+      if (!id || !route || models.has(id)) continue;
+      const { provider, model } = route;
+      if (group.group !== undefined && provider !== group.group) continue;
+      const source = str(group.name)?.trim().slice(0, 120) || provider;
+      const name = str(row?.name)?.trim().slice(0, 160) || model;
+      models.set(id, { id, name: source + ' · ' + name, efforts: [] });
+    }
+  }
+  const active = models.get(current);
+  if (!active) return;
+  active.isCurrent = true;
+  // ACP advertises effort choices only for the selected route. An empty value
+  // represents the provider default, never an implicit request to reset it.
+  const reasoning = fields.find(field => field?.id === 'reasoning_effort');
+  const labels = new Map<string, string>();
+  if (reasoning?.type === 'select') {
+    for (const row of asArray(reasoning.options).map(asRecord)) {
+      const value = str(row?.value);
+      if (!value || value.length > 80 || value !== value.trim() || /[\x00-\x1f\x7f]/.test(value)) continue;
+      labels.set(value, str(row?.name)?.trim().slice(0, 120) || value);
+    }
+  }
+  if (labels.size) {
+    active.efforts = [...labels.keys()];
+    active.effortNames = Object.fromEntries(labels);
+  }
+  const effort = str(reasoning?.currentValue);
+  return { models: [...models.values()], current, ...(effort && labels.has(effort) && { effort }) };
+}
 
 /** In-memory approval requests waiting for `ai.approve` (shared with the UI). */
 export class AcpApprovalQueue {
@@ -187,8 +236,13 @@ export function acpUpdateEvents(update: Record<string, unknown>): AiEvent[] {
       const title = typeof update.title === 'string' ? update.title : undefined;
       return [base({ seq: 0, time: 0, kind: 'session.meta', ...(title ? { text: title } : {}) })];
     }
+    case 'config_option_update': {
+      const state = modelState(update.configOptions);
+      if (!state) return [];
+      const [provider, model] = JSON.parse(state.current);
+      return [base({ seq: 0, time: 0, kind: 'session.meta', control: { provider, model, reasoningEffort: state.effort } })];
+    }
     case 'current_mode_update':
-    case 'config_option_update':
       return [base({ seq: 0, time: 0, kind: 'permission.preset', control: { source: 'dsh.acp', live: true, ...(update.currentModeId ? { mode: update.currentModeId } : {}) } })];
     case 'compaction_update':
       return [base({ seq: 0, time: 0, kind: 'compaction' })];
@@ -219,6 +273,8 @@ export class DshAcpControl {
   private disposed = false;
   private permissionSeq = 0;
   private activePrompts = new Set<string>();
+  /** Only a successful new/resume response establishes ownership on this connection. */
+  private modelSessions = new Map<string, { state?: AcpModelState; changing?: boolean }>();
 
   constructor(
     private readonly launcher: DshAcpLauncher,
@@ -266,6 +322,7 @@ export class DshAcpControl {
     child.on('close', (code) => {
       const reason = `acp child exited (${code ?? 'null'})${stderr.trim() ? `: ${stderr.trim().slice(-400)}` : ''}`;
       this.connection = null;
+      this.modelSessions.clear();
       this.approvals.cancelAll();
       this.stop?.();
       this.stop = null;
@@ -287,7 +344,7 @@ export class DshAcpControl {
       const app = createAcpClient({ name: 'aiomne-agent' })
         .onNotification('session/update', (context) => {
           const params = (context as unknown as { params?: { sessionId?: string; update?: Record<string, unknown> } }).params;
-          if (params?.sessionId && params.update) this.hooks.onUpdate(params.sessionId, params.update);
+          if (params?.sessionId && params.update && child === this.child) this.onUpdate(params.sessionId, params.update);
         })
         .onRequest('session/request_permission', ((context: unknown) =>
           this.onPermission(context as { params?: Record<string, unknown> })) as never);
@@ -367,9 +424,11 @@ export class DshAcpControl {
 
   async newSession(cwd: string): Promise<string> {
     await this.start();
-    const response = (await this.connection?.request('session/new', { cwd, mcpServers: [] })) as { sessionId?: string } | undefined;
-    const id = response?.sessionId;
+    const connection = this.connection;
+    const response = asRecord(await connection?.request('session/new', { cwd, mcpServers: [] }));
+    const id = str(response?.sessionId);
     if (!id) throw new AgentError('UNSUPPORTED', 'ai.new: dsh ACP session/new returned no session id');
+    if (connection === this.connection) this.modelSessions.set(id, { state: modelState(response?.configOptions) });
     return id;
   }
 
@@ -386,13 +445,96 @@ export class DshAcpControl {
 
   async resume(sessionId: string, cwd: string): Promise<void> {
     await this.start();
-    await this.connection?.request('session/resume', { sessionId, cwd, mcpServers: [] });
+    const connection = this.connection;
+    const response = asRecord(await connection?.request('session/resume', { sessionId, cwd, mcpServers: [] }));
+    if (!connection || connection !== this.connection) throw new AgentError('BUSY', 'DSH 连接已变化，请刷新会话。');
+    this.modelSessions.set(sessionId, { state: modelState(response?.configOptions) });
+  }
+
+  private onUpdate(id: string, update: Record<string, unknown>): void {
+    const session = this.modelSessions.get(id);
+    if (session && update.sessionUpdate === 'config_option_update') session.state = modelState(update.configOptions);
+    this.hooks.onUpdate(id, update);
+  }
+
+  /** A picker read must not activate a session or take a desktop writer. */
+  modelOptions(id: string): AiModelOption[] | undefined {
+    const state = this.connection && this.modelSessions.get(id)?.state;
+    return state ? structuredClone(state.models) : undefined;
+  }
+
+  /** Return the verified live selection, including effort, without cloning the catalog. */
+  currentModel(id: string): { model: string; effort?: string } | undefined {
+    const state = this.connection && this.modelSessions.get(id)?.state;
+    return state ? { model: state.current, ...(state.effort && { effort: state.effort }) } : undefined;
+  }
+
+  async setModel(id: string, model: string, effort?: string): Promise<{ model: string; effort?: string }> {
+    const connection = this.connection;
+    const session = this.modelSessions.get(id);
+    if (!connection || !session?.state) {
+      throw new AgentError('UNSUPPORTED', '当前 DSH 连接未提供此会话的模型选项。');
+    }
+    if (session.changing || this.activePrompts.has(id)) {
+      throw new AgentError('BUSY', 'DSH 正在执行任务或修改设置，请稍后重试。', true);
+    }
+    if (!session.state.models.some(row => row.id === model)) {
+      throw new AgentError('BAD_REQUEST', '该模型不在此会话的可用列表中，请刷新后重新选择。');
+    }
+    // DSH returns the complete effective catalog after every change. The
+    // second request may use only the effort options from the first reply.
+    const apply = async (configId: 'model' | 'reasoning_effort', value: string): Promise<AcpModelState> => {
+      const prior = session.state;
+      const failed = () => new AgentError('TIMEOUT', configId === 'model'
+        ? '未确认 DSH 模型变更，请刷新核对。'
+        : '未确认 DSH 推理强度变更，模型可能已切换，请刷新核对。');
+      let timer: NodeJS.Timeout | undefined;
+      let next: AcpModelState | undefined;
+      try {
+        const result = await Promise.race([
+          connection.request('session/set_config_option', { sessionId: id, configId, value }),
+          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(failed()), 12_000); }),
+        ]);
+        next = modelState(asRecord(result)?.configOptions);
+      } catch {
+        // Lost acknowledgements are ambiguous. Do not retry either mutation.
+        if (session.state === prior) session.state = undefined;
+        throw failed();
+      } finally {
+        clearTimeout(timer);
+      }
+      if (this.connection !== connection || this.modelSessions.get(id) !== session) throw failed();
+      // Preserve a concurrent config_option_update, including any removed routes.
+      if (session.state === prior) session.state = next;
+      if (!next || !session.state || next.current !== model || session.state.current !== model ||
+          (configId === 'reasoning_effort' && (next.effort !== value || session.state.effort !== value))) {
+        throw failed();
+      }
+      return session.state;
+    };
+    session.changing = true;
+    try {
+      // Even reselecting the same route can reset an existing effort in DSH.
+      const changed = session.state.current !== model;
+      let state = changed ? await apply('model', model) : session.state;
+      if (effort && effort !== state.effort) {
+        if (!state.models.find(row => row.id === model)?.efforts?.includes(effort)) {
+          throw new AgentError('BAD_REQUEST', changed
+            ? 'DSH 已切换模型，但新模型不支持所选推理强度。请刷新后重新选择。'
+            : '当前 DSH 模型不支持所选推理强度。');
+        }
+        state = await apply('reasoning_effort', effort);
+      }
+      return { model, ...(state.effort && { effort: state.effort }) };
+    } finally {
+      session.changing = false;
+    }
   }
 
   /** Run one prompt; resolves with the provider stop reason when the turn ends. */
   async prompt(sessionId: string, text: string): Promise<string> {
     await this.start();
-    if (this.activePrompts.has(sessionId)) {
+    if (this.activePrompts.has(sessionId) || this.modelSessions.get(sessionId)?.changing) {
       throw new AgentError('BUSY', `ai.send: a run is already in flight for session ${sessionId}`, true);
     }
     this.activePrompts.add(sessionId);
@@ -413,6 +555,7 @@ export class DshAcpControl {
   }
 
   async close(sessionId: string): Promise<void> {
+    this.modelSessions.delete(sessionId);
     if (!this.connection) return;
     try {
       await this.connection.request('session/close', { sessionId });
@@ -423,6 +566,7 @@ export class DshAcpControl {
 
   dispose(): void {
     this.disposed = true;
+    this.modelSessions.clear();
     this.approvals.cancelAll();
     this.stop?.();
     this.stop = null;
