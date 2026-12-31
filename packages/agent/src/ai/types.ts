@@ -8,6 +8,7 @@
 import type {
   AiApproveArgs,
   AiCodexApprovalAlert,
+  AiRateLimitSnapshot,
   AiSetCodexApprovalArgs,
   AiSetCodexApprovalData,
   AiAnswerArgs,
@@ -153,6 +154,7 @@ export interface AiProviderAdapter {
   approve?(args: AiApproveArgs, emit: AiLiveEmit): Promise<AiApproveData>;
   setCodexApproval?(args: AiSetCodexApprovalArgs): Promise<AiSetCodexApprovalData>;
   codexApprovalAlerts?(): Promise<AiCodexApprovalAlert[]>;
+  readRateLimits?(refresh?: boolean): Promise<AiRateLimitSnapshot[]>;
 
   /** Respond to a user question without granting a tool permission. */
   answer?(args: AiAnswerArgs, emit: AiLiveEmit): Promise<AiAnswerData>;

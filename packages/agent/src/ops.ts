@@ -450,6 +450,22 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
       return connectCodexDesktop();
     }
 
+    case 'ai.codexRateLimits': {
+      if (!e2eEnabled() || !ctx.authenticatedDeviceId || ctx.authenticatedDeviceId !== cmd.device?.id) {
+        throw new AgentError('MODE_DENIED', '查询 Codex 额度需要已配对设备的加密连接。');
+      }
+      if (Object.keys(args).some(key => key !== 'refresh') ||
+          (args.refresh !== undefined && typeof args.refresh !== 'boolean')) {
+        throw new AgentError('BAD_REQUEST', '额度查询仅接受布尔型刷新选项。');
+      }
+      const codex = aiRegistry.getAdapter('codex');
+      if (!codex?.readRateLimits || process.env.AIOMNE_CODEX_DISABLE === '1' ||
+          process.env.AIOMNE_CODEX_APP_SERVER_DISABLE === '1') {
+        throw new AgentError('UNSUPPORTED', '此设备不支持查询 Codex 额度。');
+      }
+      return { limits: await codex.readRateLimits(args.refresh === true) };
+    }
+
     case 'ai.codexApprovalAlerts': {
       if (!e2eEnabled()) throw new AgentError('MODE_DENIED', '审批提醒需要端到端加密。');
       if (Object.keys(args).length) throw new AgentError('BAD_REQUEST', '审批提醒不接受启动参数。');

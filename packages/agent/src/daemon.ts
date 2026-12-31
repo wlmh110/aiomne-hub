@@ -292,7 +292,13 @@ async function connect(): Promise<void> {
   }
   // Never advertise the former offline or model-turn operations.
   const dictation = e2eEnabled() && mode !== 'plan' && await codexSpeechAvailable();
+  const codex = aiRegistry.getAdapter('codex');
+  const quotaEnabled = e2eEnabled() && process.env.AIOMNE_CODEX_DISABLE !== '1' &&
+    process.env.AIOMNE_CODEX_APP_SERVER_DISABLE !== '1' && !!codex?.readRateLimits;
+  if (quotaEnabled) await codex?.ensureCapabilities?.().catch(() => {});
   if (attempt !== connectionAttempt || shuttingDown) return;
+  if (quotaEnabled && codex?.capabilities.create) caps['ai.codexRateLimits'] = 1;
+  else delete caps['ai.codexRateLimits'];
   if (canConnectCodexDesktop()) caps['ai.codexDesktopApprovals'] = 1;
   else delete caps['ai.codexDesktopApprovals'];
   if (e2eEnabled() && process.env.AIOMNE_CODEX_DISABLE !== '1') caps['ai.codexApprovalSettings'] = 1;
@@ -514,6 +520,9 @@ async function executeCmd(sock: WebSocket, cmd: CmdFrame): Promise<void> {
     // plaintext transcript if encryption was switched off during the request.
     if (op === 'ai.codexDictation' && !e2eEnabled()) throw new AgentError('MODE_DENIED', 'Codex 听写需要端到端加密。');
     if (op === 'ai.setModel' && !e2eEnabled()) throw new AgentError('MODE_DENIED', '修改模型需要端到端加密。');
+    if (op === 'ai.codexRateLimits' && (!reply || !e2eEnabled())) {
+      throw new AgentError('MODE_DENIED', '查询 Codex 额度需要已配对设备的加密连接。');
+    }
     if (op === 'ai.shareAttachments' && (!reply || !e2eEnabled())) {
       throw new AgentError('MODE_DENIED', '查看可分享附件需要已配对设备的加密连接。');
     }

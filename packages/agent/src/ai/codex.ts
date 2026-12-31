@@ -65,6 +65,7 @@ import { applyQuestionReply, asyncReplyText, codexQuestions, directReply, visibl
 import { codexApprovalCapabilities, codexApprovalDetails, codexApprovalKind, codexApprovalResponse } from './codex-approvals.js';
 import { SummaryCache } from './summary-cache.js';
 import { CodexUsageReader, codexUsage } from './codex-usage.js';
+import { CodexRateLimits } from './codex-rate-limits.js';
 import { CODEX_EFFORTS, CODEX_MODEL_ID, codexModels } from './codex-models.js';
 import { renameCodexProject } from './codex-projects.js';
 import { desktopApprovals } from './codex-desktop-link.js';
@@ -101,6 +102,7 @@ import type {
   AiPendingApproval,
   AiProviderCapabilities,
   AiProviderDescriptor,
+  AiRateLimitSnapshot,
   AiQueueArgs,
   AiQueueData,
   AiQueuedItem,
@@ -338,6 +340,7 @@ export class CodexAdapter implements AiProviderAdapter {
   private readonly cliResolver = new CodexCliResolver();
   private readonly invalidatedRuntimes = new WeakSet<CodexAppServer>();
   private readonly usageReader = new CodexUsageReader();
+  private readonly rateLimits = new CodexRateLimits();
   private readonly turnTail = new CodexTurnTail();
   /** A sidebar scan and a simultaneous open can share a single per-file refresh. */
   private readonly refreshedTurns = new WeakMap<CodexFileRef, Promise<void>>();
@@ -1851,6 +1854,11 @@ export class CodexAdapter implements AiProviderAdapter {
     const stat = await statOrNull(cwd);
     if (!stat || !stat.isDirectory()) throw new AgentError('BAD_REQUEST', `${op}: cwd is not a directory: ${cwd}`);
     return cwd;
+  }
+
+  /** Query the signed-in account without loading, resuming, or starting a thread. */
+  async readRateLimits(refresh = false): Promise<AiRateLimitSnapshot[]> {
+    return this.rateLimits.read(() => this.ensureAppServer(), refresh);
   }
 
   /** Share simultaneous picker opens, but refresh on the next request after a login change. */
@@ -3584,6 +3592,8 @@ export class CodexAdapter implements AiProviderAdapter {
   /** Route one server notification into live `ai.session` events + turn tracking. */
   private handleAppServerNotification(method: string, params: Record<string, unknown>): void {
     try {
+      if ((method === 'account/updated' && params.reason !== 'workspaceRoutingReady') ||
+          method === 'account/login/completed') this.rateLimits.invalidate();
       const threadId = str(params.threadId) ?? str(asRecord(params.thread)?.id);
       if (threadId && method === 'thread/settings/updated') this.captureSettings(threadId, params, true);
       if (threadId && method === 'thread/status/changed') {
@@ -3795,6 +3805,7 @@ export class CodexAdapter implements AiProviderAdapter {
   /** Kill the long-lived control child (agent shutdown). CLI runs are killed by `AiRegistry.disposeAll`. */
   dispose(): void {
     this.disposed = true;
+    this.rateLimits.invalidate();
     this.clearRuntimeSettings();
     this.inputs.clear();
     this.resolvedInputs.clear();

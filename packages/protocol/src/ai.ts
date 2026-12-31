@@ -846,7 +846,7 @@ export interface AiModelUsage {
   estimated?: boolean;
 }
 
-/** A shared provider limit observed in the transcript. Both timestamps use Unix ms. */
+/** A provider quota observed in a transcript or read from the account. Both timestamps use Unix ms. */
 export interface AiRateLimitSnapshot {
   limitId: string;
   updatedAt: number;

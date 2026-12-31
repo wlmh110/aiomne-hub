@@ -53,6 +53,7 @@ import type {
   AiSteerData,
   AiUsageArgs,
   AiUsageData,
+  AiRateLimitSnapshot,
 } from './ai.js';
 
 export * from './ai.js';
@@ -432,6 +433,8 @@ export interface OpMap {
   'ai.export': { args: AiExportArgs; data: AiExportData };
   /** Aggregate token usage per provider. */
   'ai.usage': { args: AiUsageArgs; data: AiUsageData };
+  /** Read only quota windows for the paired machine's current Codex login. */
+  'ai.codexRateLimits': { args: { refresh?: boolean }; data: { limits: AiRateLimitSnapshot[] } };
   /** Codex dictation only, no conversation turn. Mono PCM16 LE, 16 kHz, up to 90 s. */
   'ai.codexDictation': { args: { pcmBase64: string }; data: { text: string } };
   'ai.connectCodexDesktop': { args: Record<string, never>; data: { connected: boolean; message: string } };
@@ -550,6 +553,7 @@ export const CAPS = {
   aiControl: 'ai.control',
   aiCreateProject: 'ai.createProject',
   aiCodexDictation: 'ai.codexDictation',
+  aiCodexRateLimits: 'ai.codexRateLimits',
   aiCodexDesktopApprovals: 'ai.codexDesktopApprovals',
   aiCodexApprovalSettings: 'ai.codexApprovalSettings',
   metrics: 'metrics',
