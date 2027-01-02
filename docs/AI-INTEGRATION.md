@@ -110,15 +110,31 @@ threads without changing their native `origin` or exposing unrelated
 background threads. A missing credential on a DSH turn is a failed task.
 The WebUI shows that error even if the live notification was missed.
 
-### Codex voice input
+### Voice input
+
+The WebUI offers **本机听写** in conversation drafts, new tasks and
+non-secret free-text answers. It refers to the device displaying the WebUI,
+even when a different computer is selected. When the browser explicitly
+supports on-device recognition and the language is already available, the
+WebUI requests local processing only. It never installs a speech model.
+Otherwise it focuses the input for system dictation. On iPhone or iPad tap
+the keyboard microphone, on Windows press Win + H, and on macOS use the
+configured dictation shortcut. System settings and the keyboard provider
+determine whether that keyboard feature works offline. AIOmne does not
+send local dictation audio to the selected computer, Hub or Codex.
+
+Selecting **改用本机听写** after a Codex failure lets you speak again.
+System keyboards cannot consume the existing recording. Until you start
+entering new text, **重新转写** can still retry the original clip through
+Codex. Switching discards late results without resending the clip.
 
 **Codex 听写** is available across Codex, DSH, Claude and other clients in
 conversation drafts, new tasks and non-secret free-text answers. It requires
 microphone access over HTTPS or localhost, an end-to-end encrypted connection
 and a writable Agent advertising
 `ai.codexDictation`. The selected computer must have a current ChatGPT
-sign-in stored in Codex's local credentials file. Unsupported setups show
-only the text field.
+sign-in stored in Codex's local credentials file. Without this capability
+only system input is offered.
 
 Only the recording goes to Codex, even in another client's composer. The
 request contains no draft or conversation history and starts no model turn.
@@ -143,6 +159,12 @@ multipart `file` field to the fixed HTTPS destination
 Hub receives the Codex credentials. This follows the built-in
 [`transcribe_audio` implementation in Codex rust-v0.177.3](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/backend-client/src/client.rs#L513).
 The endpoint is internal and may change without SDK compatibility guarantees.
+On Windows and macOS the Agent can use a local HTTP CONNECT proxy configured
+in the system for HTTPS. On macOS it reads the effective HTTPS setting with
+`scutil --proxy`, respects host exclusions, and skips automatic proxy
+configuration. TLS verification stays enabled. The WebUI cannot choose
+the proxy, destination or account. Service failures are reported by category
+without exposing response bodies or credentials.
 
 The transcript fills the draft. Review or edit it, then explicitly send,
 queue, steer or submit the answer. Cancelling after upload discards the

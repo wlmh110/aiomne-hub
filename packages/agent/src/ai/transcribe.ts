@@ -13,7 +13,8 @@ const endpoint = 'https://chatgpt.com/backend-api/transcribe';
 const maxBytes = 90 * 16000 * 2;
 const maxResponse = 64 * 1024;
 const cli = new CodexCliResolver();
-const failed = () => new AgentError('INTERNAL', 'Codex 听写暂时不可用，请稍后重试。', true);
+const failed = (reason: string) => new AgentError('INTERNAL', reason, true);
+const malformed = () => failed('Codex 听写返回了无法读取的结果。');
 const unsupported = () => new AgentError('UNSUPPORTED', '请在这台电脑上用 ChatGPT 登录 Codex 后重试听写。');
 const cancelled = () => new AgentError('TIMEOUT', 'Codex 听写已取消或超时。');
 let busy = false;
@@ -62,27 +63,69 @@ export async function codexSpeechAvailable(): Promise<boolean> {
   return Boolean(await login().catch(() => undefined));
 }
 
-// Node fetch does not use Windows' system proxy. Allow the local HTTP
-// CONNECT proxy when configured, retaining end-to-end TLS to chatgpt.com.
+// Only an explicit, local HTTP CONNECT proxy can carry the end-to-end TLS
+// connection. Neither a PAC URL nor a user-provided destination is executed.
+export function macDictationProxy(config: string): string | undefined {
+  // scutil --proxy emits the effective settings of the current network, with
+  // one dictionary of top-level entries (scoped interfaces can be nested).
+  const top = config.split(/\r?\n/).filter(line => /^  [A-Za-z]/.test(line));
+  const value = (key: string) => top.find(line => line.startsWith('  ' + key + ' : '))?.split(' : ')[1]?.trim();
+  if (value('HTTPSEnable') !== '1' || value('ProxyAutoConfigEnable') === '1' || value('ProxyAutoDiscoveryEnable') === '1') return;
+  const exceptions = /^  ExceptionsList : <array> \{([^}]*)\}/m.exec(config)?.[1] ?? '';
+  const domain = new URL(endpoint).hostname;
+  for (const entry of exceptions.split(/\r?\n/)) {
+    const pattern = /^\s*\d+ : (.+)$/.exec(entry)?.[1]?.trim().toLowerCase();
+    if (!pattern || !/^[a-z0-9.*-]+$/.test(pattern)) continue;
+    if (pattern.replaceAll('*', '').length > domain.length) continue;
+    const parts = pattern.split(/\*+/).map(s => s.replaceAll('.', '\\.'));
+    if (new RegExp('^' + parts.join('.*') + '$').test(domain)) return;
+  }
+  const host = value('HTTPSProxy')?.toLowerCase();
+  const port = value('HTTPSPort');
+  if (!host || !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host) ||
+      !port || !/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) return;
+  return 'http://' + (host === '::1' ? '[::1]' : host) + ':' + port;
+}
+
 async function systemProxy(signal: AbortSignal) {
-  if (process.platform !== 'win32') return;
-  const script = "$u=[uri]'" + endpoint + "'; $p=[Net.WebRequest]::GetSystemWebProxy().GetProxy($u); " +
-    "if ($p.IsLoopback -and $p.Scheme -eq 'http'){ $p.GetLeftPart([UriPartial]::Authority) }";
-  const result = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
-    { encoding: 'utf8', windowsHide: true, timeout: 3000, maxBuffer: 1024, signal }).catch(() => undefined);
-  const address = result?.stdout.trim();
-  if (!address) return;
-  const proxy = new URL(address);
-  if (proxy.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(proxy.hostname) &&
-      !proxy.username && !proxy.password) return new ProxyAgent(proxy.origin);
+  const options = { encoding: 'utf8', windowsHide: true, timeout: 3000, maxBuffer: 32 * 1024, signal } as const;
+  let address: string | undefined;
+  if (process.platform === 'win32') {
+    const ps = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const script = "$u=[uri]'" + endpoint + "'; $p=[Net.WebRequest]::GetSystemWebProxy().GetProxy($u); " +
+      "if ($p.IsLoopback -and $p.Scheme -eq 'http'){ $p.GetLeftPart([UriPartial]::Authority) }";
+    const result = await promisify(execFile)(ps, ['-NoProfile', '-NonInteractive', '-Command', script], options)
+      .catch(() => undefined);
+    address = result?.stdout?.trim();
+  } else if (process.platform === 'darwin') {
+    const result = await promisify(execFile)('/usr/sbin/scutil', ['--proxy'], options).catch(() => undefined);
+    if (result?.stdout) address = macDictationProxy(result.stdout);
+  }
+  if (!address || !/^http:\/\/(?:127\.0\.0\.1|\[::1\]|localhost)(?::[1-9]\d{0,4})?$/i.test(address) ||
+      !URL.canParse(address)) return;
+  return new ProxyAgent(address);
+}
+
+function networkFailure(error: unknown, proxy: boolean): AgentError {
+  const err = error as { cause?: { code?: string }; code?: string } | null;
+  const code = err?.cause?.code ?? err?.code;
+  const route = proxy ? '本机代理' : '网络';
+  if (code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ETIMEDOUT') {
+    return new AgentError('TIMEOUT', '连接 Codex 听写超时，请检查所选电脑的' + route + '。', true);
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return failed('所选电脑无法解析听写服务地址，请检查网络。');
+  if (code === 'ECONNREFUSED' && proxy) return failed('所选电脑的本机代理拒绝了连接，请确认代理已启动。');
+  return failed('无法连接 Codex 听写，请检查所选电脑的' + route + '。');
 }
 
 async function readText(response: Response): Promise<string> {
   if (!response.ok || !response.body || Number(response.headers.get('content-length')) > maxResponse) {
     await response.body?.cancel().catch(() => {});
-    if (response.status === 401 || response.status === 403) throw unsupported();
+    if (response.status === 401) throw unsupported();
+    if (response.status === 403) throw new AgentError('UNSUPPORTED', 'Codex 拒绝了听写请求，请检查所选电脑的账号权限和网络。');
     if (response.status === 429) throw new AgentError('BUSY', 'Codex 听写请求过多，请稍后重试。', true);
-    throw failed();
+    if (response.ok) throw malformed();
+    throw failed('Codex 听写服务未接受请求（HTTP ' + response.status + '）。');
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -93,12 +136,13 @@ async function readText(response: Response): Promise<string> {
     length += value.byteLength;
     if (length > maxResponse) {
       await reader.cancel().catch(() => {});
-      throw failed();
+      throw malformed();
     }
     chunks.push(value);
   }
-  const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  if (typeof result?.text !== 'string') throw failed();
+  let result;
+  try { result = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw malformed(); }
+  if (typeof result?.text !== 'string') throw malformed();
   return result.text.trim();
 }
 
@@ -133,7 +177,7 @@ export async function transcribe(args: Record<string, unknown>, signal?: AbortSi
   } catch (error) {
     if (stop.aborted) throw cancelled();
     if (error instanceof AgentError) throw error;
-    throw failed();
+    throw networkFailure(error, !!dispatcher);
   } finally {
     busy = false;
     await dispatcher?.destroy().catch(() => {});
