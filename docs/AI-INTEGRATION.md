@@ -289,10 +289,11 @@ pending approvals and questions keep their original connection. During
 that interval new turns may report `BUSY`. The desktop remains running.
 Already submitted turns are never replayed during the switch.
 
-### Desktop approvals on Windows
+### Codex desktop link on Windows
 
-On an encrypted connection, open a Codex conversation and expand **桌面审批**
-by the composer. **连接桌面审批** starts the registered Windows Store app with
+Sending and queueing work with the normal Codex launcher. For optional
+desktop approvals and interrupts on an encrypted connection, expand the status
+line by the composer. Under **可选 · 桌面审批与中断**, **连接 Codex 桌面端** starts the registered Windows Store app with
 the bundled approval bridge for that launch. If Codex is already running
 without the bridge, finish outstanding reviews in its window and exit normally
 before connecting. Starting Codex from the original shortcut still works, with
@@ -303,8 +304,8 @@ is installed and encryption is enabled. `ai.connectCodexDesktop` is an
 explicit write operation with no launch arguments. The CLI override is scoped
 to the child environment. The desktop continues using its own CLI, turn
 settings and approval policies. An authenticated local named pipe exposes
-pending approvals, decisions, and a limited set of per-thread permission
-settings. Per-process discovery files under
+pending approvals, decisions, and narrowly scoped controls for each loaded
+thread, including an idle release request. Per-process discovery files under
 `~/.aiomne/codex-approvals` are private and must not be shared. The Agent can
 reconnect to a live bridge without taking the thread writer.
 
@@ -346,7 +347,9 @@ Codex allows one writer per thread. The executing process keeps the writer
 through the turn so it can receive steering, respond to approvals and record
 the result. When a turn completes or is interrupted, AIOmne checks for
 pending work on that thread and asks its own helper to unsubscribe once
-idle. Only this helper uses `thread_unload_delay_secs=0`. The desktop can
+idle. The Agent helper and the linked desktop stdio helper use
+`thread_unload_delay_secs=0` for prompt unloading after the last unsubscribe.
+The bridge preserves explicit CLI overrides and leaves user files alone. The desktop can
 then reopen the parent even while its subagents or other sessions continue.
 Older helpers that lack this API release writers on process-wide idle.
 
@@ -358,21 +361,52 @@ While the same helper stays alive, it checks for interrupted parents loaded
 again by child activity and unsubscribes them when idle. This check never
 resumes a thread, cancels a child's work or removes a lock file.
 
-**Send** first tries `thread/resume`.
-If another process owns the writer, AIOmne submits the input through
+Both **Send** and **Queue** try to resume the original thread when AIOmne
+does not already have a running turn. An existing native queue takes
+priority over the new message. A definite writer conflict on an otherwise
+idle ordinary thread allows up to three short retries. Activity, pending
+human input or an existing queue suppress those retries. A native queue receipt confirms acceptance. The running client
+normally checks the queue on completion or every ten seconds while idle.
+
+On a writer conflict during **Send**, an encrypted, paired device with
+write access can request an idle handoff if a link already exists. Only the linked
+Windows process that observed this thread idle can unsubscribe it. The bridge
+checks for a unique owner, a fresh idle status, an empty queue and no pending
+human requests or competing operations. Reading the conversation, sending
+through a share and choosing **Queue** cannot request a handoff.
+
+The Agent keeps the accepted message in memory while `handoffPending` is true.
+The desktop unsubscribe reply alone cannot establish ownership. The Agent
+retries acquisition, checks the same thread and queue again, and attempts
+`turn/start` once. During this wait the original `pendingId` supports editing,
+cancelling or moving the message to a branch. After startup the new turn
+supports WebUI steering. A running desktop turn stays with the desktop.
+
+`codexWriter` describes the observed writer (`agent`, `desktop`) or the
+handoff in progress (`releasing`). An omitted value means unknown. The optional
+`canReleaseDesktop` is a hint that will be checked again at send time.
+The Windows launcher and its sibling `bridge.cjs` must be updated alongside the
+Agent to support release. An older bridge can still serve approvals.
+
+If a handoff is unavailable, AIOmne normally submits the input through
 `thread/queue/add`. Codex processes it in the original conversation with
 that conversation's settings. Desktop approvals also appear in WebUI while
 the desktop approval connection is active.
 
 A queue acknowledgement means Codex accepted the input. AIOmne tracks the
-submission ID via `thread/queue/list`. If the owner exits before pickup,
-AIOmne resumes the thread so Codex can drain its persistent queue. AIOmne
+submission ID in the read-only queue index, with `thread/queue/list` as a fallback.
+If the owner exits before pickup, AIOmne attempts to resume the thread so
+Codex can drain its persistent queue unless it was interrupted. AIOmne
 never resends that submission via `turn/start`. After a lost acknowledgement
 it checks the client message ID. If the result is still uncertain, check the
 conversation before resending.
 
 - **Queue** appends to a local FIFO during an AIOmne turn. When idle it
-  follows the normal Send path.
+  can send directly or use Codex's shared queue without requesting release.
+- **继续队列** lets a paired editor explicitly continue an interrupted
+  native queue when the Codex provider advertises `resumeCodexQueue`.
+  The Agent checks the head and queue version before and after acquisition.
+  A foreign owner or stale snapshot leaves the queue untouched.
 - The native queue cannot carry a per-turn model, effort, sandbox or approval
   override. With such settings or an older app-server, the agent can hold
   one message per locked thread in memory for up to six hours and retry
@@ -624,6 +658,7 @@ Ops (all read ops are mode-agnostic; control ops are gated as write ops):
 | `ai.models` | `{provider, id?}` | read the selected machine’s visible models and reasoning levels. Include the session ID only for an existing DSH conversation |
 | `ai.setModel` | `{provider, id, model, effort?}` | encrypted write. Codex confirms the next turn (`nextTurn`), DSH confirms the next model call (`nextStep`) |
 | `ai.queue` | `{provider, id, text, attachments?, model?, effort?}` | check `queueAttachments` for images and `queueModelSwitch` for explicit model choices |
+| `ai.resumeCodexQueue` | `{id, queueId, queueVersion}` | Paired encrypted write to continue a paused native Codex queue |
 | `ai.cancelQueued` | `{provider, id, pendingId}` | Withdraw an agent-held writer wait |
 | `ai.steer` | `{provider, id, text, expectedTurnId?, queueId?}` | write op, Codex turn/steer or DSH interrupt + resume |
 | `ai.answer` | `{provider, id, requestId, mode, answers: [{questionId, answer}], skip?}` | respond to a pending Codex question or explicitly skip its remaining group |

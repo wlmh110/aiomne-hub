@@ -101,10 +101,8 @@ export const OPENAPI_DOCUMENT = {
           url: { type: 'string', description: 'HTTP(S) base URL derived from the request (X-Forwarded-* aware)' },
           wsUrl: { type: 'string', description: 'WebSocket URL of the hub, including the /ws path' },
           room: { type: 'string' },
-          token: { type: 'string', description: 'The presented bearer token, echoed so a client can store it' },
-          code: { type: 'string', description: 'Native bootstrap code. Does not include a room E2E key.' },
         },
-        ['ok', 'url', 'wsUrl', 'room', 'token', 'code'],
+        ['ok', 'url', 'wsUrl', 'room'],
       ),
     },
   },
@@ -164,11 +162,11 @@ export const OPENAPI_DOCUMENT = {
     '/api/v1/connection': {
       get: {
         tags: ['v1'],
-        summary: 'One-line aiomne:// connection code for this hub',
+        summary: 'Server addresses and room for manual setup',
         description:
-          'Returns the HTTP base URL, the WebSocket URL (https becomes wss) and a single aiomne:// code a client can paste. ' +
+          'Returns the HTTP base URL, the WebSocket URL (https becomes wss) and room. Credentials are never returned. ' +
           'X-Forwarded-Proto / X-Forwarded-Host are honoured so a reverse-proxied hub reports its public address. ' +
-          'Native administrators only. Add E2E settings locally in the desktop app.',
+          'Native administrators only. Generate single-use computer invitations in a connected owner desktop.',
         security: [{ bearerAuth: [] }],
         parameters: [
           {
@@ -176,12 +174,12 @@ export const OPENAPI_DOCUMENT = {
             in: 'query',
             required: false,
             schema: { type: 'string' },
-            description: "Room name to put in the code (defaults to the hub's --room, usually main)",
+            description: "Room name to report (defaults to the hub's --room, usually main)",
           },
         ],
         responses: {
           200: {
-            description: 'Connection URLs + code',
+            description: 'Connection URLs and room',
             content: { 'application/json': { schema: { $ref: '#/components/schemas/Connection' } } },
           },
           401: { description: 'Missing or invalid bearer token' },
@@ -268,7 +266,8 @@ export const OPENAPI_DOCUMENT = {
     endpoint: '/ws',
     protocolVersion: PROTOCOL_VERSION,
     summary:
-      'JSON frames over one WebSocket. Start authentication within 10 s. Browsers use device.hello or link.open. Native clients use hello. ' +
+      'JSON frames over one WebSocket. Start authentication within 10 s. Browsers use device.hello or link.open. ' +
+      'Native administrators use hello. Invited computers use agent.claim once and agent.hello on each connection. ' +
       'A v2 hub rejects v1 agent hellos whose caps is an array instead of a capability->version object.',
     hello: {
       ui: { type: 'hello', role: 'ui', room: 'main', token: '<secret>', client: 'native-admin' },
@@ -276,6 +275,12 @@ export const OPENAPI_DOCUMENT = {
       challenge: { type: 'device.challenge', nonce: '<per-connection nonce>' },
       authenticate: { type: 'device.auth', signature: '<base64url signature>' },
       pair: { type: 'link.open', kind: 'pair', id: '<invitation id>', proof: '<proof>', publicKey: '<base64url SPKI>' },
+      agentClaim: { type: 'agent.claim', id: '<invitation id>', proof: '<proof>', publicKey: '<base64url SPKI>', name: '<computer name>' },
+      agentReady: { type: 'agent.ready', id: '<invitation id>', box: '<sealed invitation>' },
+      agentHello: { type: 'agent.hello', id: '<invitation id>' },
+      agentChallenge: { type: 'agent.challenge', nonce: '<per-connection nonce>' },
+      agentAuth: { type: 'agent.auth', signature: '<P-256 signature over aiomne.agent.v1/<id>/<nonce>, IEEE P1363, base64url>',
+        agent: { caps: { 'device.pair': 1, e2e: 1 } } },
       share: { type: 'link.open', kind: 'share', id: '<share id>', proof: '<proof>' },
       agent: {
         type: 'hello',
@@ -291,7 +296,7 @@ export const OPENAPI_DOCUMENT = {
       4002: 'missing room',
       4003: 'invalid credential or revoked device',
       4004: 'room not allowed',
-      4005: 'protocol v2 requires agent.caps to be an object',
+      4005: 'invalid capability map or replaced machine connection',
       4100: 'invalid, used, replaced or revoked link',
       4101: 'share expired',
       4102: 'permissions changed, authenticate again',
@@ -299,6 +304,8 @@ export const OPENAPI_DOCUMENT = {
     clientToHub: ['hello', 'cmd {id, to, op, args}', 'sub {id, to, topic, args, since: last hub seq seen}', 'unsub {subId}', 'cancel {id}', 'ping {at?}'],
     hubToClient: [
       'hello_ok',
+      'agent.sync (owner Agents only, refresh missing device grants)',
+      'device.result {requestId, ok, devices, agents, expiresAt?, error?} (owner Agents only)',
       'peers',
       'cmd (forwards to agent, id replaced by routing id)',
       'result {id, ok, data?, error?, err?}',
@@ -309,6 +316,7 @@ export const OPENAPI_DOCUMENT = {
       'pong {at}',
     ],
     agentToHub: [
+      'device.manage {action, requestId, ...} (owner Agents only, actions include agent.create, agent.grant, agent.revoke)',
       'result {id, ok, data?, error?, err?}',
       'sub_ok {id(routing id), subId, seq: ignored}',
       'event {subId(routing id), topic, seq: ignored — the hub assigns its own, data}',

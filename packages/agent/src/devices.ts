@@ -6,6 +6,7 @@ import QRCode from 'qrcode';
 import { effectiveMode, opNeedsWrite, type AgentMode, type CmdFrame, type DeviceGrant, type SubFrame } from '@aiomne/protocol';
 import { deriveE2eKey, isSealed, open, seal } from '@aiomne/protocol/crypto';
 import { isAgentMode } from './config.js';
+import { createComputerInvite } from './connection-code.js';
 import { decodePayload, e2eEnabled, encodePayload } from './e2e.js';
 import { AgentError } from './errors.js';
 
@@ -17,12 +18,19 @@ interface DeviceRecord extends DeviceGrant {
   expiresAt?: number;
   online: boolean;
 }
-export interface DeviceResult {
+interface ComputerRecord extends Omit<DeviceRecord, 'grant' | 'mode'> {
+  ownerBox: unknown;
+  missing: string[];
+}
+interface ManagementResult {
+  devices: DeviceRecord[];
+  agents?: ComputerRecord[];
+  expiresAt?: number;
+}
+export interface DeviceResult extends Partial<ManagementResult> {
   type: 'device.result';
   requestId: string;
   ok: boolean;
-  devices?: DeviceRecord[];
-  expiresAt?: number;
   error?: string;
 }
 export interface DesktopDevices {
@@ -34,6 +42,7 @@ export interface DesktopDevices {
 
 const ID = /^[\w-]{22}$/;
 const SECRET = /^[\w-]{43}$/;
+const COMPUTER_PREFIX = '[AIOmne-PC] ';
 const random = (size: number) => randomBytes(size).toString('base64url');
 const disconnected = () => new AgentError('BUSY', '请先连接服务器并启用端到端加密。', true);
 const denied = () => new AgentError('MODE_DENIED', '设备授权无效，请在本地客户端重新配对。');
@@ -69,6 +78,7 @@ export class DeviceSession {
   private readonly keys = new Map<string, Promise<CryptoKey>>();
   private readonly writes = new Map<string, { high: number; seen: Set<number> }>();
   private closed = false;
+  private syncRetry?: NodeJS.Timeout;
 
   constructor(
     private readonly hub: string,
@@ -83,12 +93,13 @@ export class DeviceSession {
 
   close(): void {
     this.closed = true;
+    clearTimeout(this.syncRetry);
     this.keys.clear();
     this.writes.clear();
     for (const finish of this.pending.values()) finish();
   }
 
-  private request(fields: Fields): Promise<{ devices: DeviceRecord[]; expiresAt?: number }> {
+  private request(fields: Fields): Promise<ManagementResult> {
     if (this.closed || !e2eEnabled()) throw disconnected();
     const requestId = randomUUID();
     return new Promise((resolve, reject) => {
@@ -99,7 +110,7 @@ export class DeviceSession {
         if (reply.ok !== true || !Array.isArray(reply.devices)) {
           return reject(new AgentError('BAD_REQUEST', reply.error || '服务器无法处理设备管理请求。'));
         }
-        resolve({ devices: reply.devices, expiresAt: reply.expiresAt });
+        resolve({ devices: reply.devices, agents: reply.agents, expiresAt: reply.expiresAt });
       };
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
@@ -128,6 +139,77 @@ export class DeviceSession {
     return grant.secret;
   }
 
+  /** Only the owner can unwrap the room's browser grants. The new computer
+   * gets each grant re-sealed under its own independent key. Hub compares the
+   * source IV before committing so a concurrent downgrade cannot be undone. */
+  private async provision(computer: ComputerRecord, devices: DeviceRecord[]) {
+    if (!computer.missing.length) return;
+    if (this.closed || !ID.test(computer.id) || !isSealed(computer.ownerBox)) throw denied();
+    const owner = await decodePayload(computer.ownerBox);
+    if (this.closed || owner.kind !== 'agent.owner.v1' || owner.id !== computer.id ||
+        owner.room !== this.room || typeof owner.grantKey !== 'string' || !SECRET.test(owner.grantKey)) throw denied();
+    const key = await deriveE2eKey(owner.grantKey);
+    const grants = [];
+    for (const device of devices) {
+      if (!computer.missing.includes(device.id)) continue;
+      // A stale record from a previous room key must not block other browsers.
+      // Keep its route closed until a matching owner authorizes it.
+      const secret = await this.unwrap(device).catch(() => undefined);
+      if (!secret) continue;
+      const { id, mode } = device;
+      const grant = await seal(key, { kind: 'device.grant.v1', id, room: this.room, mode, secret });
+      grants.push({ id, iv: device.grant.enc.iv, grant });
+    }
+    if (grants.length) await this.request({ action: 'agent.grant', id: computer.id, grants });
+  }
+
+  async inviteComputer(): Promise<string> {
+    if (this.closed || !e2eEnabled()) throw disconnected();
+    const { code, request } = await createComputerInvite(this.hub, this.room);
+    const result = await this.request(request);
+    const computer = result.agents?.find(item => item.id === request.id);
+    if (!computer || !result.expiresAt) throw denied();
+    try {
+      await this.provision(computer, result.devices);
+      if (this.closed) throw disconnected();
+      return code;
+    } catch (error) {
+      if (!this.closed) await this.request({ action: 'agent.revoke', id: request.id }).catch(() => {});
+      throw error;
+    }
+  }
+
+  private syncing = false;
+  private syncAgain = false;
+  async syncComputers(retries = 2): Promise<void> {
+    if (this.syncing) { this.syncAgain = true; return; }
+    clearTimeout(this.syncRetry);
+    this.syncing = true;
+    let incomplete = false;
+    try {
+      do {
+        this.syncAgain = false;
+        incomplete = false;
+        const { devices, agents } = await this.request({ action: 'list' });
+        for (const agent of agents ?? []) {
+          if (this.closed) return;
+          await this.provision(agent, devices).catch(() => {
+            incomplete = true;
+            if (!this.closed) console.warn('[agent] computer authorization sync incomplete');
+          });
+        }
+      } while (this.syncAgain && !this.closed);
+    } catch {
+      incomplete = true;
+      if (!this.closed) console.warn('[agent] could not synchronize computer authorizations');
+    } finally {
+      this.syncing = false;
+      if (incomplete && !this.closed && retries > 0) {
+        this.syncRetry = setTimeout(() => void this.syncComputers(retries - 1), 2500).unref();
+      }
+    }
+  }
+
   async manage(body: Fields): Promise<DesktopDevices> {
     if (this.closed || !e2eEnabled()) throw disconnected();
     const { action, id, name = '', webUrl = '' } = body;
@@ -138,7 +220,7 @@ export class DeviceSession {
     if (action === 'list' && only()) {
       result = await this.request({ action });
     } else if (action === 'create' && only('mode', 'name', 'webUrl')) {
-      if (!isAgentMode(mode) || typeof name !== 'string' || name.trim().length > 80 ||
+      if (!isAgentMode(mode) || typeof name !== 'string' || name.trim().length > 80 || name.trim().startsWith(COMPUTER_PREFIX) ||
           typeof webUrl !== 'string') throw invalid();
       const { prefix, suffix } = invitationBase(this.hub, webUrl);
       const id = random(16), invite = random(32), secret = random(32);
@@ -158,14 +240,20 @@ export class DeviceSession {
       const grant = await this.wrap(id, mode, await this.unwrap(record));
       result = await this.request({ action, id, mode, grant });
     } else if (typeof id === 'string' && ID.test(id) && action === 'revoke' && only('id')) {
-      result = await this.request({ action, id });
+      const list = await this.request({ action: 'list' });
+      result = await this.request({ action: list.agents?.some(a => a.id === id) ? 'agent.revoke' : action, id });
     } else {
       throw invalid();
     }
     if (this.closed) throw disconnected();
     // Never pass Hub responses through to a desktop renderer wholesale.
     const devices = result.devices.map(({ id, name, mode, createdAt, pairedAt, expiresAt, online }) =>
-      ({ id, name, mode, createdAt, pairedAt, expiresAt, online }));
+      ({ id, name: name.startsWith(COMPUTER_PREFIX) ? 'Web ' + name : name, mode, createdAt, pairedAt, expiresAt, online }));
+    // Installed desktop shells only forward these fields. A computer has a
+    // local permission setting and cannot be edited as a browser device.
+    for (const { id, name, createdAt, pairedAt, expiresAt, online } of result.agents ?? []) {
+      devices.push({ id, name: COMPUTER_PREFIX + (name || ''), mode: 'plan', createdAt, pairedAt, expiresAt, online });
+    }
     return { devices, ...invitation };
   }
 

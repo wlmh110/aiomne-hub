@@ -238,6 +238,20 @@
     return state?.phase === 'connected' && state.status?.configured === false;
   }
 
+  function joinedComputer(status) {
+    return status?.caps?.['agent.joined'] === 1 || status?.joined === true || /^joined-[\w-]{22}$/.test(status?.id || '');
+  }
+
+  function supportsComputerInvites(status) {
+    if (status?.caps) return status.caps['agent.invite'] === 1;
+    if (typeof status?.canInvite === 'boolean') return status.canInvite;
+    // Older Electron shells strip the capabilities, but preserve Agent.version.
+    // 0.2.2 is the first signed Agent update that removed reusable code exports.
+    if (window.__TAURI__ || !/^\d+\.\d+\.\d+$/.test(status?.version || '')) return false;
+    var [major, minor, patch] = status.version.split('.').map(Number);
+    return major > 0 || minor > 2 || (minor === 2 && patch >= 2);
+  }
+
   function serverEditorVisible() {
     return managingServer || needsSetup(latestState);
   }
@@ -283,6 +297,13 @@
     setText('server-title', t(configured ? 'currentServer' : 'connectionCode'));
     var hint = document.querySelector('[data-i18n="settingsHint"]');
     if (hint) hint.textContent = t(needsSetup(latestState) ? 'firstSettingsHint' : open ? 'settingsHint' : 'localSettingsHint');
+    var joined = joinedComputer(status);
+    var devicesTab = document.querySelector('[data-page="devices"]');
+    if (devicesTab) devicesTab.disabled = joined;
+    var generate = $('e2e-generate-btn');
+    if (generate) generate.disabled = joined || e2eBusy;
+    if ($('f-e2e')) $('f-e2e').placeholder = t(joined ? 'joinedTokenHint' : 'e2eHint');
+    if ($('copy-code-note')) $('copy-code-note').hidden = !configured || joined;
     if (!configured) return;
     var pill = $('server-status');
     if (pill) {
@@ -436,7 +457,7 @@
     updateSaveButton();
     setText('save-btn', t(setup ? 'saveLocal' : 'save'));
     var tokenInput = $('f-token');
-    if (tokenInput) tokenInput.placeholder = t(setup ? 'firstTokenHint' : 'tokenHint');
+    if (tokenInput) tokenInput.placeholder = t(joinedComputer(status) ? 'joinedTokenHint' : setup ? 'firstTokenHint' : 'tokenHint');
     var codeHint = document.querySelector('[data-i18n="codeHint"]');
     if (codeHint) codeHint.textContent = t(setup ? 'firstCodeHint' : 'codeHint');
 
@@ -610,7 +631,9 @@
     setInputValue('f-e2e', typeof cfg.e2e === 'string' ? cfg.e2e : '');
     setE2eVisible(false);
     markInvalid('f-e2e', false);
-    if (!e2eSupported) {
+    if (joinedComputer(latestState.status) || joinedComputer(cfg)) {
+      setInlineStatus('e2e-status', 'joinedEncryption', 'ok');
+    } else if (!e2eSupported) {
       setInlineStatus('e2e-status', 'e2eUpgrade', 'warn');
     } else if (!cfg.e2e) {
       setInlineStatus('e2e-status', 'e2eNone', '');
@@ -881,6 +904,20 @@
     var token = serverEditorVisible() ? inputValue('f-token') : '';
     if (token.length > 0) cfg.token = token;
     if (serverEditorVisible() && e2eDirty) cfg.e2e = e2eValue;
+    if (serverEditorVisible() && joinedComputer(latestState.status)) {
+      // A joined computer has no editable room credentials. Ordinary changes to
+      // its local name, tags or mode must not replace its independent identity.
+      if (!token && !e2eDirty && cfg.hub === latestState.status.hub && cfg.room === latestState.status.room) {
+        delete cfg.hub;
+        delete cfg.room;
+      } else if (!cfg.hub.trim() || !cfg.room.trim() || !token.trim() || !e2eValue) {
+        setFormStatus('joinedManual', 'bad');
+        return;
+      } else {
+        // Do not have the native shell re-apply the previous server's mode.
+        delete cfg.mode;
+      }
+    }
 
     saving = true;
     renderCodeCopy();
@@ -937,7 +974,7 @@
   }
 
   async function onGenerateE2e() {
-    if (!api || e2eBusy) return;
+    if (!api || e2eBusy || joinedComputer(latestState?.status)) return;
     if (!agentConnected()) {
       setInlineStatus('e2e-status', 'offlineKey', 'bad');
       showToast('agentOffline', 'bad');
@@ -978,9 +1015,12 @@
     if (manage) manage.disabled = applyingCode || saving || e2eBusy;
     var button = $('copy-code-btn');
     if (!button) return;
-    var blocked = latestState?.paused ? 'copyCodePaused'
+    var status = latestState?.status;
+    var blocked = joinedComputer(status) ? 'joinedRestricted'
+      : latestState?.paused ? 'copyCodePaused'
       : !agentConnected() || !latestState.status?.connected ? 'copyCodeOffline'
-      : typeof api?.copyConnectionCode !== 'function' ? 'copyCodeUpgrade' : '';
+      : !supportsComputerInvites(status) || typeof api?.copyConnectionCode !== 'function' ? 'copyCodeUpgrade'
+      : !status.encrypted ? 'copyCodeEncrypt' : '';
     if (applyingCode || saving || e2eBusy) copyResult = '';
     button.disabled = Boolean(blocked || copyingCode || applyingCode || saving || e2eBusy);
     button.textContent = t(copyingCode ? 'copyingCode' : 'copyCode');
@@ -1004,46 +1044,24 @@
     renderCodeCopy();
   }
 
-  /**
-   * Parse a connection code of the form
-   *   aiomne://<host>[:port][/prefix]?room=<room>&token=<token>[&e2e=<secret>]
-   * and accept wss:// / ws:// URLs with the same query parameters.
-   * Returns { hub, room, token, e2e } or throws an Error with a UI-ready reason.
-   */
+  // The legacy parameter names keep the signed renderer compatible with
+  // installed shells. Only the invitation marker and one-time token are valid.
   function parseConnectionCode(text) {
     var raw = String(text || '').trim();
     if (!raw) throw new Error('codeEmpty');
+    if (!/^(?:aiomne|wss?):\/\/[^/?#]/.test(raw) || /[\s\\]/.test(raw)) throw new Error('codeInvalid');
+    if (raw.includes('#')) throw new Error('codeFragment');
     var url;
     try {
-      url = new URL(raw);
+      url = new URL(raw.replace(/^aiomne:\/\//, 'wss://'));
     } catch (err) {
       throw new Error('codeInvalid');
     }
-    var scheme = String(url.protocol || '').toLowerCase();
-    var hubScheme;
-    if (scheme === 'aiomne:' || scheme === 'aideskhive:' || scheme === 'fleetkit:') hubScheme = 'wss';
-    else if (scheme === 'wss:') hubScheme = 'wss';
-    else if (scheme === 'ws:') hubScheme = 'ws';
-    else throw new Error('codeScheme');
-    if (url.username || url.password) throw new Error('codeCredentials');
-    var host = url.hostname;
-    if (!host) throw new Error('codeHost');
-    if (raw.includes('#')) throw new Error('codeFragment');
-    var room = (url.searchParams.get('room') || '').trim();
-    var token = (url.searchParams.get('token') || '').trim();
-    var e2e = (url.searchParams.get('e2e') || '').trim();
-    if (!room) throw new Error('codeRoom');
-    if (!token || /^\*+$/.test(token)) throw new Error('codeToken');
-    if (e2e.length > 0 && e2e.length < E2E_MIN_LENGTH) {
-      throw new Error('codeKey');
-    }
-    if (e2e.length > E2E_MAX_LENGTH) throw new Error('codeKey');
-    return {
-      hub: hubScheme + '://' + url.host + url.pathname.replace(/\/+$/, ''),
-      room: room,
-      token: token,
-      e2e: e2e,
-    };
+    if (url.username || url.password || /^[^:]+:\/\/[^/?]*@/.test(raw)) throw new Error('codeCredentials');
+    if (url.protocol === 'ws:' && !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) throw new Error('codeScheme');
+    var match = /^\?room=aiomne-join-v1&token=(join1\.[\w-]{22}\.[\w-]{43})$/.exec(url.search);
+    if (!match) throw new Error('codeInvalid');
+    return { hub: url.origin + url.pathname.replace(/\/+$/, ''), room: 'aiomne-join-v1', token: match[1] };
   }
 
   async function onApplyCode() {
@@ -1053,6 +1071,10 @@
       markInvalid('f-connect-code', false);
       setInlineStatus(statusId, 'offlineCode', 'bad');
       showToast('agentOffline', 'bad');
+      return;
+    }
+    if (!supportsComputerInvites(latestState.status)) {
+      setInlineStatus(statusId, 'copyCodeUpgrade', 'bad');
       return;
     }
     var parsed;
@@ -1065,32 +1087,24 @@
     }
     markInvalid('f-connect-code', false);
     setApplyBusy(true);
-    var patch = { hub: parsed.hub, room: parsed.room, token: parsed.token };
-    if (parsed.e2e) patch.e2e = parsed.e2e;
-    else {
-      var current = await agentRequest('getConfig');
-      if (!current?.ok || !current.config) {
-        setApplyBusy(false);
-        setInlineStatus(statusId, 'loadFailed', 'bad', explain(current?.error));
-        return;
-      }
-      if (current.config.hasE2e || current.config.e2e) {
-        var confirmed = await openModal({ title: 'confirmPlainCode', body: 'plainCodeWarning', confirmLabel: 'apply', danger: true });
-        if (!confirmed) {
-          setApplyBusy(false);
-          return;
-        }
-        patch.e2e = '';
-      }
+    var before = latestState.status;
+    var confirmed = await openModal({
+      title: 'joinComputer', subject: new URL(parsed.hub).host, body: 'joinAccess', confirmLabel: 'apply',
+    });
+    var after = latestState?.status;
+    if (!confirmed || !agentConnected() || !supportsComputerInvites(after) || before.id !== after.id ||
+        before.hub !== after.hub || before.room !== after.room) {
+      setApplyBusy(false);
+      if (confirmed) setInlineStatus(statusId, 'codeFailed', 'bad');
+      return;
     }
     setInlineStatus(statusId, 'codeSaving', 'warn');
-    var res = await agentRequest('saveConfig', patch);
+    var res = await agentRequest('saveConfig', parsed);
     setApplyBusy(false);
     if (!res || !res.ok) {
-      var message = explain(res?.error);
       markInvalid('f-connect-code', true);
-      setInlineStatus(statusId, 'codeFailed', 'bad', message);
-      showToast('codeFailed', 'bad', message);
+      setInlineStatus(statusId, 'codeFailed', 'bad');
+      showToast('codeFailed', 'bad');
       return;
     }
     setInputValue('f-token', '');
@@ -1142,7 +1156,8 @@
   function syncPairing(repaintOnly) {
     var status = latestState?.status;
     var hub = webAddress((status?.hub || '').replace(/^ws/, 'http'));
-    var disabled = !agentConnected() || latestState.paused || !status?.connected ? 'pairOffline'
+    var disabled = joinedComputer(status) ? 'joinedRestricted'
+      : !agentConnected() || latestState.paused || !status?.connected ? 'pairOffline'
       : !status.encrypted ? 'pairEncryption' : typeof api?.manageDevices !== 'function' ? 'pairUpgrade' : '';
     var scope = JSON.stringify([status?.hub, status?.room, status?.id]);
     if (pairing && (scope !== pairing.scope || disabled)) resetPairing();
@@ -1183,22 +1198,28 @@
       row.className = 'pair-row';
       var label = document.createElement('div');
       var title = document.createElement('strong');
-      var name = (device.name || t('pairUnnamed')) + ' · ' + device.id.slice(0, 6);
+      var computer = device.name?.startsWith('[AIOmne-PC] ');
+      var labelText = computer ? t('pairComputer', device.name.slice('[AIOmne-PC] '.length)) : device.name || t('pairUnnamed');
+      var name = labelText + ' · ' + device.id.slice(0, 6);
       title.textContent = name;
       var detail = document.createElement('small');
       detail.textContent = device.pairedAt
         ? t('pairReady', t(device.online ? 'connected' : 'offline'), deviceTime(device.pairedAt))
         : t('pairPending', deviceTime(device.expiresAt));
       label.append(title, detail);
-      var mode = $('pair-mode').cloneNode(true);
-      mode.removeAttribute('id');
-      mode.setAttribute('aria-label', name + ' · ' + t('pairMode'));
-      mode.value = device.mode;
-      mode.addEventListener('change', function () {
-        var selected = mode.value;
+      row.append(label);
+      if (!computer) {
+        var mode = $('pair-mode').cloneNode(true);
+        mode.removeAttribute('id');
+        mode.setAttribute('aria-label', name + ' · ' + t('pairMode'));
         mode.value = device.mode;
-        if (selected !== device.mode) void deviceAction({ action: 'update', id: device.id, mode: selected });
-      });
+        mode.addEventListener('change', function () {
+          var selected = mode.value;
+          mode.value = device.mode;
+          if (selected !== device.mode) void deviceAction({ action: 'update', id: device.id, mode: selected });
+        });
+        row.append(mode);
+      }
       var revoke = document.createElement('button');
       revoke.type = 'button';
       revoke.className = 'btn btn--danger';
@@ -1206,7 +1227,7 @@
       revoke.addEventListener('click', function () {
         void deviceAction({ action: 'revoke', id: device.id }, name);
       });
-      row.append(label, mode, revoke);
+      row.append(revoke);
       list.appendChild(row);
     });
   }
@@ -1251,7 +1272,8 @@
       })) return;
       if (pairing !== state) return;
       if (revoking && !await openModal({
-        title: 'pairRemove', body: 'pairRemoveHint', subject: name, confirmLabel: 'pairRevoke', danger: true,
+        title: 'pairRemove', body: state.devices.some(d => d.id === request.id && d.name?.startsWith('[AIOmne-PC] '))
+          ? 'pairRemoveComputer' : 'pairRemoveHint', subject: name, confirmLabel: 'pairRevoke', danger: true,
       })) return;
       if (request.mode && request.mode !== 'plan' && !await openModal({
         title: request.mode === 'bypass' ? 'confirmBypass' : 'confirmEdit',
@@ -1298,7 +1320,7 @@
 
   async function enablePairingEncryption() {
     var status = latestState?.status;
-    if (!status?.connected || status.encrypted || $('pair-enable').disabled) return;
+    if (!status?.connected || joinedComputer(status) || status.encrypted || $('pair-enable').disabled) return;
     if (!await openModal({ title: 'pairEnable', body: 'pairEnableHint', confirmLabel: 'pairEnable' })) return;
     $('pair-enable').disabled = true;
     try {

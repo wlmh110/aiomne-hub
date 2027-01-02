@@ -39,6 +39,7 @@ test('real op validation, active FIFO, same-name images and image-only queue pro
   const raw = [img('YWJj'), img('ZGVm')];
   const params = { provider: 'codex', id, text: '', attachments: raw };
   const server = { ready: true, generation: 1, dispose: () => {}, request: async (method: string, params: unknown) => {
+    if (method === 'thread/queue/list') return { data: [] };
     calls.push({ method, params });
     return { turn: { id: 'next' }, turnId: 'active' };
   } };

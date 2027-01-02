@@ -625,14 +625,14 @@ export class AiRegistry {
 
   /* ------------------------------------------------------------ ai.send */
 
-  async send(args: AiSendArgs): Promise<AiSendData> {
+  async send(args: AiSendArgs, allowIdleHandoff = false): Promise<AiSendData> {
     const adapter = this.byId.get(args.provider);
     if (!adapter) throw new AgentError('UNSUPPORTED', `unknown AI provider: ${args.provider}`);
     if (!adapter.capabilities.send) await adapter.ensureCapabilities?.();
     if (!adapter.capabilities.send || !adapter.send) {
       throw new AgentError('UNSUPPORTED', `provider ${args.provider} does not support ai.send (read-only in this phase)`);
     }
-    const data = await adapter.send(args, (event) => this.emitSessionEvent(args.provider, args.id, event));
+    const data = await adapter.send(args, (event) => this.emitSessionEvent(args.provider, args.id, event), allowIdleHandoff);
     return data;
   }
 

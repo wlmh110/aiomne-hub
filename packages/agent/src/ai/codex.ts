@@ -312,6 +312,8 @@ interface PendingWrite {
   args: AiSendArgs;
   at: number;
   emit: AiLiveEmit;
+  /** The linked desktop accepted unsubscribe, not necessarily unloaded yet. */
+  handoff?: true;
 }
 
 interface QueuedTurn extends Pick<AiQueueArgs, 'text' | 'attachments' | 'model' | 'effort'> {
@@ -329,7 +331,12 @@ interface NativeMessage {
 }
 
 function writerConflict(error: unknown): boolean {
-  return error instanceof CodexAppServerError && /already has an active writer/i.test(error.message);
+  return error instanceof CodexAppServerError && !error.timeout && /already has an active writer/i.test(error.message);
+}
+
+function queueMethodMissing(error: unknown): boolean {
+  return error instanceof CodexAppServerError && !error.timeout &&
+    (error.code === -32601 || (error.code === -32600 && /unknown variant|unknown method|method not found/i.test(error.message)));
 }
 
 export class CodexAdapter implements AiProviderAdapter {
@@ -393,7 +400,9 @@ export class CodexAdapter implements AiProviderAdapter {
   /** Observed desktop submissions are display-only. Never adopt them as writes. */
   private observedQueues = new Map<string, QueueSnapshot>();
   private queueReads = new Map<string, Promise<void>>();
-  /** Only unsupported versions and per-turn overrides use this local fallback. */
+  /** A delivery poll is not a competing send. Only its own thread waits for it. */
+  private readonly nativePolls = new Map<string, Promise<void>>();
+  /** Keep a single revocable message while a writer is being released. */
   private pendingWrites = new Map<string, PendingWrite>();
   /** Serialize send, retry, cancel and transfer decisions for one thread. */
   private sending = new Set<string>();
@@ -450,6 +459,7 @@ export class CodexAdapter implements AiProviderAdapter {
       attach: appServer,
       queueAttachments: appServer,
       queueModelSwitch: appServer,
+      resumeCodexQueue: appServer,
       modelSwitch: appServer,
       sessionModelSwitch: appServer,
       createModelSwitch: appServer,
@@ -1522,6 +1532,14 @@ export class CodexAdapter implements AiProviderAdapter {
     const pendingQuestions = this.pendingQuestions(id).length;
     const pendingApprovals = this.pendingApprovals(id).length;
     const approvalNotice = !pendingApprovals && this.isWaitingApproval(id);
+    const desktop = desktopApprovals.writerState(id);
+    const busy = this.activeTurns.has(id) || summary.status === 'active' || !!aiControl.get(PROVIDER, id);
+    const owns = this.activeTurns.has(id) || (this.appServerResumed.has(id) && !this.releasingWriters.has(id));
+    const codexWriter = held?.handoff && !busy && !desktop && Date.now() - held.at < 90_000
+      ? 'releasing' : owns ? 'agent' : desktop ? 'desktop' : undefined;
+    const canReleaseDesktop = desktop === 'idle' && !busy && !owns && !held && !native &&
+      !pendingQuestions && !pendingApprovals && !approvalNotice && !summary.archived &&
+      summary.kind !== 'subagent' && !this.writerBusy(id);
     return {
       ...summary,
       control: { ...summary.control, ...this.liveSettings.get(id), ...desktopApprovals.settings(id) },
@@ -1532,6 +1550,8 @@ export class CodexAdapter implements AiProviderAdapter {
         ...(approvalNotice && { approvalNotice: true }),
       } : {}),
       desktopApprovalsConnected: desktopApprovals.connected,
+      ...(codexWriter && { codexWriter }),
+      ...(canReleaseDesktop && { canReleaseDesktop: true }),
       queued: native + (held ? 1 : 0) + (this.queuedTurns.get(id)?.length ?? 0),
       ...(held ? { waitingForWriter: true, pendingId: held.pendingId } : {}),
       ...(native ? { nativeQueued: native } : {}),
@@ -2084,7 +2104,7 @@ export class CodexAdapter implements AiProviderAdapter {
    * threads it has loaded. `excludeTurns` keeps the resume cheap (no history
    * hydration — AIOmne reads history from the transcript files).
    */
-  private async resumeAppServerThread(appServer: CodexAppServer, id: string, timeout = 60_000): Promise<void> {
+  private async resumeAppServerThread(appServer: CodexAppServer, id: string, timeout = 60_000): Promise<boolean> {
     const releasing = this.releasingWriters.get(id);
     if (releasing) {
       await releasing;
@@ -2100,12 +2120,19 @@ export class CodexAdapter implements AiProviderAdapter {
       this.closeInputs();
       this.sessionEmits.clear();
     }
-    if (this.appServerResumed.has(id)) return;
+    if (this.appServerResumed.has(id)) return !this.activeTurns.has(id);
     try {
-      const result = await appServer.request('thread/resume', { threadId: id, excludeTurns: true }, timeout);
+      const result = await appServer.request<{ thread?: { id?: string; status?: { type?: string } } }>(
+        'thread/resume', { threadId: id, excludeTurns: true }, timeout);
+      if (this.disposed || this.appServer !== appServer || this.appServerResumedGeneration !== appServer.generation ||
+          (result?.thread?.id && result.thread.id !== id)) {
+        throw new AgentError('BUSY', '未能确认恢复的是原会话，消息未发送。请刷新后重试。', true);
+      }
       this.captureSettings(id, result);
       this.lastControlAt = Date.now();
       this.trackWriter(id);
+      // Resuming a thread may itself consume an older native submission.
+      return result?.thread?.status?.type !== 'active' && !this.activeTurns.has(id);
     } catch (error) {
       // A timed-out resume may still have loaded the thread in this process.
       if (error instanceof CodexAppServerError && error.timeout) this.scheduleAppServerRetire();
@@ -2164,17 +2191,40 @@ export class CodexAdapter implements AiProviderAdapter {
     return release;
   }
 
-  private nativeQueueCount(id: string): number {
+  private nativeQueueCount(id: string, missing = 0): number {
     // A successful GROUP BY omits empty queues. A stale snapshot must not
     // keep a writer alive after the final native submission was consumed.
     const counts = readQueueCounts(CODEX_HOME);
-    return counts ? counts.get(id) ?? 0 : this.visibleNativeQueue(id).length;
+    return counts ? counts.get(id) ?? 0 : this.visibleNativeQueue(id).length || missing;
   }
 
-  private writerBusy(id: string): boolean {
+  /** A temporarily unreadable index isn't proof of an empty queue. Ask for a
+   * single item only when the normal SQLite fast path cannot answer. */
+  private async hasBacklog(server: CodexAppServer | null, id: string): Promise<boolean> {
+    const count = this.nativeQueueCount(id, -1);
+    if (count >= 0 || !server) return count > 0;
+    try {
+      return !await this.queueEmpty(server, id);
+    } catch (error) {
+      if (queueMethodMissing(error)) return false;
+      throw new AgentError('BUSY', '暂时无法核对 Codex 的排队顺序，本条未发送。请刷新后再试。', true);
+    }
+  }
+
+  /** Only a *loaded* writer can start the native queue. A foreign read may
+   * project a running turn as interrupted, so this is never a grant to write. */
+  private async interruptedQueue(server: CodexAppServer, id: string): Promise<boolean> {
+    try {
+      const result = await server.request<{ data?: { status?: string }[] }>(
+        'thread/turns/list', { threadId: id, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' }, 3500);
+      return result.data?.[0]?.status === 'interrupted';
+    } catch { return false; }
+  }
+
+  private writerBusy(id: string, allowPending = false): boolean {
     return this.activeTurns.has(id) || this.endedDuringStart.has(id) || this.sending.has(id) ||
       this.steering.has(id) || this.awaitingSettings.has(id) || this.waitingApproval.has(id) ||
-      this.pendingWrites.has(id) || !!this.queuedTurns.get(id)?.length ||
+      (!allowPending && this.pendingWrites.has(id)) || !!this.queuedTurns.get(id)?.length ||
       [...this.inputs.values()].some(input => input.id === id) ||
       [...this.approvalRequests.values()].some(request => request.sessionId === id) ||
       [...this.answering].some(key => key.startsWith(id + ':'));
@@ -2185,7 +2235,7 @@ export class CodexAdapter implements AiProviderAdapter {
     const current = () => server === this.appServer && server.generation === generation &&
       !this.disposed && (this.appServerResumed.has(id) || this.interruptedWriters.has(id));
     if (!current()) return;
-    if (this.writerBusy(id)) return this.scheduleWriterRelease(id);
+    if (this.writerBusy(id, this.pendingWrites.has(id) && this.nativeQueueCount(id) > 0)) return this.scheduleWriterRelease(id);
     try {
       // A turn may already have started from Codex's shared queue. Confirm
       // the server is idle and recheck local control ops after the await.
@@ -2193,7 +2243,12 @@ export class CodexAdapter implements AiProviderAdapter {
         'thread/read', { threadId: id, includeTurns: false }, 4000);
       if (!current()) return;
       const status = info.thread?.status?.type;
-      if (this.writerBusy(id) || status === 'active' || this.nativeQueueCount(id) > 0) {
+      // Codex deliberately stops polling after an interrupt. A persisted,
+      // paused queue must not make this helper keep the writer indefinitely.
+      const queued = status === 'idle' && this.nativeQueueCount(id) > 0;
+      const paused = queued && await this.interruptedQueue(server, id);
+      if (!current()) return;
+      if (this.writerBusy(id, paused) || status === 'active' || (queued && !paused)) {
         this.scheduleWriterRelease(id);
         return;
       }
@@ -2463,6 +2518,52 @@ export class CodexAdapter implements AiProviderAdapter {
     }
   }
 
+  /** Acquire the original thread, even if the queue came from a different
+   * client. A resume can start the oldest submission, never skip ahead of it.
+   * Only a definite refusal of thread/resume may be retried. */
+  private async acquireForSend(server: CodexAppServer, id: string, ref: CodexFileRef | undefined,
+    backlog: boolean, emit: AiLiveEmit): Promise<boolean> {
+    const generation = server.generation;
+    const current = () => !this.disposed && this.appServer === server && server.generation === generation;
+    const canRetry = () => ref && !backlog && !ref.catalog?.archived &&
+      ref.catalog?.threadSource !== 'subagent' && ref.catalog?.threadSource !== 'guardian_review' &&
+      !ref.catalog?.open && !this.states.get(id)?.openTurn && !this.handoffBusy(id) && !desktopApprovals.writerState(id) &&
+      !this.nativeQueueCount(id);
+    const previous = this.sessionEmits.get(id);
+    if (backlog && !previous) this.sessionEmits.set(id, emit);
+    try {
+      const delays = [300, 700, 1400];
+      const deadline = Date.now() + 3200;
+      for (let i = 0; ; i++) {
+        try {
+          const idle = await this.resumeAppServerThread(server, id, i ? 5000 : 60_000);
+          return idle && !backlog;
+        } catch (error) {
+          const delay = delays[i];
+          if (!writerConflict(error)) {
+            // Once an external writer was confirmed, don't fall through to a
+            // second CLI on an unrelated failure in the retry window.
+            if (i) throw this.mapAppServerError(error, 'ai.send');
+            throw error;
+          }
+          const refusedId = /\bthread\s+(\S+)\s+already has an active writer\b/i.exec((error as Error).message)?.[1];
+          if (refusedId && refusedId !== id) throw queueChanged();
+          if (!current()) throw new AgentError('BUSY', 'Codex 连接已变化，消息未发送。请刷新后重试。', true);
+          if (delay === undefined || !canRetry()) throw error;
+          if (!i && ref) await this.refreshTurn(ref);
+          if (Date.now() + delay > deadline || !canRetry()) throw error;
+          await new Promise(resolve => setTimeout(resolve, delay));
+          if (!current()) throw new AgentError('BUSY', 'Codex 连接已变化，消息未发送。请刷新后重试。', true);
+          if (!canRetry() || Date.now() > deadline) throw error;
+        }
+      }
+    } finally {
+      if (backlog && !previous && !this.appServerResumed.has(id) && this.sessionEmits.get(id) === emit) {
+        this.sessionEmits.delete(id);
+      }
+    }
+  }
+
   /** `ai.send` over the runtime protocol: resume the thread, then `turn/start`. */
   private async sendViaAppServer(
     appServer: CodexAppServer,
@@ -2470,8 +2571,16 @@ export class CodexAdapter implements AiProviderAdapter {
     text: string,
     emit: AiLiveEmit,
     opts: { attachments?: AiAttachment[]; model?: string; effort?: string; approvalPolicy?: string; sandbox?: CodexSandboxMode } = {},
-  ): Promise<AiSendData> {
-    await this.resumeAppServerThread(appServer, id);
+    acquire?: { ref?: CodexFileRef; backlog: boolean },
+  ): Promise<AiSendData | undefined> {
+    const idle = acquire ? await this.acquireForSend(appServer, id, acquire.ref, acquire.backlog, emit)
+      : await this.resumeAppServerThread(appServer, id);
+    // A different client can append or start work during resume. Never
+    // attribute that turn to our request or race it with another turn/start.
+    if (!idle || this.activeTurns.has(id)) return;
+    if (await this.hasBacklog(appServer, id) || this.activeTurns.has(id)) return;
+    if (this.disposed || appServer !== this.appServer || !this.appServerResumed.has(id) ||
+        appServer.generation !== this.appServerResumedGeneration) throw queueChanged();
     const inputs = this.messageInputs(text, opts.attachments, 'ai.send');
     // Register the live sink *before* the request: the first turn/started/item
     // notifications can share one stdout chunk with the turn/start response, so
@@ -2493,8 +2602,11 @@ export class CodexAdapter implements AiProviderAdapter {
    * protocol is available; otherwise the phase-2 CLI fallback
    * `codex exec resume <id> --json <text>` (stdout JSONL classified live).
    */
-  async send(args: AiSendArgs, emit: AiLiveEmit): Promise<AiSendData> {
+  async send(args: AiSendArgs, emit: AiLiveEmit, allowIdleHandoff = false): Promise<AiSendData> {
     const id = this.validateSessionId(args.id, 'ai.send');
+    const poll = this.nativePolls.get(id);
+    if (poll) await poll.catch(() => {});
+    if (this.disposed) throw new AgentError('BUSY', '连接已关闭，消息未发送。');
     if (aiControl.get(PROVIDER, id) || this.activeTurns.has(id) || this.sending.has(id)) {
       throw new AgentError('BUSY', `ai.send: a run is already in flight for session ${id}`, true);
     }
@@ -2503,7 +2615,7 @@ export class CodexAdapter implements AiProviderAdapter {
     }
     this.sending.add(id);
     try {
-      return await this.dispatchSend(args, emit);
+      return await this.dispatchSend(args, emit, allowIdleHandoff);
     } finally {
       this.sending.delete(id);
       // A fast turn can finish before its transcript confirmation returns.
@@ -2519,7 +2631,7 @@ export class CodexAdapter implements AiProviderAdapter {
     return { model, effort, approvalPolicy, sandbox, attachments: args.attachments };
   }
 
-  private async dispatchSend(args: AiSendArgs, emit: AiLiveEmit): Promise<AiSendData> {
+  private async dispatchSend(args: AiSendArgs, emit: AiLiveEmit, allowIdleHandoff: boolean): Promise<AiSendData> {
     const id = args.id;
     if (args.attachments?.length) this.validateImages(args.attachments, 'ai.send');
     const text = args.attachments?.length && !args.text ? '' : this.validateText(args.text, 'ai.send');
@@ -2527,7 +2639,8 @@ export class CodexAdapter implements AiProviderAdapter {
     const overrides = Boolean(options.model || options.effort || options.approvalPolicy || options.sandbox);
     // Confirm only when the thread has a durable transcript to check (a test shim
     // has none). Discover it rather than relying on a prior listing.
-    const confirmable = (await this.discover()).some((ref) => ref.id === id);
+    const ref = (await this.discover(false, true)).find((ref) => ref.id === id);
+    const confirmable = !!ref;
     const baseline = this.userMessageBaseline(id);
     // A turn already in flight means the new one is queued behind it and its user
     // message only lands when that turn ends - not a silent loss.
@@ -2535,15 +2648,17 @@ export class CodexAdapter implements AiProviderAdapter {
     let appServerFailure = '';
     const appServer = await this.ensureAppServer();
     if (appServer) this.requireCurrentRuntime(appServer);
-    if (this.nativeQueues.has(id)) {
-      // A second send must stay behind the first even if the owner just exited.
-      // Resuming could start that first message while we are submitting this one.
-      if (!appServer) throw new AgentError('BUSY', 'Codex still has pending input. Check the conversation before resending.', true);
-      return this.queueForWriter(appServer, args, emit, overrides);
+    // The native index is authoritative, including an empty result. The
+    // delivery tracker can lag consumption until its next background poll.
+    const backlog = await this.hasBacklog(appServer, id);
+    if (this.disposed || (appServer && this.appServer !== appServer)) throw queueChanged();
+    if (backlog && !appServer) {
+      throw new AgentError('BUSY', 'Codex 还有排队消息。无法确认队列顺序，本条未发送。', true);
     }
     if (appServer) {
       try {
-        const result = await this.sendViaAppServer(appServer, id, text, emit, options);
+        const result = await this.sendViaAppServer(appServer, id, text, emit, options, { ref, backlog });
+        if (!result) return this.queueForWriter(appServer, args, emit, overrides);
         // Check only direct turns. Queued input may wait for a long-running turn.
         if (confirmable && !hadActiveTurn && !(await this.confirmUserMessage(id, text, baseline, 30_000))) {
           throw new AgentError(
@@ -2559,10 +2674,18 @@ export class CodexAdapter implements AiProviderAdapter {
         // phase-2 CLI path still knows how to resume by name.
         appServerFailure = error.message;
         if (writerConflict(error)) {
+          // Do not unsubscribe a conversation just because it was opened, read,
+          // queued, or viewed via a share. A paired send must first encounter
+          // a real writer conflict, then the owner rechecks idle on its wire.
+          if (allowIdleHandoff && !backlog && ref && desktopApprovals.writerState(id) === 'idle' &&
+              await this.requestIdleHandoff(ref, appServer)) {
+            return this.parkPending(args, emit, true);
+          }
           // The desktop keeps its writer. Let that same process pick up the
           // submission, preserving its approvals, conversation and context.
           return this.queueForWriter(appServer, args, emit, overrides);
         }
+        if (backlog) throw this.mapAppServerError(error, 'ai.send');
         if (!options.model && !options.effort) {
           this.logControl('warn', `app-server send failed before the turn started (${error.message}); using the CLI fallback`);
         }
@@ -2636,7 +2759,7 @@ export class CodexAdapter implements AiProviderAdapter {
     const escaped = JSON.stringify(text).slice(1, -1);
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-      const ref = (await this.discover()).find((candidate) => candidate.id === id);
+      const ref = (await this.discover(false, true)).find((candidate) => candidate.id === id);
       if (ref && !ref.file.endsWith('.zst')) {
         try {
           const size = fs.statSync(ref.file).size;
@@ -3037,8 +3160,9 @@ export class CodexAdapter implements AiProviderAdapter {
     let started = false;
     if (text || pending?.args.attachments?.length) {
       try {
-        await this.sendViaAppServer(appServer, id, text ?? '', (event) => emit(id, event),
+        const result = await this.sendViaAppServer(appServer, id, text ?? '', (event) => emit(id, event),
           pending ? this.turnOptions(pending.args) : {});
+        if (!result) throw new AgentError('BUSY', '分支中已有其他任务，未发送新消息。');
         started = true;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -3844,14 +3968,20 @@ export class CodexAdapter implements AiProviderAdapter {
     const input = this.messageInputs(text, args.attachments, 'ai.queue');
     let submissionId: string | undefined;
     try {
-      const result = await server.request<{ queuedSubmission?: { id?: string } }>('thread/queue/add', {
+      const result = await server.request<{ queuedSubmission?: { id?: string; clientUserMessageId?: string } }>('thread/queue/add', {
         threadId: id, input, clientUserMessageId,
       });
-      submissionId = str(result?.queuedSubmission?.id);
+      const saved = result?.queuedSubmission;
+      if (saved?.clientUserMessageId == null || saved.clientUserMessageId === clientUserMessageId) {
+        submissionId = str(saved?.id);
+      }
     } catch (error) {
-      if (error instanceof CodexAppServerError && error.code !== undefined) {
+      if (error instanceof CodexAppServerError && !error.timeout && error.code !== undefined) {
         // Old releases reject unknown RPCs as "Invalid request" or "Method not found".
-        if (error.code === -32601 || error.code === -32600) return null;
+        if (queueMethodMissing(error)) return null;
+        if (/queue cannot contain more than|queue is full/i.test(error.message)) {
+          throw new AgentError('BUSY', 'Codex 队列已满，本条未发送。请等前面的消息执行后再试。');
+        }
         throw this.mapAppServerError(error, 'ai.send');
       }
     }
@@ -3859,7 +3989,7 @@ export class CodexAdapter implements AiProviderAdapter {
       const queue = await this.readNativeQueue(server, id).catch(() => []);
       submissionId = queue.find((item) => item.clientUserMessageId === clientUserMessageId)?.id;
       if (!submissionId) {
-        throw new AgentError('TIMEOUT', 'Codex queue acknowledgement missing. Check the original conversation before resending.');
+        throw new AgentError('TIMEOUT', '未能确认 Codex 是否已将消息排队。请先核对队列和原会话，避免重复发送。');
       }
     }
     const pending = this.nativeQueues.get(id) ?? [];
@@ -3900,12 +4030,15 @@ export class CodexAdapter implements AiProviderAdapter {
   }
 
   private async refreshNativeQueue(server: CodexAppServer, id: string, pending: NativeMessage[]): Promise<void> {
-    const rows = await this.readNativeQueue(server, id);
-    const queued = new Set(rows.map((item) => item.id));
+    // Avoid fetching every embedded image over RPC on every timer tick.
+    const local = readLocalQueue(CODEX_HOME, id, this.observedQueues.get(id));
+    const snapshot = local ?? { items: (await this.readNativeQueue(server, id, 3500)).map(queuePreviewOf) };
+    if (this.disposed || this.appServer !== server || this.nativeQueues.get(id) !== pending) return;
+    const queued = new Set(snapshot.items.map((item) => item.id));
     const remaining = pending.filter((item) => queued.has(item.id));
     if (remaining.length) this.nativeQueues.set(id, remaining);
     else this.nativeQueues.delete(id);
-    this.rememberRpcQueue(id, rows);
+    this.rememberQueue(id, snapshot);
     for (const item of pending) {
       if (!queued.has(item.id)) this.emitQueue(item.emit, 'queue.dequeue', item.text, 'codex.native', item.id, item.images);
     }
@@ -3913,8 +4046,10 @@ export class CodexAdapter implements AiProviderAdapter {
     // hands the persisted queue to Codex. Never start the queued text again.
     const first = remaining[0];
     if (!first || this.activeTurns.has(id) || this.appServerResumed.has(id) || this.disposed) return;
+    if (await this.interruptedQueue(server, id) || this.disposed || server !== this.appServer ||
+        this.activeTurns.has(id) || this.appServerResumed.has(id)) return;
     this.sessionEmits.set(id, first.emit);
-    await this.resumeAppServerThread(server, id);
+    await this.resumeAppServerThread(server, id, 5000);
     this.scheduleAppServerRetire();
   }
 
@@ -3925,14 +4060,76 @@ export class CodexAdapter implements AiProviderAdapter {
     });
   }
 
+  private async requestIdleHandoff(ref: CodexFileRef, server: CodexAppServer): Promise<boolean> {
+    const { id, catalog } = ref;
+    const state = this.states.get(id);
+    if (catalog?.archived || catalog?.threadSource === 'subagent' || catalog?.threadSource === 'guardian_review' ||
+        state?.subagent || state?.threadSource === 'subagent' || state?.threadSource === 'guardian_review' ||
+        this.spawned.has(id)) return false;
+    await desktopApprovals.refresh();
+    if (this.disposed || this.appServer !== server || desktopApprovals.writerState(id) !== 'idle' ||
+        this.appServerResumed.has(id) || this.releasingWriters.has(id) || this.steering.has(id) ||
+        this.awaitingSettings.has(id) || this.stopping.has(id) || this.pendingWrites.has(id) ||
+        this.queuedTurns.get(id)?.length || this.nativeQueues.has(id) || this.nativeQueueCount(id) ||
+        this.handoffBusy(id)) return false;
+    try {
+      return await desktopApprovals.releaseIdle(id);
+    } catch {
+      // The private RPC never carries a message or starts a turn. Report an
+      // uncertain handoff and leave the draft intact, without a second write.
+      throw new AgentError('TIMEOUT', '未能确认桌面端是否已释放会话，消息未发送。请刷新后重试。');
+    }
+  }
+
+  private handoffBusy(id: string): boolean {
+    return this.activeTurns.has(id) || !!aiControl.get(PROVIDER, id) || !!desktopApprovals.activeTurnId(id) ||
+      this.isWaitingApproval(id) || !!this.pendingApprovals(id).length || !!this.pendingQuestions(id).length ||
+      [...this.answering].some(key => key.startsWith(id + ':'));
+  }
+
+  private async queueEmpty(server: CodexAppServer, id: string): Promise<boolean> {
+    const page = await server.request<{ data?: unknown[]; nextCursor?: string | null }>(
+      'thread/queue/list', { threadId: id, limit: 1 }, 4_000);
+    return Array.isArray(page?.data) && page.data.length === 0 && page.nextCursor == null;
+  }
+
+  /** Unsubscribe is only a receipt. Never skip the writer check, overtake a
+   * native submission, or call turn/start for a thread that became active. */
+  private async acceptHandoff(server: CodexAppServer, id: string): Promise<boolean> {
+    await desktopApprovals.refresh();
+    if (this.handoffBusy(id) || this.nativeQueues.has(id) || desktopApprovals.writerState(id) ||
+        !await this.queueEmpty(server, id)) return false;
+    if (this.disposed || this.appServer !== server || this.handoffBusy(id)) return false;
+    await this.resumeAppServerThread(server, id, 5_000);
+    if (this.handoffBusy(id) || !await this.queueEmpty(server, id)) return false;
+    const check = await server.request<{ thread?: { id?: string; status?: { type?: string; activeFlags?: unknown[] } } }>(
+      'thread/read', { threadId: id, includeTurns: false }, 4_000);
+    const status = check?.thread?.status;
+    return !this.disposed && this.appServer === server && this.appServerResumed.has(id) &&
+      this.appServerResumedGeneration === server.generation && check?.thread?.id === id &&
+      status?.type === 'idle' && (status.activeFlags === undefined ||
+        (Array.isArray(status.activeFlags) && !status.activeFlags.length)) && !this.handoffBusy(id);
+  }
+
   /** One local fallback per thread. Keep the original sink for replies and approvals. */
-  private parkPending(args: AiSendArgs, emit: AiLiveEmit): AiSendData {
+  private parkPending(args: AiSendArgs, emit: AiLiveEmit, handoff = false): AiSendData {
     const { id, text } = args;
+    if (this.disposed) throw new AgentError('BUSY', '连接已关闭，消息未发送。');
     const pendingId = randomUUID();
-    this.pendingWrites.set(id, { pendingId, args, emit, at: Date.now() });
+    this.pendingWrites.set(id, { pendingId, args, emit, at: Date.now(), ...(handoff && { handoff: true as const }) });
     this.watchPendingWrites();
+    if (handoff) {
+      // The linked runtime can unload immediately. Slower versions are covered
+      // by the usual retry loop, which only retries acquisition, never turn/start.
+      setTimeout(() => {
+        if (this.pendingWrites.get(id)?.pendingId === pendingId && !this.disposed) {
+          void this.drainPendingWrites(id).catch(() => this.logControl('warn', 'idle handoff check failed'));
+        }
+      }, 350).unref();
+    }
     this.emitQueue(emit, 'queue.enqueue', text, 'codex.writer', pendingId, args.attachments?.length);
-    return { provider: PROVIDER, id, started: false, queued: true, pendingId, via: 'codex: waiting for thread writer' };
+    return { provider: PROVIDER, id, started: false, queued: true, pendingId,
+      ...(handoff && { handoffPending: true }), via: 'codex: waiting for thread writer' };
   }
 
   private getPending(id: string, pendingId: string): PendingWrite {
@@ -3953,6 +4150,72 @@ export class CodexAdapter implements AiProviderAdapter {
   async cancelQueued({ id, pendingId }: AiCancelQueuedArgs): Promise<AiCancelQueuedData> {
     this.removePending(id, this.getPending(id, pendingId));
     return { cancelled: true };
+  }
+
+  /** Only a paired, explicit continue operation can restart an interrupted
+   * queue. No replay of messages, drawer reads and background polls stay passive. */
+  async resumeCodexQueue(id: string, queueId: string, queueVersion: string, emit: AiLiveEmit) {
+    id = this.validateSessionId(id, 'ai.resumeCodexQueue');
+    await this.nativePolls.get(id)?.catch(() => {});
+    if (this.disposed || this.sending.has(id) || this.steering.has(id) || this.stopping.has(id) || this.handoffBusy(id)) {
+      throw new AgentError('BUSY', '会话正在处理其他请求，请刷新后再试。');
+    }
+    this.sending.add(id);
+    try {
+      const server = await this.ensureAppServer();
+      if (!server) throw new AgentError('UNSUPPORTED', '请在原客户端继续 Codex 队列。');
+      const generation = server.generation;
+      const check = () => {
+        if (this.disposed || server !== this.appServer || !server.ready || server.generation !== generation ||
+            this.stopping.has(id) || this.handoffBusy(id)) throw queueChanged();
+      };
+      const checkHead = async () => {
+        const local = readLocalQueue(CODEX_HOME, id, this.observedQueues.get(id));
+        const items = local?.items ?? (await this.readNativeQueue(server, id, 4000)).map(queuePreviewOf);
+        const first = queueGroupItems('native', items)[0];
+        if (!first || first.id !== queueId || first.queueVersion !== queueVersion) throw queueChanged();
+        check();
+      };
+      await checkHead();
+      if (!await this.interruptedQueue(server, id)) throw queueChanged();
+      check();
+      try {
+        if (!await this.resumeAppServerThread(server, id, 15_000)) throw queueChanged();
+      } catch (error) {
+        if (writerConflict(error)) {
+          throw new AgentError('BUSY', '原客户端仍占用会话，队列保持暂停。可在原客户端继续，或待它释放后再试。');
+        }
+        throw this.mapAppServerError(error, 'ai.resumeCodexQueue');
+      }
+      check();
+      const info = await server.request<{ thread?: { id?: string; status?: { type?: string } } }>(
+        'thread/read', { threadId: id, includeTurns: false }, 4000);
+      if (info.thread?.id !== id || info.thread.status?.type !== 'idle' ||
+          !await this.interruptedQueue(server, id)) throw queueChanged();
+      await checkHead();
+      check();
+      if (!this.appServerResumed.has(id)) throw queueChanged();
+      this.requireCurrentRuntime(server);
+      this.sessionEmits.set(id, emit);
+      this.lastControlAt = Date.now();
+      try {
+        // Name the verified head. A racing consumer must not make the next
+        // queued message the target of this request.
+        const result = await server.request<{ turn?: { id?: string } }>(
+          'thread/queue/start', { threadId: id, queuedSubmissionId: queueId }, 15_000);
+        const turnId = str(result?.turn?.id);
+        if (turnId) return { id, turnId };
+      } catch (error) {
+        if (queueMethodMissing(error)) throw new AgentError('UNSUPPORTED', '当前 Codex 版本需要在原客户端继续队列。');
+        if (error instanceof CodexAppServerError && !error.timeout && error.code !== undefined) {
+          throw this.mapAppServerError(error, 'ai.resumeCodexQueue');
+        }
+      }
+      throw new AgentError('TIMEOUT', '未收到启动确认。请核对会话和队列，避免重复发送。');
+    } finally {
+      this.sending.delete(id);
+      if (!this.activeTurns.has(id)) this.scheduleWriterRelease(id);
+    }
   }
 
   async updateQueue(args: AiUpdateQueueArgs): Promise<AiUpdateQueueData> {
@@ -4063,11 +4326,11 @@ export class CodexAdapter implements AiProviderAdapter {
     this.pendingTimer.unref?.();
   }
 
-  private async drainPendingWrites(): Promise<void> {
+  private async drainPendingWrites(onlyId?: string): Promise<void> {
     if (this.drainingPending || this.disposed) return;
     this.drainingPending = true;
     try {
-      const ids = new Set([...this.nativeQueues.keys(), ...this.pendingWrites.keys()]);
+      const ids = new Set(onlyId ? [onlyId] : [...this.nativeQueues.keys(), ...this.pendingWrites.keys()]);
       if (!ids.size) return;
       const server = await this.ensureAppServer();
       if (!server || this.disposed) return;
@@ -4077,7 +4340,9 @@ export class CodexAdapter implements AiProviderAdapter {
         try {
           const native = this.nativeQueues.get(id);
           if (native) {
-            await this.refreshNativeQueue(server, id, native);
+            const poll = this.refreshNativeQueue(server, id, native);
+            this.nativePolls.set(id, poll);
+            try { await poll; } finally { this.nativePolls.delete(id); }
             if (this.nativeQueues.has(id)) continue;
           }
           const item = this.pendingWrites.get(id);
@@ -4086,12 +4351,21 @@ export class CodexAdapter implements AiProviderAdapter {
             this.removePending(id, item, 'Codex writer wait expired after 6 hours. The message was not sent.');
             continue;
           }
+          // A per-turn model override must stay behind an interrupted native
+          // queue, without reacquiring the writer on every timer tick.
+          if (this.nativeQueueCount(id) && await this.interruptedQueue(server, id)) continue;
+          if (this.disposed || server !== this.appServer || this.pendingWrites.get(id) !== item) continue;
           // A failed resume is safe to retry. Once turn/start is attempted
           // the outcome can be ambiguous, so do not replay a failed request.
-          await this.resumeAppServerThread(server, id);
-          if (this.disposed || this.activeTurns.has(id)) continue;
+          if (item.handoff) {
+            if (!await this.acceptHandoff(server, id)) continue;
+          } else {
+            if (!await this.resumeAppServerThread(server, id, 5000)) continue;
+          }
+          if (this.disposed || this.activeTurns.has(id) || this.pendingWrites.get(id) !== item) continue;
           try {
-            await this.sendViaAppServer(server, id, item.args.text, item.emit, this.turnOptions(item.args));
+            const sent = await this.sendViaAppServer(server, id, item.args.text, item.emit, this.turnOptions(item.args));
+            if (!sent) continue;
             this.removePending(id, item);
           } catch (error) {
             this.removePending(id, item, `Codex queued send failed: ${(error as Error).message}`);
@@ -4263,6 +4537,9 @@ export class CodexAdapter implements AiProviderAdapter {
   /** Dispatch immediately on idle threads, otherwise append to the local next-turn FIFO. */
   async queue(args: AiQueueArgs, emit: AiLiveEmit): Promise<AiQueueData> {
     const id = this.validateSessionId(args.id, 'ai.queue');
+    const poll = this.nativePolls.get(id);
+    if (poll) await poll.catch(() => {});
+    if (this.disposed) throw new AgentError('BUSY', '连接已关闭，消息未发送。');
     const attachments = args.attachments?.map((image) => ({ ...image }));
     if (attachments?.length) this.validateImages(attachments, 'ai.queue');
     const text = attachments?.length && !args.text ? '' : this.validateText(args.text, 'ai.queue');
@@ -4425,7 +4702,7 @@ export class CodexAdapter implements AiProviderAdapter {
             this.discoverCache = null;
             return { provider: PROVIDER, id, interrupted: outcome === 'interrupted', active: true, outcome, via: 'Codex desktop' };
           }
-          throw new AgentError('UNSUPPORTED', '网页未控制此回合。若已由 Codex 桌面端接手，请在原客户端停止，或先连接桌面联动。');
+          throw new AgentError('UNSUPPORTED', '此回合由原客户端执行，请在该客户端中断。');
         }
         if (this.pendingWrites.has(id) || this.nativeQueues.has(id)) {
           throw new AgentError('BUSY', '消息已交给 Codex 队列。未发出的消息可在队列中取消，已开始的任务请在执行它的客户端停止。');

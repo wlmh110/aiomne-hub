@@ -14,13 +14,14 @@ type Peer = { id: string; key: string; pid: number; home: string };
 type Command = { op: 'list' } | { op: 'decide'; args: AiApproveArgs } |
   { op: 'answer'; args: AiAnswerArgs } |
   { op: 'interrupt'; id: string; turnId: string } |
+  { op: 'releaseIdle'; id: string; ticket: string } |
   ({ op: 'model'; id: string } & DesktopModel) |
   { op: 'settings'; id: string; mode: AiCodexApprovalMode; current: AiCodexApprovalSettings };
 type Snapshot = {
   items: AiPendingApproval[];
   questions?: DesktopQuestion[];
   modelSwitch?: boolean;
-  threads?: Array<{ id: string; settings: AiCodexApprovalSettings; activeTurnId?: string }>;
+  threads?: Array<{ id: string; settings: AiCodexApprovalSettings; activeTurnId?: string; releaseTicket?: string }>;
   waiting?: string[];
 };
 type Reply = Snapshot & {
@@ -29,6 +30,7 @@ type Reply = Snapshot & {
   updated?: { id: string; settings: AiCodexApprovalSettings };
   modelUpdated?: { id: string } & DesktopModel;
   stopped?: { id: string; turnId: string; outcome: DesktopTurnEnd | 'notActive' };
+  release?: { id: string; released: boolean };
   rejected?: boolean;
   timeout?: boolean;
   restricted?: boolean;
@@ -88,6 +90,17 @@ export async function listenDesktopApprovals(broker: DesktopApprovalBroker, dir 
         threads: broker.threads(), waiting: broker.waitingIds(),
         ...(broker.canUpdateModel && { modelSwitch: true }) });
       if (req?.op === 'list') return reply(snapshot());
+      if (req?.op === 'releaseIdle') {
+        const { id, ticket } = req;
+        if (typeof id !== 'string' || typeof ticket !== 'string' ||
+            Object.keys(req).some(k => !['op', 'id', 'ticket'].includes(k))) return reply({ ...snapshot(), rejected: true });
+        socket.setTimeout(6500);
+        void broker.releaseIdle(id, ticket, () => !socket.destroyed && socket.writable).then(
+          released => reply({ ...snapshot(), release: { id, released } }),
+          error => reply({ ...snapshot(), rejected: true, timeout: error instanceof AgentError && error.code === 'TIMEOUT' }),
+        );
+        return;
+      }
       if (req?.op === 'answer') {
         socket.setTimeout(6500);
         void broker.answer(req.args).then(
@@ -196,6 +209,7 @@ export class DesktopApprovals {
   private epoch = 0;
   private read?: Promise<void>;
   private at = 0;
+  private discoveryComplete = false;
   constructor(private readonly enabled: () => boolean, private readonly dir = defaultDirectory()) {}
 
   get connected() { return this.enabled() && this.peers.size > 0; }
@@ -252,6 +266,32 @@ export class DesktopApprovals {
     if (!this.connected) return;
     const owners = this.owners(id);
     if (owners.length === 1) return owners[0]?.threads?.find(t => t.id === id)?.activeTurnId;
+  }
+
+  /** Only a single peer that actually observed idle can offer a handoff.
+   * Older peers remain usable for approvals but cannot release a writer. */
+  writerState(id: string): 'idle' | 'held' | undefined {
+    if (!this.connected) return;
+    const owners = this.owners(id);
+    if (this.list(id).length || this.questions(id).length || this.hasWaitingApproval(id)) return 'held';
+    if (!owners.length) return;
+    const rows = owners.length === 1 ? owners[0]?.threads?.filter(row => row.id === id) : undefined;
+    const writer = rows?.length === 1 ? rows[0] : undefined;
+    return this.discoveryComplete && !writer?.activeTurnId && typeof writer?.releaseTicket === 'string' &&
+      writer.releaseTicket.length > 0 ? 'idle' : 'held';
+  }
+
+  async releaseIdle(id: string): Promise<boolean> {
+    if (!this.enabled()) return false;
+    await this.refresh(true);
+    if (!this.at || this.writerState(id) !== 'idle') return false;
+    const owner = this.owners(id)[0]!;
+    const ticket = owner.threads!.find(row => row.id === id)!.releaseTicket!;
+    const reply = await exchange(this.dir, owner.peer, { op: 'releaseIdle', id, ticket });
+    this.apply(owner.peer, reply);
+    if (reply.timeout) throw new AgentError('TIMEOUT', '未确认桌面端已释放空闲会话。');
+    if (reply.rejected || reply.release?.id !== id) throw new AgentError('BUSY', '桌面连接已变化，未确认会话释放。');
+    return this.enabled() && reply.release.released === true && !this.writerState(id);
   }
 
   async interrupt(id: string, expectedTurnId: string): Promise<DesktopTurnEnd | 'notActive'> {
@@ -338,6 +378,7 @@ export class DesktopApprovals {
 
   private async scan(epoch: number) {
     const next = new Map<string, Connection>();
+    let complete = true;
     const names = await fs.promises.readdir(this.dir).catch(() => [] as string[]);
     await Promise.all(names.filter(n => /^[a-f0-9]{64}\.json$/.test(n)).map(async name => {
       try {
@@ -345,11 +386,13 @@ export class DesktopApprovals {
         if (!valid(peer.id) || !valid(peer.key) || name !== peer.id + '.json' || peer.home !== home() ||
             !Number.isSafeInteger(peer.pid) || peer.pid < 1) return;
         process.kill(peer.pid, 0); // Liveness check only, never signal or stop the desktop.
-        const { items, questions, threads, waiting, modelSwitch } = await exchange(this.dir, peer, { op: 'list' });
+        const { items, questions, threads, waiting, modelSwitch } = await exchange(this.dir, peer, { op: 'list' })
+          .catch(error => { complete = false; throw error; });
         next.set(peer.id, { peer, items, questions, threads, waiting, modelSwitch });
       } catch { /* Incomplete discovery or stopped desktop. Never replay an old prompt. */ }
     }));
     if (this.epoch !== epoch) return;
+    this.discoveryComplete = complete;
     this.peers = next;
     this.at = Date.now();
   }

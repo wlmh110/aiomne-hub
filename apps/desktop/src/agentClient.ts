@@ -11,7 +11,7 @@
  *   GET  /config   -> { hub, room, name, tags, mode }  (token masked)
  *   POST /config   -> same fields, persists and reconnects
  *   POST /mode     -> { mode: "plan" | "edit" | "bypass" }
- *   POST /connection-code -> a code for the active session, main process only
+ *   POST /connection-code -> a single-use computer invitation, main process only
  *   GET  /metrics  -> one MetricsSample
  *
  * Everything stays on loopback, in the Electron main process. It is never
@@ -137,6 +137,8 @@ function normalizeStatus(raw: RawStatus): AgentStatus {
     mode: isAgentMode(raw.mode) ? raw.mode : 'plan',
     editRestricted: asRecord(raw.caps)?.['mode.editRestricted'] === 1,
     encrypted: asRecord(raw.caps)?.e2e === 1,
+    canInvite: asRecord(raw.caps)?.['agent.invite'] === 1,
+    joined: asRecord(raw.caps)?.['agent.joined'] === 1 || /^joined-[\w-]{22}$/.test(asString(raw.id)),
     connected: raw.connected === true,
     configured: typeof raw.configured === 'boolean' ? raw.configured : undefined,
   };
@@ -399,12 +401,17 @@ export class AgentClient {
   /** Only called when the user explicitly requests a clipboard copy. */
   async getConnectionCode(): Promise<string> {
     const { port, token } = await this.readToken();
-    const { code } = await requestJson<{ code: string }>({ port, token, method: 'POST', pathname: '/connection-code', body: {} });
-    if (!/^(aiomne|wss?):\/\//.test(code) || /[\s#]/.test(code) || !URL.canParse(code)) {
+    const { code } = await requestJson<{ code: string }>({
+      port, token, method: 'POST', pathname: '/connection-code', body: {}, timeoutMs: 15000,
+    });
+    // Never copy an older agent's reusable token, even if it restarted after the status check.
+    const address = code.replace(/^aiomne:\/\//, 'wss://');
+    if (!/^(?:aiomne|wss?):\/\/[^\s/?#@\\]+(?:\/[^\s?#\\]*)?\?room=aiomne-join-v1&token=join1\.[\w-]{22}\.[\w-]{43}$/.test(code) ||
+        !URL.canParse(address)) {
       throw new LocalAgentError('invalid', 'Invalid connection code');
     }
-    const url = new URL(code);
-    if (!url.hostname || url.username || url.password || !url.searchParams.get('room') || !url.searchParams.get('token')) {
+    const url = new URL(address);
+    if (url.protocol === 'ws:' && !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) {
       throw new LocalAgentError('invalid', 'Invalid connection code');
     }
     return code;
@@ -432,7 +439,14 @@ export class AgentClient {
     if (typeof cfg.e2e === 'string') body.e2e = cfg.e2e.trim();
     // Ask the agent to mint a fresh secret; it answers with the new value.
     if (cfg.generateE2e === true) body.generateE2e = true;
-    const raw = await requestJson<unknown>({ port, token, method: 'POST', pathname: '/config', body, timeoutMs: 8000 });
+    const joining = cfg.room === 'aiomne-join-v1';
+    const raw = await requestJson<unknown>({
+      port, token, method: 'POST', pathname: '/config', body, timeoutMs: joining ? 20000 : 8000,
+    }).catch(error => {
+      // Failed invitations must never be echoed into the desktop log ring.
+      if (joining) throw new LocalAgentError('http', 'Could not redeem the computer invitation');
+      throw error;
+    });
     const envelope = asRecord(raw);
     const candidate = envelope && envelope.config !== undefined ? envelope.config : raw;
     if (looksLikeConfig(candidate)) return normalizeConfig(candidate as RawConfig);

@@ -11,6 +11,8 @@ const { inflateSync } = require('node:zlib');
 
 const dist = path.resolve(__dirname, '../dist');
 const main = path.join(dist, 'main.js');
+const invitationToken = 'join1.' + 'a'.repeat(22) + '.' + 'b'.repeat(43);
+const invitationQuery = '?room=aiomne-join-v1&token=' + invitationToken;
 const noop = () => {};
 
 const agentDir = path.join('/test-home', '.aiomne');
@@ -190,8 +192,8 @@ test('a manual check completes while dashboard polling is paused', async () => {
   assert.equal(reads, count);
 });
 
-test('connection code only reaches the main-process clipboard after an explicit request', async () => {
-  const code = 'aiomne://example.org/base?room=test&token=fixture';
+test('computer invitations only reach the main-process clipboard after an explicit request', async () => {
+  const code = 'aiomne://example.org/base' + invitationQuery;
   const copied = [];
   let requests = 0, rejectStatus;
   const clipboard = { writeText: text => copied.push(text) };
@@ -200,7 +202,7 @@ test('connection code only reaches the main-process clipboard after an explicit 
     if (rejectStatus) throw Object.assign(new Error(code), { status: rejectStatus });
     return code;
   };
-  const { handlers } = await start('win32', { getConnectionCode, clipboard });
+  const { handlers } = await start('win32', { getConnectionCode, clipboard, getStatus: () => ({ connected: true, canInvite: true }) });
   const copy = handlers['aiomne:copyConnectionCode'];
   assert.equal(requests, 0);
   const logs = JSON.stringify(handlers['aiomne:getLogs']());
@@ -219,6 +221,10 @@ test('connection code only reaches the main-process clipboard after an explicit 
   assert.equal((await copy()).error.kind, 'offline');
   const offline = await start('darwin', { connected: false, getConnectionCode, clipboard });
   assert.equal((await offline.handlers['aiomne:copyConnectionCode']()).error.kind, 'offline');
+  for (const status of [{ connected: true }, { connected: true, canInvite: true, joined: true }]) {
+    const blocked = await start('win32', { getConnectionCode, clipboard, getStatus: () => status });
+    assert.equal((await blocked.handlers['aiomne:copyConnectionCode']()).error.kind, 'unsupported');
+  }
   assert.equal(requests, 5);
 });
 
@@ -226,7 +232,7 @@ test('connection export uses an authenticated loopback POST and redacts error re
   const { AgentClient } = await import(pathToFileURL(path.join(dist, 'agentClient.js')).href);
   let status = 200;
   let caps;
-  const code = 'ws://[::1]:8787/prefix?room=sample&token=fixture';
+  let code = 'ws://[::1]:8787/prefix' + invitationQuery;
   const server = http.createServer(async (req, res) => {
     if (req.url === '/status') {
       res.writeHead(200).end(JSON.stringify({ ok: true, configured: false, connected: false, caps }));
@@ -252,10 +258,17 @@ test('connection export uses an authenticated loopback POST and redacts error re
   const legacy = await client.getStatus();
   assert.equal(legacy.configured, false);
   assert.equal(legacy.editRestricted, false);
-  caps = { 'mode.editRestricted': 1 };
+  caps = { 'mode.editRestricted': 1, 'agent.invite': 1, 'agent.joined': 1 };
   assert.equal((await client.getStatus()).editRestricted, true);
+  assert.equal((await client.getStatus()).canInvite, true);
+  assert.equal((await client.getStatus()).joined, true);
   assert.equal((await client.getConfig()).hasToken, false);
   assert.equal(await client.getConnectionCode(), code);
+  for (const bad of ['aiomne://example.org?room=main&token=fixture', 'ws://example.org' + invitationQuery,
+    code + '&e2e=private', code + '#fragment', 'aiomne://user@example.org' + invitationQuery]) {
+    code = bad;
+    await assert.rejects(client.getConnectionCode(), err => err.kind === 'invalid' && !err.message.includes('fixture'));
+  }
   status = 409;
   await assert.rejects(client.getConnectionCode(), err => err.status === 409 && !err.message.includes('fixture'));
 });
@@ -404,7 +417,7 @@ test('desktop pairing shows an invitation only while pending, with confirmed cha
   assert.match(fields['pair-status'].textContent, /端到端加密/);
   assert.equal(fields['pair-enable'].hidden, false);
   fields['pair-enable'].click();
-  assert.match(fields['modal-body'].textContent, /相同密钥/);
+  assert.match(fields['modal-body'].textContent, /一次性邀请/);
   window.inspect.closeModal(false);
   await tick();
   assert.equal(requests.length, 0);
@@ -451,6 +464,16 @@ test('desktop pairing shows an invitation only while pending, with confirmed cha
   window.inspect.closeModal(true);
   await tick();
   assert.deepEqual(requests.at(-1), { action: 'revoke', id });
+  devices = [{ ...device, name: '[AIOmne-PC] Laptop', pairedAt: Date.now() }];
+  fields['pair-refresh'].click();
+  await tick();
+  assert.equal(row().length, 2, 'no remote mode selector for a computer');
+  assert.match(row()[0].children[0].textContent, /电脑.*Laptop/);
+  row()[1].click();
+  assert.match(fields['modal-body'].textContent, /电脑/);
+  window.inspect.closeModal(true);
+  await tick();
+  assert.deepEqual(requests.at(-1), { action: 'revoke', id });
   fields['pair-create'].click();
   await tick();
   expire();
@@ -461,6 +484,10 @@ test('desktop pairing shows an invitation only while pending, with confirmed cha
   paint(true, 'wss://new.example');
   assert.equal(fields['pair-invite'].hidden, true);
   assert.equal(fields['pair-qr'].src, undefined);
+  window.inspect.applyState({ phase: 'connected', status: { connected: true, encrypted: true, joined: true } }, true);
+  assert.equal(fields['pair-fields'].disabled, true);
+  assert.equal(fields['pair-refresh'].disabled, true);
+  assert.match(fields['pair-status'].textContent, /管理电脑/);
 });
 
 test('the local update API validates requests, responses and the running version separately', async t => {
@@ -626,13 +653,13 @@ test('a local-only desktop offers setup without blocking local settings or requi
   const messages = [];
   let focused = false, saved;
   const fields = {
-    'conn-label': {}, 'hub-pill': { dataset: {} }, 'hub-url': {}, 'save-btn': {}, 'copy-code-btn': {},
+    modal: {}, 'conn-label': {}, 'hub-pill': { dataset: {} }, 'hub-url': {}, 'save-btn': {}, 'copy-code-btn': {},
     'code-editor': {}, 'server-fields': {}, 'manage-server-btn': { setAttribute: noop },
     'f-token': { value: '' }, 'banner-action': {}, 'form-status': { dataset: {} },
     'f-connect-code': { value: '', classList: { toggle: noop }, focus() { focused = true; } },
     'overview-banner': { dataset: {}, querySelector: selector => fields[selector.slice(1)] },
   };
-  const state = { phase: 'connected', status: { configured: false, connected: false, hub: 'ws://localhost' } };
+  const state = { phase: 'connected', status: { configured: false, connected: false, canInvite: true, hub: 'ws://localhost' } };
   const window = {
     aiomne: {
       async getState() { return state; },
@@ -655,7 +682,7 @@ test('a local-only desktop offers setup without blocking local settings or requi
   };
   const source = fs.readFileSync(path.join(dist, 'renderer/renderer.js'), 'utf8');
   vm.runInNewContext(source.replace('window.aiomneGoPage =',
-    'window.inspect = { applyState, onApplyCode, onSave, page: () => currentPage }; window.aiomneGoPage ='),
+    'window.inspect = { applyState, onApplyCode, onSave, closeModal, page: () => currentPage }; window.aiomneGoPage ='),
     { window, document, navigator: {}, URL });
   const ui = window.inspect;
   ui.applyState(state);
@@ -675,10 +702,14 @@ test('a local-only desktop offers setup without blocking local settings or requi
   await ui.onSave();
   assert.equal(saved.token, undefined);
   assert.ok(messages.includes('savedLocal') && !messages.includes('reconnecting'));
-  fields['f-connect-code'].value = 'aiomne://example.org?room=main&token=fixture';
-  await ui.onApplyCode();
+  fields['f-connect-code'].value = 'aiomne://example.org' + invitationQuery;
+  const applying = ui.onApplyCode();
+  ui.closeModal(true);
+  await applying;
   assert.equal(saved.hub, 'wss://example.org');
-  assert.equal(saved.token, 'fixture');
+  assert.equal(saved.token, invitationToken);
+  assert.equal(saved.room, 'aiomne-join-v1');
+  assert.ok(!('e2e' in saved));
   assert.equal(fields['f-connect-code'].value, '');
   assert.equal(fields['overview-banner'].hidden, true);
   assert.equal(fields['hub-pill'].textContent, 'hubOffline');
@@ -805,9 +836,23 @@ test('a configured desktop hides inputs until requested and keeps manual edits a
   assert.equal(fields['code-editor'].hidden, false);
   await ui.onSave();
   assert.equal(saves.length, 2);
+  manage.click();
+  status.joined = true;
+  status.hub = 'wss://example.org/proxy';
+  window.aiomne.getConfig = async () => ({ ok: true, config: { ...status, hasE2e: true, e2e: '' } });
+  ui.applyState(state);
+  manage.click();
+  await new Promise(setImmediate);
+  assert.equal(fields['copy-code-btn'].disabled, true);
+  fields['f-room'].value = 'new-room';
+  await ui.onSave();
+  assert.equal(saves.length, 2, 'room changes require a complete replacement configuration');
+  fields['f-room'].value = 'main';
+  await ui.onSave();
+  assert.deepEqual(Object.keys(saves[2]).sort(), ['mode', 'name', 'tags']);
 });
 
-test('renderer exports the active connection without submitting drafts and imports URL prefixes safely', async () => {
+test('renderer permits one-time invitations with supported agents and keeps drafts safe', async () => {
   const fields = {
     'copy-code-btn': {}, 'copy-code-status': { dataset: {} }, 'connect-code-status': { dataset: {} },
     'f-connect-code': { value: 'draft', classList: { toggle: noop } }, 'f-token': { value: 'pending' },
@@ -827,7 +872,7 @@ test('renderer exports the active connection without submitting drafts and impor
   vm.runInNewContext(source.replace('window.aiomneGoPage =', `
     window.inspect = {
       parseConnectionCode, onCopyCode, onApplyCode, confirm: yes => modalResolve(yes),
-      state: (connected, paused) => { latestState = { phase: 'connected', status: { connected }, paused }; renderCodeCopy(); },
+      state: (connected, paused, attrs = {}) => { latestState = { phase: 'connected', status: { connected, encrypted: true, ...attrs }, paused }; renderCodeCopy(); },
     };
     window.aiomneGoPage =`), { window, document, URL });
   const ui = window.inspect;
@@ -836,30 +881,45 @@ test('renderer exports the active connection without submitting drafts and impor
     assert.equal(fields['copy-code-btn'].disabled, true);
     await ui.onCopyCode();
   }
-  ui.state(true, false);
+  for (const attrs of [{}, { version: '0.2.1' }, { canInvite: false, version: '1.1.1' },
+    { caps: {}, version: '1.1.1' }, { version: '0.2.2', id: 'joined-' + 'x'.repeat(22) },
+    { caps: { 'agent.invite': 1, 'agent.joined': 1 } }, { canInvite: true, encrypted: false }]) {
+    ui.state(true, false, attrs);
+    assert.equal(fields['copy-code-btn'].disabled, true);
+    await ui.onCopyCode();
+  }
+  ui.state(true, false, { version: '0.2.2' });
   await Promise.all([ui.onCopyCode(), ui.onCopyCode()]);
   assert.equal(copies, 1);
   assert.equal(fields['copy-code-status'].textContent, 'copiedCode');
   assert.equal(fields['f-connect-code'].value, 'draft');
   assert.equal(fields['f-token'].value, 'pending');
   assert.equal(saved, undefined);
-  const code = 'aiomne://example.org:8443/path/?room=main&token=a%2Bb';
+  const code = 'aiomne://example.org:8443/path/' + invitationQuery;
   assert.equal(ui.parseConnectionCode(code).hub, 'wss://example.org:8443/path');
-  assert.equal(ui.parseConnectionCode(code).token, 'a+b');
-  assert.equal(ui.parseConnectionCode('ws://[::1]/proxy?room=x&token=y').hub, 'ws://[::1]/proxy');
+  assert.equal(ui.parseConnectionCode(code).token, invitationToken);
+  assert.equal(ui.parseConnectionCode('ws://[::1]/proxy' + invitationQuery).hub, 'ws://[::1]/proxy');
   assert.throws(() => ui.parseConnectionCode(code + '#fragment'), /codeFragment/);
-  assert.throws(() => ui.parseConnectionCode(code.replace('a%2Bb', '********')), /codeToken/);
   assert.throws(() => ui.parseConnectionCode(code.replace('example.org', 'name@example.org')), /codeCredentials/);
-  fields['f-connect-code'].value = code;
-  for (const answer of [false, true]) {
-    const apply = ui.onApplyCode();
-    await new Promise(setImmediate);
-    assert.equal(fields.modal.hidden, false);
-    assert.equal(saved, undefined);
-    ui.confirm(answer);
-    await apply;
+  for (const invalid of ['aiomne://example.org?room=main&token=fixture', code + '&e2e=secret',
+    code + '&token=extra', code.replace('aiomne:', 'ws:'), code.replace('join1.', 'join1.!')]) {
+    assert.throws(() => ui.parseConnectionCode(invalid));
   }
-  assert.equal(saved.e2e, '');
+  fields['f-connect-code'].value = code;
+  ui.state(true, false, { version: '0.2.1' });
+  await ui.onApplyCode();
+  assert.equal(saved, undefined);
+  ui.state(true, false, { caps: { 'agent.invite': 1, 'agent.joined': 1 } });
+  const cancelled = ui.onApplyCode();
+  assert.equal(fields.modal.hidden, false);
+  ui.confirm(false);
+  await cancelled;
+  assert.equal(saved, undefined);
+  const accepting = ui.onApplyCode();
+  ui.confirm(true);
+  await accepting;
+  assert.equal(fields.modal.hidden, true);
+  assert.deepEqual({ ...saved }, { hub: 'wss://example.org:8443/path', room: 'aiomne-join-v1', token: invitationToken });
 });
 
 test('system language refreshes the tray and renderer, even with Agent reporting paused', async () => {

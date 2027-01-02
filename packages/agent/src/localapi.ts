@@ -86,7 +86,7 @@ export interface LocalApiRuntime {
   devices?(request: Record<string, unknown>): Promise<DesktopDevices>;
   config(): LocalConfig;
   /** Return null until the current connection is authenticated. */
-  connectionCode(): string | null;
+  connectionCode(): string | null | Promise<string | null>;
   /** Persist to ~/.aiomne/agent.json and reconnect to the (new) hub. */
   applyConfig(patch: LocalConfigPatch): Promise<LocalConfig>;
   setMode(mode: AgentMode): Promise<void>;
@@ -278,11 +278,15 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
   if (exporting && req.method === 'POST') {
+    if (runtime.status().caps['agent.joined']) {
+      sendJson(res, 403, { ok: false, code: 'MODE_DENIED', error: 'Only owner computers can issue invitations' });
+      return;
+    }
     let code: string | null;
     try {
-      code = runtime.connectionCode();
+      code = await runtime.connectionCode();
     } catch {
-      sendJson(res, 422, { ok: false, code: 'INVALID_CONNECTION', error: 'Cannot export these connection settings' });
+      sendJson(res, 422, { ok: false, code: 'INVALID_CONNECTION', error: 'Computer invitation unavailable' });
       return;
     }
     if (!code) {
@@ -335,7 +339,9 @@ export function startLocalApi(runtime: LocalApiRuntime, opts: { port?: number } 
         return;
       }
       const err = toFleetError(e);
-      const status = e instanceof AgentError && e.code === 'BAD_REQUEST' ? 400 : e instanceof AgentError && e.code === 'NOT_FOUND' ? 404 : 500;
+      const status = e instanceof AgentError && e.code === 'BAD_REQUEST' ? 400 :
+        e instanceof AgentError && e.code === 'MODE_DENIED' ? 403 :
+        e instanceof AgentError && e.code === 'NOT_FOUND' ? 404 : 500;
       sendJson(res, status, { ok: false, code: err.code, error: err.message });
     });
   };

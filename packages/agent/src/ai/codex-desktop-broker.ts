@@ -12,9 +12,23 @@ import { asRecord, str } from './util.js';
 type WireId = string | number;
 type Frame = Record<string, unknown>;
 type WriteReply = (response: { id: WireId; result: Frame }) => Promise<void>;
-type WriteControl = (request: { id: string; method: 'thread/settings/update' | 'turn/interrupt'; params: Frame }) => Promise<void>;
+type ReleaseStep = 'thread/read' | 'thread/queue/list' | 'thread/unsubscribe';
+type WriteControl = (request: { id: string; method: 'thread/settings/update' | 'turn/interrupt' | ReleaseStep; params: Frame }) => Promise<void>;
 const settingsPrefix = 'aiomne-settings:';
 const interruptPrefix = 'aiomne-interrupt:';
+const releasePrefix = 'aiomne-release:';
+
+interface Release {
+  rpc: string;
+  step: ReleaseStep;
+  receive: (result?: Frame) => void;
+  stop: (error?: AgentError) => void;
+}
+
+function explicitlyIdle(status: Frame | undefined): boolean {
+  return status?.type === 'idle' &&
+    (status.activeFlags === undefined || (Array.isArray(status.activeFlags) && !status.activeFlags.length));
+}
 
 export type DesktopTurnEnd = 'interrupted' | 'completed' | 'failed';
 interface Interrupt {
@@ -115,17 +129,20 @@ export class DesktopApprovalBroker {
   private readonly updates = new Map<string, Update>();
   private readonly activeTurns = new Map<string, string>();
   private readonly interrupts = new Map<string, Interrupt>();
+  private readonly idle = new Map<string, string>();
+  private readonly releases = new Map<string, Release>();
   // Keep outstanding private IDs after a timeout. A late reply still belongs
   // to the bridge and must never be mistaken for a desktop response.
   private readonly ownRequests = new Map<string, string>();
 
   constructor(private readonly write: WriteReply, private readonly writeControl?: WriteControl,
-    private readonly timeoutMs = 5_000) {}
+    private readonly timeoutMs = 5_000, private readonly clearWire = () => true) {}
 
   threads() {
     return [...this.loaded].map(([id, settings]) => {
       const activeTurnId = this.activeTurns.get(id);
-      return { id, settings: { ...settings }, ...(activeTurnId ? { activeTurnId } : {}) };
+      return { id, settings: { ...settings }, ...(activeTurnId ? { activeTurnId } : {}),
+        ...(!this.releases.has(id) && this.canRelease(id) && { releaseTicket: this.idle.get(id) }) };
     });
   }
 
@@ -148,8 +165,12 @@ export class DesktopApprovalBroker {
     if (![...this.nativeOnly.values()].some(other => other.id === id)) this.waiting.delete(id);
   }
 
-  mayContainPrivateResponse(line: Buffer): boolean {
-    if (!this.ownRequests.size || (!line.includes(settingsPrefix) && !line.includes(interruptPrefix))) return false;
+  shouldInspectLargeResponse(line: Buffer): boolean {
+    // A desktop resume may include a very large history. Observe its reply
+    // to close the matching operation, never suppress it on account of size.
+    if (this.desktopRequests.size && line.includes('"id"')) return true;
+    if (!this.ownRequests.size ||
+        (!line.includes(settingsPrefix) && !line.includes(interruptPrefix) && !line.includes(releasePrefix))) return false;
     for (const id of this.ownRequests.keys()) if (line.includes('"' + id + '"')) return true;
     return false;
   }
@@ -160,6 +181,10 @@ export class DesktopApprovalBroker {
   }
 
   private detach(id: string): void {
+    const release = this.releases.get(id);
+    // thread/closed may precede the unsubscribe response. It is not an ACK.
+    if (release?.step !== 'thread/unsubscribe') release?.stop();
+    this.idle.delete(id);
     for (const [key, row] of this.inputs) if (row.id === id) this.resolved(key, id);
     this.loaded.delete(id);
     this.activeTurns.delete(id);
@@ -175,9 +200,12 @@ export class DesktopApprovalBroker {
 
   private status(id: string, value: unknown): void {
     const status = asRecord(value);
+    this.idle.delete(id);
+    if (status?.type !== 'notLoaded' && !explicitlyIdle(status)) this.releases.get(id)?.stop();
     if (!status) return;
     if (status.type === 'notLoaded' || status.type === 'systemError') return this.detach(id);
     if (status.type !== 'idle' && status.type !== 'active') return;
+    if (explicitlyIdle(status) && !this.released.has(id)) this.idle.set(id, randomUUID());
     this.attach(id);
     if (status.type === 'idle') this.activeTurns.delete(id);
     if (status.type === 'active' && Array.isArray(status.activeFlags) && status.activeFlags.includes('waitingOnApproval')) {
@@ -215,7 +243,7 @@ export class DesktopApprovalBroker {
   private async requestSettings<T>(id: string, params: Frame, read: (raw: Frame) => T | undefined): Promise<T> {
     const send = this.writeControl;
     if (!threadId(id) || !this.loaded.has(id) || !send) throw new AgentError('NOT_FOUND', '该会话未在当前桌面连接加载。');
-    if (this.updates.has(id) || this.ownRequests.size >= 128 ||
+    if (this.releases.has(id) || this.updates.has(id) || this.ownRequests.size >= 128 ||
         [...this.desktopRequests.values()].some(v => v.method === 'thread/settings/update' && v.thread === id)) {
       throw new AgentError('BUSY', '桌面端正在更新设置，请稍后刷新。');
     }
@@ -246,6 +274,79 @@ export class DesktopApprovalBroker {
       const failed = () => update.finish(new AgentError('BUSY', '桌面连接已变化，请刷新核实设置。'));
       try { void send({ id: rpc, method: 'thread/settings/update', params: { ...params, threadId: id } }).catch(failed); }
       catch { failed(); }
+    });
+  }
+
+  private canRelease(id: string): boolean {
+    return !!this.writeControl && this.loaded.has(id) && this.idle.has(id) &&
+      !this.activeTurns.has(id) && !this.waiting.has(id) && !this.updates.has(id) && !this.interrupts.has(id) &&
+      ![...this.pending.values()].some(row => row.approval.id === id) &&
+      ![...this.nativeOnly.values()].some(row => row.id === id) &&
+      ![...this.inputs.values()].some(row => row.id === id) &&
+      ![...this.desktopRequests.values()].some(row => row.thread === id || (!row.thread && row.method === 'thread/resume')) &&
+      ![...this.ownRequests.values()].includes(id);
+  }
+
+  /** An explicit send encountered a writer conflict. Never resume, start a
+   * turn, accept an approval or transmit any transcript on this connection. */
+  async releaseIdle(id: string, ticket: string, connected = () => true): Promise<boolean> {
+    const send = this.writeControl;
+    if (!send || !threadId(id) || this.releases.has(id) || this.idle.get(id) !== ticket || !this.canRelease(id)) return false;
+    return new Promise<boolean>((resolve, reject) => {
+      const current = () => this.releases.get(id) === release;
+      const timeout = () => release.stop(new AgentError('TIMEOUT', '未确认桌面端已释放空闲会话。'));
+      const deadline = Date.now() + this.timeoutMs;
+      const timer = setTimeout(timeout, this.timeoutMs);
+      const request = (method: ReleaseStep) => {
+        if (!current()) return;
+        if (Date.now() >= deadline) return timeout();
+        if (!connected() || !this.clearWire() || this.idle.get(id) !== ticket ||
+            !this.canRelease(id) || this.ownRequests.size >= 128) return release.stop();
+        const params = method === 'thread/read' ? { threadId: id, includeTurns: false }
+          : method === 'thread/queue/list' ? { threadId: id, limit: 1 } : { threadId: id };
+        const rpc = releasePrefix + randomUUID();
+        release.step = method;
+        release.rpc = rpc;
+        this.ownRequests.set(rpc, id);
+        const failed = () => release.stop(new AgentError('BUSY', '桌面连接已变化，未确认空闲会话释放。'));
+        try { void send({ id: rpc, method, params }).catch(failed); } catch { failed(); }
+      };
+      const release: Release = {
+        rpc: '', step: 'thread/read',
+        stop: error => {
+          if (!current()) return;
+          this.releases.delete(id);
+          clearTimeout(timer);
+          if (error) reject(error);
+          else resolve(false);
+        },
+        receive: result => {
+          if (Date.now() >= deadline) return timeout();
+          if (!result || !connected()) return release.stop();
+          // Let adjoining lifecycle frames invalidate the attempt before
+          // writing the next request. A return to idle cannot revive it.
+          if (release.step === 'thread/read') {
+            const thread = asRecord(result.thread);
+            if (thread?.id !== id || !explicitlyIdle(asRecord(thread.status))) return release.stop();
+            queueMicrotask(() => request('thread/queue/list'));
+          } else if (release.step === 'thread/queue/list') {
+            if (!Array.isArray(result.data) || result.data.length || result.nextCursor != null) return release.stop();
+            queueMicrotask(() => request('thread/unsubscribe'));
+          } else {
+            if (result.status !== 'unsubscribed') return release.stop();
+            queueMicrotask(() => {
+              if (!current()) return;
+              if (!connected() || (this.loaded.has(id) && this.idle.get(id) !== ticket)) return release.stop();
+              this.releases.delete(id);
+              clearTimeout(timer);
+              this.detach(id);
+              resolve(true);
+            });
+          }
+        },
+      };
+      this.releases.set(id, release);
+      request('thread/read');
     });
   }
 
@@ -289,6 +390,11 @@ export class DesktopApprovalBroker {
     const thread = typeof key === 'string' ? this.ownRequests.get(key) : undefined;
     if (thread && typeof key === 'string') {
       this.ownRequests.delete(key);
+      const release = this.releases.get(thread);
+      if (release?.rpc === key) {
+        release.receive('error' in message ? undefined : asRecord(message.result));
+        return false;
+      }
       const interrupt = this.interrupts.get(thread);
       if (interrupt?.rpc === key) {
         if ('error' in message || !asRecord(message.result)) {
@@ -308,11 +414,12 @@ export class DesktopApprovalBroker {
     }
     const req = this.desktopRequests.get(key);
     this.desktopRequests.delete(key);
-    if (!req || 'error' in message || req.method === 'thread/settings/update') return true;
+    if (!req || 'error' in message || !['thread/start', 'thread/fork', 'thread/resume'].includes(req.method)) return true;
     const result = asRecord(message.result);
     const item = asRecord(result?.thread);
     const id = item?.id;
     if (!threadId(id) || (req.method === 'thread/resume' && req.thread !== id)) return true;
+    this.releases.get(id)?.stop();
     this.attach(id);
     this.loaded.set(id, codexSettingsOf(result));
     this.status(id, item?.status);
@@ -335,6 +442,13 @@ export class DesktopApprovalBroker {
       this.receipts.delete(message.id);
       this.resolved(message.id);
       if (!params) return;
+      const requested = str(params.threadId) ?? str(params.conversationId);
+      if (requested) {
+        this.releases.get(requested)?.stop();
+        // This also guards native requests a future Codex sends that cannot
+        // yet be represented by approval or question cards.
+        this.idle.delete(requested);
+      }
       try {
         if (method === 'item/tool/requestUserInput') {
           const { threadId: id, itemId, turnId } = params;
@@ -369,6 +483,7 @@ export class DesktopApprovalBroker {
       return;
     }
     if (!threadId(thread)) return;
+    if (method !== 'thread/closed' && method !== 'thread/status/changed') this.releases.get(thread)?.stop();
     if (method === 'thread/started') {
       const item = asRecord(params.thread);
       if (item?.id !== thread) return;
@@ -388,6 +503,7 @@ export class DesktopApprovalBroker {
     }
     if (method === 'turn/started') {
       this.attach(thread);
+      this.idle.delete(thread);
       const turnId = asRecord(params.turn)?.id ?? params.turnId;
       if (threadId(turnId) && (params.turnId == null || params.turnId === turnId)) this.activeTurns.set(thread, turnId);
       else this.activeTurns.delete(thread);
@@ -432,12 +548,19 @@ export class DesktopApprovalBroker {
     if (!wireId(id)) return true;
     if ('method' in message) {
       const method = str(message.method);
-      const thread = asRecord(message.params)?.threadId;
+      const params = asRecord(message.params);
+      const thread = params?.threadId ?? params?.conversationId;
+      if (threadId(thread)) {
+        this.releases.get(thread)?.stop();
+        if (method === 'thread/resume' || method === 'turn/start') this.idle.delete(thread);
+      }
+      else if (method === 'thread/resume') for (const release of this.releases.values()) release.stop();
       this.desktopRequests.delete(id);
       if (typeof id === 'string') {
         const collision = this.ownRequests.get(id);
         if (collision) {
           this.ownRequests.delete(id);
+          this.releases.get(collision)?.stop();
           const interrupt = this.interrupts.get(collision);
           if (interrupt?.rpc === id) interrupt.finish(new AgentError('BUSY', '桌面请求冲突，请在原客户端确认或停止任务。'));
           const update = this.updates.get(collision);
@@ -445,12 +568,16 @@ export class DesktopApprovalBroker {
         }
       }
       if (method === 'thread/unsubscribe' && threadId(thread)) this.detach(thread);
-      if (method === 'thread/start' || method === 'thread/fork' ||
-          (threadId(thread) && (method === 'thread/resume' || method === 'thread/settings/update'))) {
+      if (method && (method === 'thread/start' || method === 'thread/fork' || method === 'thread/resume' || threadId(thread))) {
         if (method === 'thread/settings/update' && threadId(thread)) {
           this.updates.get(thread)?.finish(new AgentError('BUSY', '桌面端同时修改了设置，请刷新后确认。'));
         }
-        if (this.desktopRequests.size >= 256) this.desktopRequests.delete(this.desktopRequests.keys().next().value!);
+        if (this.desktopRequests.size >= 256) {
+          const oldest = this.desktopRequests.keys().next().value!;
+          const lost = this.desktopRequests.get(oldest);
+          if (lost?.thread) this.idle.delete(lost.thread);
+          this.desktopRequests.delete(oldest);
+        }
         this.desktopRequests.set(id, { method, thread: str(thread) });
       }
       return true;
@@ -537,6 +664,8 @@ export class DesktopApprovalBroker {
   }
 
   clear(keepResponseIds = false): void {
+    for (const release of this.releases.values()) release.stop(new AgentError('BUSY', '桌面连接已断开。'));
+    this.idle.clear();
     this.pending.clear();
     for (const row of this.inputs.values()) row.resolve?.(false);
     this.inputs.clear();

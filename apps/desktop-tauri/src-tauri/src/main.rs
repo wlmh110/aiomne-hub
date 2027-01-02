@@ -83,7 +83,11 @@ fn request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|_| "not_running".to_string())?;
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(if path == "/devices" { 15 } else { 10 })))
+        .set_read_timeout(Some(std::time::Duration::from_secs(match path {
+            "/devices" | "/connection-code" => 15,
+            "/config" if method == "POST" => 20,
+            _ => 10,
+        })))
         .ok();
     let payload = body.unwrap_or("");
     let head = format!(

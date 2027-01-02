@@ -27,6 +27,7 @@ function setup(t: TestContext) {
   const server = {
     ready: true, generation: 1, locked: false, dispose() {},
     async request(method: string, params: any) {
+      if (method === 'thread/queue/list') return { data: [] };
       if (method === 'thread/start') {
         assert.equal(params.model, 'model-a');
         return { thread: { id: thread.id } };

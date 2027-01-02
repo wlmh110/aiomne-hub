@@ -722,7 +722,7 @@ function registerIpc(): void {
     const offline = { ok: false, error: { kind: 'offline', message: 'Device pairing offline' } } as const;
     const input = request as { action?: unknown; hub?: unknown; room?: unknown } | null;
     const enable = input?.action === 'enableEncryption';
-    if (paused || !before?.connected || (enable
+    if (paused || !before?.connected || before.joined || (enable
       ? before.encrypted || input.hub !== before.hub || input.room !== before.room
       : !before.encrypted)) return offline;
     try {
@@ -731,7 +731,7 @@ function registerIpc(): void {
       // already be gone. This action never returns an invitation or keys.
       if (enable) return { ok: true, devices: [] };
       const after = currentState().status;
-      if (paused || !after?.connected || before.hub !== after.hub || before.room !== after.room) return offline;
+      if (paused || !after?.connected || after.joined || before.id !== after.id || before.hub !== after.hub || before.room !== after.room) return offline;
       return { ok: true, ...result };
     } catch (error) {
       const kind = error instanceof LocalAgentError && error.status === 404 ? 'unsupported' : 'unavailable';
@@ -742,6 +742,7 @@ function registerIpc(): void {
   handle('aiomne:copyConnectionCode', async (): Promise<CopyConnectionCodeResult> => {
     const before = currentState().status;
     if (paused || !before?.connected) return { ok: false, error: { kind: 'offline' } };
+    if (!before.canInvite || before.joined) return { ok: false, error: { kind: 'unsupported' } };
     let code: string;
     try {
       code = await agent.getConnectionCode();
@@ -753,7 +754,8 @@ function registerIpc(): void {
       return { ok: false, error: { kind: 'unavailable' } };
     }
     const now = currentState().status;
-    if (paused || !now?.connected || before.hub !== now.hub || before.room !== now.room) {
+    if (paused || !now?.connected || !now.canInvite || now.joined || before.id !== now.id ||
+        before.hub !== now.hub || before.room !== now.room) {
       return { ok: false, error: { kind: 'offline' } };
     }
     // The renderer and log ring must never receive the code or native errors.

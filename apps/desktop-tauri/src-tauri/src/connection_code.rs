@@ -2,6 +2,28 @@
 //! Never log, render or return the connection code through a generic IPC command.
 use serde_json::{json, Value};
 
+/// Reject responses from older agents that copied their long-lived credentials.
+fn invitation(code: &str) -> bool {
+    if code.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '#' | '\\')) {
+        return false;
+    }
+    let Some((base, query)) = code.split_once('?') else { return false };
+    let Some(rest) = query.strip_prefix("room=aiomne-join-v1&token=join1.") else { return false };
+    let Some((id, secret)) = rest.split_once('.') else { return false };
+    let valid = |s: &str, len| s.len() == len
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if !valid(id, 22) || !valid(secret, 43) {
+        return false;
+    }
+    let Some((scheme, address)) = base.split_once("://") else { return false };
+    if !matches!(scheme, "aiomne" | "wss" | "ws") || address.starts_with('/')
+        || address.split('/').next().is_none_or(|host| host.is_empty() || host.contains('@')) {
+        return false;
+    }
+    let Ok(url) = tauri::Url::parse(&format!("wss://{address}")) else { return false };
+    scheme != "ws" || matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+}
+
 pub fn copy_response(
     result: Result<Value, String>,
     write: impl FnOnce(&str) -> bool,
@@ -21,11 +43,7 @@ pub fn copy_response(
     let Some(code) = response["code"].as_str() else {
         return failure("unavailable");
     };
-    if !(code.starts_with("aiomne://") || code.starts_with("ws://") || code.starts_with("wss://"))
-        || !code.contains("token=")
-        || !code.contains("room=")
-        || code.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if !invitation(code) {
         return failure("unavailable");
     }
     if write(code) {
@@ -94,7 +112,7 @@ mod tests {
 
     #[test]
     fn only_the_native_writer_receives_the_code() {
-        let sample = "aiomne://example.org/base?room=main&token=test-only&e2e=demo-only";
+        let sample = format!("aiomne://example.org/base?room=aiomne-join-v1&token=join1.{}.{}", "a".repeat(22), "b".repeat(43));
         let result = || Ok(json!({"ok": true, "code": sample}));
         let mut copies = 0;
         assert_eq!(copy_response(result(), |value| {
@@ -104,6 +122,21 @@ mod tests {
         assert_eq!(copies, 1);
         assert_eq!(copy_response(result(), |_| false),
             json!({"ok":false, "error":{"kind":"clipboard"}}));
+    }
+
+    #[test]
+    fn only_single_use_computer_invitations_can_be_copied() {
+        let query = format!("?room=aiomne-join-v1&token=join1.{}.{}", "a".repeat(22), "b".repeat(43));
+        assert!(invitation(&format!("ws://[::1]:8787/prefix{query}")));
+        for bad in [
+            "aiomne://example.org?room=main&token=test-only&e2e=demo-only".to_owned(),
+            format!("ws://example.org{query}"),
+            format!("aiomne://example.org{query}&e2e=demo-only"),
+            format!("aiomne://user@example.org{query}"),
+            format!("aiomne://example.org{query}#fragment"),
+        ] {
+            assert!(!invitation(&bad));
+        }
     }
 
     #[test]

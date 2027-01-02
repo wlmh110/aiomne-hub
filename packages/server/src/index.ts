@@ -7,10 +7,8 @@
 //
 // v2 additions live in hub.ts (routing/replay/backpressure) and http.ts (REST).
 //
-// "Easy connect": the hub can start with no token configured. It resolves one
-// (--token → AIOMNE_TOKEN → <data>/token.txt → generate + persist) and can
-// hand out a single copy-paste aiomne:// connection code (`--show-connection`
-// here, GET /api/v1/connection in http.ts).
+// The hub can generate and persist its initial token. Connection discovery
+// exposes only the address and room. Owner Agents issue desktop invitations.
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
@@ -18,13 +16,13 @@ import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { DEFAULT_PORT, PROTOCOL_VERSION } from '@aiomne/protocol';
 import { HUB_VERSION, Hub, MAX_EVENTS_PER_TOPIC, RING_TTL_MS, STORE_SQLITE_SUPPORTED } from './hub.js';
-import { buildConnectionCode, createHttpHandler } from './http.js';
+import { connectionInfo, createHttpHandler } from './http.js';
 
 /* ------------------------------------------------------------------ config */
 
 type StoreKind = 'memory' | 'sqlite';
 
-/** Room advertised in connection strings unless the operator passes --room. */
+/** Room advertised for initial setup unless the operator passes --room. */
 const DEFAULT_ROOM = 'main';
 
 interface Config {
@@ -38,7 +36,7 @@ interface Config {
   dataDir: string;
   /** Room named by --show-connection and the /api/v1/connection default. */
   room: string;
-  /** --show-connection / --print-connection: print the code and exit. */
+  /** --show-connection / --print-connection: print metadata and exit. */
   showConnection: boolean;
 }
 
@@ -85,12 +83,12 @@ Usage: aiomne-hub [options]
   --data <dir>       state directory for token.txt (default ./data, env AIOMNE_DATA)
   --port <n>         listen port (default ${DEFAULT_PORT}, env AIOMNE_PORT)
   --host <addr>      bind address (default 0.0.0.0)
-  --room <name>      room advertised in connection strings (default ${DEFAULT_ROOM})
+  --room <name>      room advertised for initial setup (default ${DEFAULT_ROOM})
   --rooms <a,b>      restrict to these room names (default: any)
   --static <dir>     also serve a built web UI from <dir>
   --store <kind>     memory (default) | sqlite (accepted, not implemented yet)
-  --show-connection  print an aiomne:// connection code containing the token and exit
-                     (alias: --print-connection)
+  --show-connection  print server URLs and room as JSON and exit (alias: --print-connection)
+                     Use a connected owner desktop to invite another computer.
 
 Token resolution order: --token flag → AIOMNE_TOKEN env → <data>/token.txt
 → generate 32 random bytes hex and persist them (0600 on POSIX). Startup
@@ -164,9 +162,9 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/* ----------------------------------------------------- connection strings */
+/* ----------------------------------------------------- connection details */
 
-/** host:port to advertise in a connection code (bind-all address → localhost). */
+/** host:port to advertise for manual setup (bind-all address → localhost). */
 function advertisedAuthority(cfg: Config): string {
   const bindAll = !cfg.host || cfg.host === '0.0.0.0' || cfg.host === '::' || cfg.host === '*';
   const host = bindAll ? 'localhost' : cfg.host;
@@ -177,7 +175,7 @@ function advertisedAuthority(cfg: Config): string {
 /* --------------------------------------------------------------- http + ws */
 
 const cfg = parseArgs(process.argv.slice(2));
-if (cfg.staticDir && !cfg.showConnection) {
+if (cfg.staticDir) {
   // Keep generated secrets and encrypted grants outside the public tree,
   // including when the operator used a symbolic link for either directory.
   fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
@@ -190,7 +188,7 @@ cfg.token = resolveToken(cfg, cfg.showConnection ? (message) => console.error(me
 if (cfg.showConnection) {
   // No server start. Bootstrap notices go to stderr so stdout stays exactly
   // one line, and the module ends instead of process.exit() so the write flushes.
-  process.stdout.write(`${buildConnectionCode(advertisedAuthority(cfg), cfg.room, cfg.token)}\n`);
+  process.stdout.write(JSON.stringify(connectionInfo(advertisedAuthority(cfg), cfg.room)) + '\n');
 } else {
   startHub(cfg);
 }
@@ -221,6 +219,6 @@ function startHub(config: Config): void {
     log(`aiomne hub v${HUB_VERSION} listening on http://${config.host}:${config.port}  (ws: /ws, protocol v${PROTOCOL_VERSION})`);
     log(`caps negotiation + subscriptions enabled · replay ${MAX_EVENTS_PER_TOPIC} events/topic / ${RING_TTL_MS / 60_000} min`);
     if (config.staticDir) log(`serving web UI from ${config.staticDir}`);
-    log(`connection code: run "aiomne-hub --show-connection" (room ${config.room}) or GET /api/v1/connection with the token`);
+    log('Run "aiomne-hub --show-connection" for setup details. Invite computers from a connected owner desktop.');
   });
 }

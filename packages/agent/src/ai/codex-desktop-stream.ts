@@ -2,20 +2,49 @@ import { Transform, type TransformCallback, type Readable, type Writable } from 
 import { DesktopApprovalBroker } from './codex-desktop-broker.js';
 import { listenDesktopApprovals } from './codex-desktop-channel.js';
 
+/** Only the bridged stdio server needs to drop a subscription immediately.
+ * Do not change the user's persistent config or unrelated CLI invocations. */
+export function desktopServerArgs(argv: string[]): string[] | undefined {
+  let server = 0;
+  // Global config flags may precede the subcommand. Never mistake the text of
+  // an exec prompt, --config value or another CLI subcommand for app-server.
+  for (; server < argv.length && argv[server] !== 'app-server'; server++) {
+    const arg = argv[server]!;
+    if (['-c', '--config', '--enable', '--disable', '-p', '--profile'].includes(arg)) server++;
+    else if (!/^(?:-(?:c|p).+|--(?:config|enable|disable|profile)=.+)$/.test(arg)) return;
+  }
+  if (argv[server] !== 'app-server') return;
+  let explicit = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (['--help', '-h', '--version', '-V', '--startup-oauth', '--print-startup-config', 'generate-json-schema',
+      'generate-ts', 'daemon', 'proxy', '--'].includes(arg)) return;
+    if (arg === '--listen') {
+      if (argv[++i] !== 'stdio://') return;
+    } else if (arg.startsWith('--listen') && arg !== '--listen=stdio://') return;
+    const config = (arg === '-c' || arg === '--config') ? argv[++i] : arg.match(/^(?:-c=?|--config=)(.+)$/)?.[1];
+    if (config && /^\s*["']?thread_unload_delay_secs["']?\s*=/.test(config)) explicit = true;
+  }
+  return explicit ? argv : [...argv, '-c', 'thread_unload_delay_secs=0'];
+}
+
 // Preserve original bytes (including CRLF and UTF-8 split across chunks). Only
 // complete JSON-RPC frames are eligible for observation. Never log a frame.
 class RpcLines extends Transform {
   private parts: Buffer[] = [];
   private length = 0;
   constructor(private readonly observe: (frame: Record<string, unknown>) => boolean,
-    private readonly privateResponse?: (line: Buffer) => boolean) { super(); }
+    private readonly largeResponse?: (line: Buffer) => boolean) { super(); }
+
+  get buffered() { return !!(this.length || this.writableLength || this.readableLength); }
 
   private deliver(line: Buffer) {
-    // Skip large history pages and images. The only exception is a private
-    // settings reply whose error data exceeds the normal observation limit.
+    // Large private replies, approvals and image-bearing desktop turn/start
+    // requests are significant. Unrelated large history responses pass through.
     const inspect = line.length > 2 * 1024 * 1024
-      ? this.privateResponse?.(line)
+      ? this.largeResponse?.(line) || line.includes('"method"')
       : line.includes('"id"') || line.includes('"serverRequest/resolved"') ||
+        line.includes('"thread/queue/') || line.includes('"thread/started"') ||
         line.includes('"thread/status/changed"') || line.includes('"thread/settings/updated"') ||
         line.includes('"turn/started"') || line.includes('"turn/completed"') || line.includes('"thread/closed"');
     if (inspect) {
@@ -65,7 +94,9 @@ export function linkDesktopStreams(streams: Streams, dir?: string) {
     if (closed || !toServer.writable) return reject(new Error('Desktop unavailable'));
     toServer.write(JSON.stringify(response) + '\n', err => err ? reject(err) : resolve());
   });
-  const broker = new DesktopApprovalBroker(write, write);
+  const clearWire = (): boolean => !closed && !upstream.buffered && !downstream.buffered &&
+    !fromDesktop.readableLength && !fromServer.readableLength;
+  const broker = new DesktopApprovalBroker(write, write, 5000, clearWire);
   const dismiss = () => {
     if (closed) return;
     closed = true;
@@ -84,7 +115,7 @@ export function linkDesktopStreams(streams: Streams, dir?: string) {
       listening = listenDesktopApprovals(broker, dir).catch(() => undefined);
     }
     return (closed && 'method' in frame) || broker.server(frame);
-  }, line => broker.mayContainPrivateResponse(line));
+  }, line => broker.shouldInspectLargeResponse(line));
   for (const stream of [fromDesktop, toDesktop, fromServer, toServer, upstream, downstream]) {
     stream.once('error', dismiss);
     stream.once('close', dismiss);

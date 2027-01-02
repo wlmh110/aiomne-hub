@@ -38,14 +38,19 @@ test('native bootstrap does not log tokens or place private data under the stati
   const first = start('--show-connection');
   assert.equal(first.status, 0);
   const token = fs.readFileSync(path.join(root, 'token.txt'), 'utf8').trim();
-  assert.ok(token.length >= 32 && !first.stderr.includes(token));
-  assert.ok(new URL(first.stdout.trim()).searchParams.get('token') === token);
-  const second = start('--show-connection');
+  assert.ok(token.length >= 32 && !(first.stderr + first.stdout).includes(token));
+  assert.deepEqual(JSON.parse(first.stdout), { ok: true, url: 'http://127.0.0.1:0', wsUrl: 'ws://127.0.0.1:0/ws', room: 'main' });
+  const second = start('--print-connection');
   assert.ok(first.stdout === second.stdout && !second.stderr.includes(token));
+  assert.equal(fs.readFileSync(path.join(root, 'token.txt'), 'utf8').trim(), token);
+  const supplied = randomBytes(32).toString('base64url');
+  const third = start('--show-connection', '--room', 'office', '--token', supplied);
+  assert.equal(JSON.parse(third.stdout).room, 'office');
+  assert.ok(!(third.stderr + third.stdout).includes(supplied));
   if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(root, 'token.txt')).mode & 0o077, 0);
 });
 
-test('Hub REST credentials are header-only, with no key in the code, and static content stays inside its own root', async t => {
+test('Hub REST credentials are header-only, setup metadata omits secrets and static content stays inside its own root', async t => {
   const root = fixture(t);
   const staticDir = path.join(root, 'web');
   const dataDir = path.join(root, 'data');
@@ -71,8 +76,18 @@ test('Hub REST credentials are header-only, with no key in the code, and static 
     const good = await get(endpoint, auth);
     assert.equal(good.status, 200);
     assert.equal(good.headers.get('cache-control'), 'no-store');
-    if (endpoint.endsWith('connection')) assert.ok(!new URL((await good.json()).code).searchParams.has('e2e'));
+    if (endpoint.endsWith('connection')) {
+      const body = await good.json();
+      assert.deepEqual(Object.keys(body).sort(), ['ok', 'room', 'url', 'wsUrl']);
+      assert.equal(JSON.stringify(body).includes(token), false);
+    }
   }
+  const meta = await get('/api/v1/connection?room=office', { ...auth, 'x-forwarded-proto': 'https',
+    'x-forwarded-host': 'example.org', 'x-forwarded-prefix': '/hub/' });
+  assert.deepEqual(await meta.json(), { ok: true, url: 'https://example.org/hub', wsUrl: 'wss://example.org/hub/ws', room: 'office' });
+  const schema = (await (await get('/openapi.json')).json()).components.schemas.Connection;
+  assert.deepEqual(Object.keys(schema.properties).sort(), ['ok', 'room', 'url', 'wsUrl']);
+  assert.deepEqual(schema.required.sort(), ['ok', 'room', 'url', 'wsUrl']);
   assert.equal((await get('/api/peers?room=main&token=disabled')).status, 400);
   assert.equal((await get('/api/v1/connection?e2e=disabled', auth)).status, 400);
   assert.equal((await get('/api/v1/connection', { ...auth, origin: 'https://test.invalid' })).status, 403);
@@ -100,10 +115,15 @@ test('browser connections must use signed device authentication or a scoped shar
   });
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  for (const role of ['ui', 'agent']) {
+  for (const frame of [
+    ...['ui', 'agent'].map(role => ({ type: 'hello', token, room: 'example', role, agent: { caps: {} } })),
+    { type: 'agent.claim', id: randomBytes(16).toString('base64url') },
+    { type: 'agent.hello', id: randomBytes(16).toString('base64url') },
+    { type: 'share.bridge', token, room: 'example', agentId: 'machine' },
+  ]) {
     const ws = new WebSocket('ws://127.0.0.1:' + address.port, { origin: 'https://example.org' });
     await once(ws, 'open');
-    ws.send(JSON.stringify({ type: 'hello', token, room: 'example', role, agent: { caps: {} } }));
+    ws.send(JSON.stringify(frame));
     assert.equal((await once(ws, 'close', { signal: AbortSignal.timeout(2000) }))[0], 4003);
   }
   assert.equal(hub.stats().rooms, 0);

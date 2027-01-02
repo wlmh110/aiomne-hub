@@ -183,22 +183,22 @@
               </div>
               <div class="server-actions">
                 <button type="button" class="btn" id="copy-code-btn" disabled hidden
-                  aria-describedby="copy-code-note copy-code-status" data-i18n="copyCode">Copy current code</button>
+                  aria-describedby="copy-code-note copy-code-status" data-i18n="copyCode">Copy one-time invitation</button>
                 <button type="button" class="btn btn--primary" id="manage-server-btn" hidden
                   aria-controls="code-editor server-fields" aria-expanded="false" data-i18n="manageServer">Manage server</button>
               </div>
             </header>
-            <p id="copy-code-note" class="hint" hidden data-i18n="copyCodeNote">This code contains long-term credentials. Use only on a trusted desktop client. For WebUI, use Device pairing.</p>
+            <p id="copy-code-note" class="hint" hidden data-i18n="copyCodeNote">For an updated desktop client only. Valid once for 10 minutes. New computers start in read-only mode. Manage computers and browsers under Device pairing.</p>
             <p id="copy-code-status" class="inline-status" role="status" aria-live="polite" hidden></p>
             <div id="code-editor" hidden>
-              <label class="connect-label" for="f-connect-code" data-i18n="codeHint">Paste a code to change servers and reconnect</label>
+              <label class="connect-label" for="f-connect-code" data-i18n="codeHint">Paste a one-time invitation to switch servers. This computer will start in read-only mode.</label>
               <div class="connect-row">
                 <input
                   id="f-connect-code"
                   type="password"
                   autocomplete="off"
                   spellcheck="false"
-                  placeholder="aiomne://…  ·  wss://…  ·  ws://…"
+                  placeholder="aiomne://…"
                 />
                 <button type="button" class="btn" id="apply-code-btn">Apply</button>
               </div>
@@ -272,7 +272,7 @@
                     <button type="button" class="btn btn--small" id="e2e-copy-btn" data-i18n="copy">Copy</button>
                     <button type="button" class="btn btn--small" id="e2e-generate-btn" data-i18n="generate">Generate</button>
                   </div>
-                  <p class="hint" data-i18n="e2eInfo">Desktop clients in the same room use this key. Paired browsers use independent keys.</p>
+                  <p class="hint" data-i18n="e2eInfo">Keep the room key private. Use a one-time invitation to add another computer.</p>
                   <p class="inline-status" id="e2e-status" role="status" aria-live="polite"></p>
                 </div>
               </fieldset>

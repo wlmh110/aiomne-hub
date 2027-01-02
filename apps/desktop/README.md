@@ -69,9 +69,9 @@ every request sends `x-aiomne-token`.
 |---|---|---|
 | GET | `/status` | Overview connection state + tray status label |
 | GET | `/config` | Settings form (hub, room, name, tags, mode; token masked) |
-| POST | `/connection-code` | Native process only. Copy the authenticated connection to the clipboard on request. |
-| POST | `/devices` | Native process only. Invite a browser, list devices, change permissions or revoke access. |
-| POST | `/config` | Save & reconnect; token only sent when the user enters a new one |
+| POST | `/connection-code` | Create a single-use computer invitation and copy it from the native process. |
+| POST | `/devices` | Invite a browser, list devices, change browser permissions or revoke access. |
+| POST | `/config` | Save manual settings or redeem a single-use computer invitation. |
 | POST | `/mode` | plan / edit / bypass (local-only change) |
 | GET | `/metrics` | one `MetricsSample`; renderer polls every 2s |
 
@@ -86,9 +86,9 @@ token-file path and startup hint; the shell still opens and logs are available.
 
 ## Pair a browser
 
-Connect to your Hub. The first computer can enable end-to-end encryption under
-**Device pairing**. If another computer already has the room key, import its
-desktop connection code instead of generating another key. Open **Device pairing**,
+On the administrator computer, enter the Hub address, token and room in **Settings**.
+Enable end-to-end encryption under **Device pairing** if the room has no key yet.
+To pair a browser, open **Device pairing** on an administrator computer,
 choose permissions (read-only by default), and select **Create invitation**.
 The WebUI address defaults to the server origin. Enter the exact trusted WebUI
 address if it runs on a different host or under a path such as `/app/`.
@@ -100,16 +100,24 @@ or cancel an unused invitation. Revoking a device also ends its conversation
 shares. Hiding the QR code only removes it from view.
 To share a single conversation with another person, open that conversation in WebUI.
 
-## Copy the current connection code
+## Invite another computer
 
-Once the Hub accepts the connection, open **Settings → Current server → Copy current code**.
-The native app copies the live Hub address, room, token and optional end-to-end key.
-Unsaved fields stay untouched. The renderer receives only the result of the copy.
-Update and restart the local Agent if this feature is unavailable on an older installation.
+Update the Hub and both desktop clients. On the administrator computer, connect
+to the Hub with end-to-end encryption enabled, then select **Settings → Current
+server → Copy one-time invitation**. The code works once within ten minutes.
+It carries a one-time secret in the `token` parameter. It contains neither the
+administrator token nor the room key. Older reusable connection codes are rejected.
 
-The code is reusable and grants workspace access. Paste it only in a trusted
-desktop client. Consider clipboard history and sync. For browser access use
-[Device pairing](#pair-a-browser).
+On the new computer, paste the invitation in **Settings**. If a server is already
+configured, open **Manage server** first. Check the hostname before accepting.
+This replaces the current connection. The computer receives its own credentials
+and starts in read-only mode. Paired browsers can already view local files and chats.
+Change permissions on the invited computer itself.
+
+Only an administrator computer can create invitations, pair browsers or revoke
+access. Under **Device pairing**, select the computer or pending invitation
+and choose **Revoke**. An upgrade cannot invalidate administrator credentials
+copied before the upgrade. Rotate those credentials if they may have been shared.
 
 ## Display language
 

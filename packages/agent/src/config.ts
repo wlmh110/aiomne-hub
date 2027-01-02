@@ -46,6 +46,13 @@ export function isAgentMode(v: unknown): v is AgentMode {
   return typeof v === 'string' && (AGENT_MODES as readonly string[]).includes(v);
 }
 
+/** Only for an invited computer. Never part of the public AgentInfo or LocalConfig. */
+export interface JoinedIdentity {
+  id: string;
+  privateKey: string;
+  grantKey: string;
+}
+
 export interface StoredConfig {
   id: string;
   name: string;
@@ -56,6 +63,7 @@ export interface StoredConfig {
   mode: AgentMode;
   /** Optional end-to-end encryption secret (never sent to the hub). */
   e2e?: string;
+  joined?: JoinedIdentity;
 }
 
 /**
@@ -102,6 +110,14 @@ export function loadStoredConfig(): Partial<StoredConfig> {
     if (Array.isArray(j.tags)) out.tags = j.tags.filter((t): t is string => typeof t === 'string');
     if (j.mode === 'plan' || j.mode === 'edit' || j.mode === 'bypass') out.mode = j.mode;
     if (typeof j.e2e === 'string' && j.e2e) out.e2e = j.e2e;
+    if (j.joined && typeof j.joined === 'object') {
+      const { id, privateKey, grantKey } = j.joined;
+      if (typeof id === 'string' && /^[\w-]{22}$/.test(id) &&
+          typeof privateKey === 'string' && /^[\w-]{100,400}$/.test(privateKey) &&
+          typeof grantKey === 'string' && /^[\w-]{43}$/.test(grantKey)) {
+        out.joined = { id, privateKey, grantKey };
+      }
+    }
     return out;
   } catch {
     return {};

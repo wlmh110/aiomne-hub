@@ -646,6 +646,10 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
       const approvalPolicy = optString(args, 'approvalPolicy', 16);
       const model = optString(args, 'model', 128);
       const effort = optString(args, 'effort', 16);
+      // A write-capable share may submit text, but cannot detach the desktop.
+      // Only a verified paired device making an explicit send gets this path.
+      const allowIdleHandoff = provider === 'codex' && e2eEnabled() && !!ctx.authenticatedDeviceId &&
+        ctx.authenticatedDeviceId === cmd.device?.id;
       return aiRegistry.send({
         provider,
         id,
@@ -655,7 +659,23 @@ export async function handleOp(cmd: CmdFrame, ctx: OpContext): Promise<unknown> 
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
         ...(attachments ? { attachments } : {}),
-      });
+      }, allowIdleHandoff);
+    }
+
+    case 'ai.resumeCodexQueue': {
+      if (!e2eEnabled() || !ctx.authenticatedDeviceId || ctx.authenticatedDeviceId !== cmd.device?.id) {
+        throw new AgentError('MODE_DENIED', '继续 Codex 队列需要已配对设备的加密连接。');
+      }
+      const id = reqString(args, 'id', 512);
+      const queueId = reqString(args, 'queueId', 512);
+      const queueVersion = reqString(args, 'queueVersion', 128);
+      if (!id.trim() || !queueId.trim() || !queueVersion.trim() ||
+          Object.keys(args).some(key => !['id', 'queueId', 'queueVersion'].includes(key))) {
+        throw new AgentError('BAD_REQUEST', '请刷新后确认 Codex 队列中的第一条消息。');
+      }
+      const adapter = aiRegistry.getAdapter('codex');
+      if (!adapter?.resumeCodexQueue) throw new AgentError('UNSUPPORTED', '当前设备不支持继续 Codex 队列。');
+      return adapter.resumeCodexQueue(id, queueId, queueVersion, event => aiRegistry.emitSessionEvent('codex', id, event));
     }
 
     case 'ai.updateQueue': {

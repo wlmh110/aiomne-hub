@@ -26,7 +26,7 @@ const identity = () => {
   const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   return {
     publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
-    sign: (id: string, nonce: unknown) => sign('sha256', Buffer.from('aiomne.device.v1/' + id + '/' + nonce),
+    sign: (id: string, nonce: unknown, role = 'device') => sign('sha256', Buffer.from('aiomne.' + role + '.v1/' + id + '/' + nonce),
       { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url'),
   };
 };
@@ -35,6 +35,10 @@ const claim = ({ id, kind, proof }: Invitation, signer = key) => ({
   type: 'link.open', id, kind, proof, publicKey: kind === 'pair' ? signer.publicKey : undefined,
 });
 const deviceCaps = { 'ai.sessionShare': 1, 'device.pair': 1, e2e: 1 };
+const ownerCaps = { ...deviceCaps, 'agent.invite': 1 };
+const machineInvite = () => ({ id: randomBytes(16).toString('base64url'), proof: secret(), box: envelope(), ownerBox: envelope() });
+const machineClaim = ({ id, proof }: ReturnType<typeof machineInvite>, signer = key) =>
+  ({ type: 'agent.claim', id, proof, publicKey: signer.publicKey, name: 'Laptop' });
 const invite = ({ id, proof, box }: Invitation, mode = 'edit') => ({ id, proof, box, mode, grant: envelope(), name: 'Phone' });
 
 async function connect(url: string) {
@@ -59,14 +63,18 @@ async function connect(url: string) {
     assert.equal(result.ok, ok, String(result.error || action));
     return result.data;
   }
-  async function devices(action: string, args: Frame = {}, ok = true) {
+  async function manageDevices(action: string, args: Frame = {}, ok = true) {
     send({ type: 'device.manage', requestId: action, action, ...args });
     const result = await next('device.result');
     assert.equal(result.requestId, action);
     assert.equal(result.ok, ok, String(result.error || action));
-    return result.devices as Frame[];
+    assert.ok(Array.isArray(result.devices) && Array.isArray(result.agents));
+    return { devices: result.devices as Frame[], agents: result.agents as Frame[], expiresAt: result.expiresAt };
   }
-  return { next, send, manage, devices, disconnect: () => ws.close() };
+  async function devices(action: string, args: Frame = {}, ok = true) {
+    return (await manageDevices(action, args, ok)).devices;
+  }
+  return { next, send, manage, manageDevices, devices, disconnect: () => ws.close() };
 }
 
 async function server(t: TestContext, linkFile?: string, config: { token?: string; allowedRooms?: Set<string> } = {}) {
@@ -85,9 +93,9 @@ async function server(t: TestContext, linkFile?: string, config: { token?: strin
     await new Promise<void>(resolve => wss.close(() => resolve()));
   }
   t.after(stop);
-  async function peer(role: 'ui' | 'agent', room = 'main', mode = 'edit', caps: Frame = { 'ai.sessionShare': 1, e2e: 1 }) {
+  async function peer(role: 'ui' | 'agent', room = 'main', mode = 'edit', caps: Frame = { 'ai.sessionShare': 1, e2e: 1 }, id = 'machine') {
     const client = await connect(url);
-    client.send({ type: 'hello', role, token: config.token ?? token, room, agent: { id: 'machine', mode, caps } });
+    client.send({ type: 'hello', role, token: config.token ?? token, room, agent: { id, mode, caps } });
     await client.next('hello_ok');
     return client;
   }
@@ -108,7 +116,19 @@ async function server(t: TestContext, linkFile?: string, config: { token?: strin
     if (refused) assert.equal(ready.code, 4003);
     return { ...client, ready, signature };
   }
-  return { hub, peer, open, login, stop, socket: () => connect(url) };
+  async function agentLogin(id: string, signer = key, refused = false, domain = 'agent') {
+    const client = await connect(url);
+    client.send({ type: 'agent.hello', id });
+    const { nonce } = await client.next('agent.challenge');
+    const signature = signer.sign(id, nonce, domain);
+    // The machine cannot change its room, pick an existing ID or grant itself administration.
+    client.send({ type: 'agent.auth', room: 'other', signature, agent: { id: 'machine', mode: 'edit', caps: ownerCaps } });
+    const ready = await client.next(refused ? 'closed' : 'hello_ok');
+    if (refused) assert.equal(ready.code, 4003);
+    else assert.equal(ready.self, 'joined-' + id);
+    return { ...client, ready, signature };
+  }
+  return { hub, peer, open, login, agentLogin, stop, socket: () => connect(url) };
 }
 
 for (const mode of ['plan', 'edit', 'bypass']) {
@@ -673,6 +693,227 @@ test('a failed revoke remains visible and can be retried without losing the devi
   const next = await server(t, file);
   await next.login(pair.id, key, true);
   await next.open({ type: 'link.open', id: share.id, kind: 'share', ticket: guest.ready.ticket }, 4100);
+});
+
+test('one-use machine invitation commits once, then requires a machine-specific signature on every connection', async t => {
+  const file = snapshot(t);
+  const s = await server(t, file);
+  const owner = await s.peer('agent', 'main', 'edit', ownerCaps);
+  const other = await s.peer('agent', 'other', 'edit', ownerCaps);
+  const legacy = await s.peer('agent', 'legacy', 'edit', deviceCaps);
+  const invite = machineInvite(), { id, box, ownerBox } = invite;
+  const request = { ...machineClaim(invite), name: '  Lab\n' + 'x'.repeat(90) };
+  await legacy.manageDevices('agent.create', invite, false);
+  for (const patch of [{ proof: 'bad' }, { box: {} }, { ownerBox: null }, { expiresAt: Date.now() + 1 }])
+    await owner.manageDevices('agent.create', { ...invite, ...patch }, false);
+  const created = await owner.manageDevices('agent.create', invite);
+  assert.equal(created.agents.length, 1);
+  const pending = created.agents[0]!;
+  assert.equal(Number(created.expiresAt) - Number(pending.createdAt), 600000);
+  assert.equal(pending.expiresAt, created.expiresAt);
+  assert.deepEqual(pending.ownerBox, ownerBox);
+  assert.deepEqual(pending.missing, []);
+  assert.equal(pending.online, false);
+  assert.ok(!('proof' in pending || 'box' in pending || 'proofHash' in pending));
+  await owner.manageDevices('agent.create', invite, false);
+  assert.deepEqual((await other.manageDevices('list')).agents, []);
+  await other.manageDevices('agent.revoke', { id }, false);
+  await s.agentLogin(id, key, true);
+  await s.open({ ...request, proof: secret() }, 4100);
+  await s.open({ ...request, publicKey: secret() }, 4100);
+  await s.open({ ...request, type: 'link.open', kind: 'pair' }, 4100);
+  mkdirSync(file + '.tmp');
+  try { await s.open(request, 4100); } finally { rmdirSync(file + '.tmp'); }
+  const contenders = await Promise.all(Array.from({ length: 5 }, () => s.socket()));
+  for (const client of contenders) client.send(request);
+  const replies = await Promise.all(contenders.map(c => c.next()));
+  const winner = replies.findIndex(r => r.type === 'agent.ready');
+  assert.deepEqual(replies[winner], { type: 'agent.ready', id, box });
+  assert.equal(replies.filter(r => r.type === 'closed' && r.code === 4100).length, 4);
+  assert.equal((await contenders[winner]!.next('closed')).code, 1000);
+  const persisted = readFileSync(file, 'utf8');
+  for (const value of [token, invite.proof, box.enc.ct, 'proofHash']) assert.ok(!persisted.includes(value));
+  await s.agentLogin(id, identity(), true);
+  await s.agentLogin(id, key, true, 'device');
+  await s.login(id, key, true);
+  const agent = await s.agentLogin(id);
+  const machine = 'joined-' + id;
+  const peers = agent.ready.peers as Frame[];
+  assert.deepEqual(peers.map(p => p.id), [machine]);
+  assert.equal((peers[0]!.caps as Frame)['agent.invite'], undefined);
+  assert.equal(peers[0]!.name, 'Lab' + 'x'.repeat(77));
+  assert.deepEqual(s.hub.listAgents('main', token).map(p => p.id), ['machine', machine]);
+  assert.deepEqual(s.hub.listAgents('other', token).map(p => p.id), ['machine']);
+  const listed = (await owner.manageDevices('list')).agents[0]!;
+  assert.ok(listed.online && listed.pairedAt && !listed.expiresAt && !listed.publicKey);
+  const replay = await s.socket();
+  replay.send({ type: 'agent.hello', id });
+  await replay.next('agent.challenge');
+  replay.send({ type: 'agent.auth', signature: agent.signature, agent: { caps: ownerCaps } });
+  assert.equal((await replay.next('closed')).code, 4003);
+  for (const action of ['list', 'agent.create', 'agent.revoke', 'revoke']) {
+    const denied = await agent.manageDevices(action, invite, false);
+    assert.deepEqual(denied.agents, []);
+    assert.deepEqual(denied.devices, []);
+  }
+  for (const frame of [{ type: 'cmd', op: 'hub.peers', id: 'x', to: 'hub' }, { type: 'share.bridge' }, { type: 'hello', role: 'ui' }]) {
+    agent.send(frame);
+    await agent.next('error');
+  }
+  const collision = await s.socket();
+  collision.send({ type: 'hello', token, room: 'main', role: 'agent', agent: { id: machine, caps: ownerCaps } });
+  assert.equal((await collision.next('closed')).code, 4003);
+  const unclaimed = machineInvite();
+  await owner.manageDevices('agent.create', unclaimed);
+  await s.stop();
+  for (const config of [{ token: secret() }, { allowedRooms: new Set(['other']) }]) {
+    const changed = await server(t, file, config);
+    await changed.agentLogin(id, key, true);
+    await changed.open(machineClaim(unclaimed), 4100);
+    await changed.stop();
+  }
+  const rows = JSON.parse(readFileSync(file, 'utf8'));
+  rows.find((r: Frame) => r.id === unclaimed.id).expiresAt = Date.now() - 1;
+  writeFileSync(file, JSON.stringify(rows));
+  const again = await server(t, file);
+  await again.open(machineClaim(unclaimed), 4100);
+  await again.open(request, 4100);
+  await again.agentLogin(id);
+});
+
+test('new browser grants sync to owner Agents, including pending devices, and stale updates fail atomically', async t => {
+  const file = snapshot(t);
+  const s = await server(t, file);
+  const owner = await s.peer('agent', 'main', 'edit', ownerCaps);
+  const otherOwner = await s.peer('agent', 'main', 'edit', ownerCaps, 'other');
+  const otherRoom = await s.peer('agent', 'elsewhere', 'edit', ownerCaps);
+  const machine = machineInvite(), { id } = machine;
+  await owner.manageDevices('agent.create', machine);
+  const a = invite(link('pair')), b = invite(link('pair'));
+  for (const device of [a, b]) {
+    await owner.manageDevices('create', device);
+    for (const agent of [owner, otherOwner]) await agent.next('agent.sync');
+  }
+  const different = invite(link('pair'));
+  await otherRoom.manageDevices('create', different);
+  await otherRoom.next('agent.sync');
+  const connecting = await s.peer('agent', 'main', 'edit', ownerCaps, 'connecting');
+  await connecting.next('agent.sync');
+  const missing = async () => (await connecting.manageDevices('list')).agents[0]!.missing;
+  assert.deepEqual(await missing(), [a.id, b.id]);
+  const wrap = (d: typeof a) => ({ id: d.id, iv: d.grant.enc.iv, grant: envelope() });
+  const one = wrap(a), two = wrap(b);
+  for (const wrong of [wrap(different), { ...two, iv: one.iv }, { ...two, grant: null }]) {
+    await owner.manageDevices('agent.grant', { id, grants: [one, wrong] }, false);
+    assert.deepEqual(await missing(), [a.id, b.id]);
+  }
+  await owner.manageDevices('agent.grant', { id, grants: [one, two] });
+  assert.deepEqual(await missing(), []);
+  const fresh = await s.peer('agent', 'main', 'edit', ownerCaps, 'fresh');
+  await fresh.manageDevices('list'); // already in sync, no startup notification
+  await owner.manageDevices('update', { id: a.id, mode: 'plan', grant: envelope() });
+  for (const agent of [owner, otherOwner, connecting, fresh]) await agent.next('agent.sync');
+  assert.deepEqual(await missing(), [a.id]);
+  await owner.manageDevices('agent.grant', { id, grants: [one] }, false);
+  await owner.manageDevices('revoke', { id: b.id });
+  for (const value of [one.grant.enc.ct, two.grant.enc.ct]) assert.ok(!readFileSync(file, 'utf8').includes(value));
+  await owner.manageDevices('agent.revoke', { id });
+  await s.open(machineClaim(machine), 4100);
+  assert.deepEqual((await owner.manageDevices('list')).agents, []);
+});
+
+test('joined desktops require their own device wrapper on commands, subscriptions and shares, with live revocation', async t => {
+  const file = snapshot(t);
+  const s = await server(t, file);
+  const owner = await s.peer('agent', 'main', 'edit', ownerCaps);
+  const browser = link('pair'), original = invite(browser);
+  await owner.manageDevices('create', original);
+  await owner.next('agent.sync');
+  const machine = machineInvite(), { id } = machine;
+  const to = 'joined-' + id;
+  assert.deepEqual((await owner.manageDevices('agent.create', machine)).agents[0]!.missing, [browser.id]);
+  const claimSocket = await s.socket();
+  claimSocket.send(machineClaim(machine));
+  await claimSocket.next('agent.ready');
+  const joined = await s.agentLogin(id);
+  await s.open(claim(browser));
+  const phone = await s.login(browser.id);
+  const native = await s.peer('ui');
+  assert.deepEqual((phone.ready.peers as Frame[]).map(p => p.id), ['machine']);
+  const cmd = { type: 'cmd', id: 'read', op: 'fs.read', to, args: envelope(), device: original };
+  const sub = { type: 'sub', id: 'sub', topic: 'logs', to, args: envelope(), device: original };
+  const share = { ...link(), agentId: to, permission: 'write' };
+  const denied = async (client: Awaited<ReturnType<typeof connect>>) => {
+    client.send(cmd);
+    assert.equal((await client.next('result')).ok, false);
+    client.send(sub);
+    await client.next('error');
+    await client.manage('create', share, false);
+  };
+  await denied(phone);
+  const wrapper = envelope();
+  const grant = { id: browser.id, grant: wrapper, iv: original.grant.enc.iv };
+  const expected = { id: browser.id, grant: wrapper, mode: 'edit' };
+  await owner.manageDevices('agent.grant', { id, grants: [grant] });
+  assert.deepEqual(((await phone.next('peers')).peers as Frame[]).map(p => p.id), ['machine', to]);
+  await native.next('peers');
+  await denied(native);
+  phone.send({ ...cmd, to: 'machine' });
+  const normal = await owner.next('cmd');
+  assert.deepEqual((normal.device as Frame).grant, original.grant);
+  owner.send({ type: 'result', id: normal.id, ok: true, data: envelope() });
+  await phone.next('result');
+  phone.send(cmd);
+  assert.deepEqual((await joined.next('cmd')).device, expected);
+  phone.send(sub);
+  assert.deepEqual((await joined.next('sub')).device, expected);
+  await phone.manage('create', share);
+  const guest = await s.open(claim(share));
+  const read = { type: 'cmd', op: 'share.read', id: 'r', body: envelope() };
+  guest.send(read);
+  const forwarded = await joined.next('cmd');
+  assert.deepEqual(forwarded.device, expected);
+  joined.send({ type: 'result', id: forwarded.id, ok: true, data: envelope() });
+  assert.equal((await guest.next('result')).ok, true);
+  const revision = envelope();
+  await owner.manageDevices('update', { id: browser.id, mode: 'plan', grant: revision });
+  await owner.next('agent.sync');
+  await joined.next('unsub');
+  await joined.next('cancel');
+  assert.equal((await phone.next('closed')).code, 4102);
+  assert.equal((await guest.next('link.status')).permission, 'read');
+  guest.send(read);
+  assert.equal((await guest.next('result')).ok, false);
+  const revised = { id: browser.id, grant: envelope(), iv: revision.enc.iv };
+  await owner.manageDevices('agent.grant', { id, grants: [revised] });
+  const again = await s.login(browser.id);
+  again.send(cmd);
+  assert.deepEqual((await joined.next('cmd')).device, { id: browser.id, mode: 'plan', grant: revised.grant });
+  again.send(sub);
+  await joined.next('sub');
+  guest.send(read);
+  const pendingGuestRequest = await joined.next('cmd');
+  assert.deepEqual((pendingGuestRequest.device as Frame).grant, revised.grant);
+  mkdirSync(file + '.tmp');
+  try { await owner.manageDevices('agent.revoke', { id }, false); } finally { rmdirSync(file + '.tmp'); }
+  assert.equal(s.hub.stats().inFlight, 2);
+  assert.equal(s.hub.stats().subscriptions, 1);
+  await owner.manageDevices('agent.revoke', { id });
+  assert.equal(s.hub.stats().inFlight, 0);
+  assert.equal(s.hub.stats().subscriptions, 0);
+  assert.equal(s.hub.stats().agents, 1);
+  assert.equal((await guest.next('link.status')).state, 'revoked');
+  assert.equal((await joined.next('cancel')).id, pendingGuestRequest.id);
+  assert.equal((await joined.next('closed')).code, 4003);
+  await again.next('gap');
+  assert.equal((await again.next('result')).ok, false);
+  assert.deepEqual(((await again.next('peers')).peers as Frame[]).map(p => p.id), ['machine']);
+  await s.agentLogin(id, key, true);
+  await s.open({ type: 'link.open', kind: 'share', id: share.id, ticket: guest.ready.ticket }, 4100);
+  await s.stop();
+  const restored = await server(t, file);
+  await restored.agentLogin(id, key, true);
+  await restored.open(machineClaim(machine), 4100);
 });
 
 test('device authentication is bound to one socket, room, current token and persisted public key', async t => {

@@ -7,6 +7,10 @@ const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
 const ts = require('typescript');
+const pcId = 'p'.repeat(22);
+const pcToken = 'join1.' + pcId + '.' + 'q'.repeat(43);
+const pcQuery = '?room=aiomne-join-v1&token=' + pcToken;
+const pcCaps = { 'agent.invite': 1, e2e: 1 };
 
 function startMenu(args = [], system = 'zh-CN', preference, cache) {
   const state = { parent: 42, actions: {}, requests: [], opened: [], button: {}, items: [], system, preference, writes: [],
@@ -64,6 +68,7 @@ function startMenu(args = [], system = 'zh-CN', preference, cache) {
       NSMakeRect: (x, y, w, h) => ({ x, y, w, h }),
       NSMakePoint: (x, y) => ({ x, y }),
       NSTextField: { labelWithString: stringValue => ({ stringValue }), alloc: { initWithFrame: () => ({ stringValue: '' }) } },
+      NSSecureTextField: { alloc: { initWithFrame: () => ({ stringValue: '' }) } },
       NSPopUpButton: { alloc: { initWithFramePullsDown() {
         const control = { items: [], addItemWithTitle(label) { this.items.push(label); },
           selectItemAtIndex(i) { this.indexOfSelectedItem = i; } };
@@ -155,6 +160,9 @@ function startMenu(args = [], system = 'zh-CN', preference, cache) {
           const copy = url.endsWith('/connection-code');
           let status = copy ? state.exportStatus || 200 : 200;
           let reply = copy ? state.reply : state.status;
+          if (url.endsWith('/config')) {
+            reply = { ok: true, config: { id: 'joined-' + pcId, room: 'actual-room', hasToken: true } };
+          }
           if (url.endsWith('/mode')) {
             status = state.modeStatus || 200;
             const body = JSON.parse(args[args.indexOf('--data') + 1]);
@@ -657,23 +665,62 @@ test('source install starts one Agent without credentials, and allows setup befo
   ui.open();
   assert.deepEqual(ui.opened, []);
   ui.connect();
+  assert.match(ui.alerts.at(-1), /Update/);
+  ui.status.caps = pcCaps;
   ui.refresh();
+  let input;
+  ui.pairSteps = [field => {
+    input = field;
+    assert.equal(ui.connectItem.enabled, false);
+    field.stringValue = 'aiomne://example.org/prefix' + pcQuery;
+    return 1;
+  }, 1];
   ui.connect();
-  assert.equal(ui.launches.length, 3);
-  assert.deepEqual(ui.launches[2], { exe: '/bin/sh', args: [installedArgs[2], '--menu', installedArgs[1]], cwd: undefined });
-  assert.ok(!JSON.stringify(ui.launches).includes(ui.config.token));
+  assert.equal(input.stringValue, '');
+  assert.equal(ui.launches.length, 2, 'never invoke an older installed Connect.command');
+  const request = ui.requests.find(r => r.url.endsWith('/config'));
+  assert.equal(request.args[request.args.indexOf('--config') + 1], '-');
+  const lines = request.header.trim().split('\n');
+  assert.equal(JSON.parse(lines[0].slice('header = '.length)), 'x-aiomne-token: ' + ui.config.token);
+  assert.deepEqual(JSON.parse(JSON.parse(lines[1].slice('data = '.length))),
+    { hub: 'wss://example.org/prefix', room: 'aiomne-join-v1', token: pcToken });
+  for (const secret of [ui.config.token, pcToken]) {
+    assert.ok(!JSON.stringify([ui.launches, ui.requests.map(r => r.args), ui.alerts]).includes(secret));
+  }
   ui.status.configured = true;
   ui.status.hub = 'wss://example.org';
   ui.refresh();
   assert.match(ui.button.toolTip, /Connecting/);
   assert.equal(ui.connectItem.hidden, true);
   assert.equal(ui.server.hidden, false);
-  assert.equal(ui.switchItem.enabled, false); // Setup dialog still running.
+  assert.equal(ui.switchItem.enabled, true);
   ui.status.connected = true;
   ui.refresh();
   assert.equal(ui.copyItem.enabled, true);
   ui.open();
   assert.deepEqual(ui.opened, ['https://example.org/']);
+});
+
+test('the menu supports first administrator setup without a reusable connection code', () => {
+  const ui = startMenu(installedArgs);
+  ui.config = { token: 'a'.repeat(64), port: 8791 };
+  ui.status = { ok: true, configured: false, connected: false, caps: { 'agent.invite': 1 } };
+  ui.refresh();
+  const setup = view => {
+    assert.equal(view.fields[1].stringValue, 'main');
+    view.fields[0].stringValue = 'https://admin.example.org/hub/';
+    view.fields[2].stringValue = 'fixture-only';
+    return 1;
+  };
+  ui.pairSteps = [2, setup, 0];
+  ui.connect();
+  assert.ok(!ui.requests.some(r => r.url.endsWith('/config')));
+  ui.pairSteps = [2, setup, 1];
+  ui.connect();
+  const request = ui.requests.find(r => r.url.endsWith('/config'));
+  assert.deepEqual(JSON.parse(JSON.parse(request.header.trim().split('\n')[1].slice('data = '.length))),
+    { hub: 'wss://admin.example.org/hub', room: 'main', token: 'fixture-only', e2e: '', mode: 'plan' });
+  assert.doesNotMatch(JSON.stringify([request.args, ui.alerts]), /fixture-only/);
 });
 
 test('configured clients manage the current server without automatically prompting or exporting', () => {
@@ -683,7 +730,7 @@ test('configured clients manage the current server without automatically prompti
   ui.refresh(); // Older agents omit configured.
   assert.equal(ui.connectItem.hidden, true);
   assert.equal(ui.server.hidden, false);
-  assert.ok(ui.server.enabled && ui.copyItem.enabled && ui.switchItem.enabled);
+  assert.ok(ui.server.enabled && !ui.copyItem.enabled && ui.switchItem.enabled);
   assert.ok(ui.server.submenu.items.some(item => item?.title === 'example.org:9000'));
   assert.doesNotMatch(JSON.stringify(ui.items), /private|secret|fragment/);
   assert.equal(ui.server.title, '管理服务器');
@@ -707,8 +754,8 @@ test('configured clients manage the current server without automatically prompti
   assert.deepEqual(ui.launches, []);
   assert.ok(ui.requests.every(req => req.url.endsWith('/status')));
   ui.actions[ui.switchItem.action]();
-  assert.equal(ui.switchItem.enabled, false);
-  assert.deepEqual(ui.launches, [{ exe: '/bin/sh', args: [installedArgs[2], '--menu', installedArgs[1]], cwd: undefined }]);
+  assert.match(ui.alerts.at(-1), /Update/);
+  assert.deepEqual(ui.launches, []);
 });
 
 test('startup yields to an existing service and never spawns from a standalone menu', () => {
@@ -908,11 +955,15 @@ test('only an explicit click exports to the pasteboard while connected', () => {
   assert.equal(ui.requests.length, 1);
   ui.status.connected = true;
   ui.refresh();
+  ui.copy();
+  assert.equal(ui.copyItem.enabled, false, 'legacy exports are unavailable');
+  ui.status.caps = pcCaps;
+  ui.refresh();
   ui.choose(3);
   assert.ok(ui.requests.every(req => req.url.endsWith('/status')));
   assert.equal(ui.copyItem.enabled, true);
-  assert.equal(ui.copyItem.title, 'Copy current connection code');
-  ui.reply = { ok: true, code: 'aiomne://example.org/@prefix?room=main&token=demo&e2e=demo%26key' };
+  assert.equal(ui.copyItem.title, 'Copy one-time computer invitation');
+  ui.reply = { ok: true, code: 'aiomne://example.org/@prefix' + pcQuery };
   ui.copy();
   const req = ui.requests.at(-1);
   assert.equal(req.exe, '/usr/bin/curl');
@@ -925,12 +976,12 @@ test('only an explicit click exports to the pasteboard while connected', () => {
   assert.equal(ui.clipboard, ui.reply.code);
   assert.equal(ui.button.title, '✓');
   assert.match(ui.button.toolTip, /copied/);
-  for (const secret of [ui.config.token, 'demo']) {
+  for (const secret of [ui.config.token, pcToken]) {
     assert.ok(!JSON.stringify([req.args, ui.items, ui.alerts, ui.button, ui.opened]).includes(secret));
   }
   ui.actions['clearCopy:']();
   assert.equal(ui.button.image.template, true);
-  assert.equal(ui.copyItem.title, 'Copy current connection code');
+  assert.equal(ui.copyItem.title, 'Copy one-time computer invitation');
   ui.status.connected = false;
   ui.refresh();
   assert.equal(ui.copyItem.enabled, false);
@@ -939,7 +990,7 @@ test('only an explicit click exports to the pasteboard while connected', () => {
 test('unsupported versions, redirects, offline state and bad replies cannot overwrite the clipboard', () => {
   const ui = startMenu();
   ui.config = { token: 'f'.repeat(64), port: 8791 };
-  ui.status = { ok: true, connected: true };
+  ui.status = { ok: true, connected: true, caps: pcCaps };
   ui.refresh();
   ui.reply = { ok: true, code: 'ws://localhost:8787?room=r&token=private' };
   for (const [language, pattern] of [[1, /更新/], [2, /更新/], [3, /Update/]]) {
@@ -954,18 +1005,24 @@ test('unsupported versions, redirects, offline state and bad replies cannot over
     assert.match(ui.alerts.at(-1), /Could not copy/);
   }
   ui.exportStatus = 200;
-  ui.reply.code = 'aiomne://example.org?room=main';
-  ui.copy();
+  for (const bad of ['aiomne://example.org?room=main', 'aiomne://example.org?room=r&token=private',
+      'ws://remote.example' + pcQuery, 'aiomne://example.org' + pcQuery + '&e2e=demo']) {
+    ui.reply.code = bad;
+    ui.copy();
+    ui.pairSteps = [input => { input.stringValue = bad; return 1; }];
+    ui.connect();
+  }
+  assert.ok(!ui.requests.some(r => r.url.endsWith('/config')));
   assert.equal(ui.clipboard, 'unchanged');
   assert.ok(!JSON.stringify(ui.alerts).includes('private'));
-  ui.reply.code = 'ws://localhost:8787?room=r&token=private';
+  ui.reply.code = 'ws://localhost:8787' + pcQuery;
   ui.blocked = true;
   ui.copy();
   assert.match(ui.alerts.at(-1), /Could not copy/);
 });
 
 // Run connect.mjs in a VM with local-only fixtures, never the real home or Agent.
-async function connect(input, accept = false) {
+async function connect(input, supported = true) {
   const result = { prompts: [], requests: [], output: [] };
   const source = readFileSync(path.join(__dirname, 'connect.mjs'), 'utf8').replace(/^import .*$/gm, '');
   const stop = {};
@@ -974,11 +1031,12 @@ async function connect(input, accept = false) {
     URL, AbortSignal, process, wait: async () => {}, homedir: () => '/test', join: path.posix.join,
     readFileSync: target => target === 0 ? input : JSON.stringify({ port: 8791, token: 'test' }),
     console: { log: msg => result.output.push(msg), error: msg => result.output.push(msg) },
-    spawnSync(exe, args) { result.prompts.push([exe, ...args]); return { status: accept ? 0 : 1 }; },
+    spawnSync(exe, args) { result.prompts.push([exe, ...args]); return { status: 0 }; },
     fetch: async (url, options) => {
       result.requests.push({ url, options });
       if (options.body) result.patch = JSON.parse(options.body);
-      return { ok: true, json: async () => ({ ok: true, connected: true, id: 'mac', ...result.patch }) };
+      const config = result.patch ? { id: 'joined-' + pcId, hub: result.patch.hub, room: 'actual-room' } : { id: 'mac' };
+      return { ok: true, json: async () => ({ ok: true, connected: true, caps: supported ? pcCaps : {}, ...config, config }) };
     },
     stop,
   };
@@ -986,35 +1044,67 @@ async function connect(input, accept = false) {
   return { ...result, code: result.code ?? process.exitCode };
 }
 
-test('connection helper preserves prefixes, IPv6, escaped fields and plain ws with confirmation', async () => {
-  for (const [address, hub, prompts] of [
-    ['aiomne://example.org/hub/', 'wss://example.org/hub', 0],
-    ['wss://[::1]:9000/a%20b', 'wss://[::1]:9000/a%20b', 0],
-    ['ws://localhost:8787', 'ws://localhost:8787', 1],
+test('connection helper preserves prefixes and IPv6 and confirms the assigned computer ID', async () => {
+  for (const [address, hub] of [
+    ['aiomne://example.org/hub/', 'wss://example.org/hub'],
+    ['wss://[::1]:9000/a%20b', 'wss://[::1]:9000/a%20b'],
+    ['ws://localhost:8787', 'ws://localhost:8787'],
   ]) {
-    const result = await connect(address + '?room=one%20two&token=private%2B&e2e=demo%26key', true);
+    const result = await connect(address + pcQuery);
     assert.equal(result.code, 0);
-    assert.equal(result.prompts.length, prompts);
-    assert.deepEqual(result.patch, { hub, room: 'one two', token: 'private+', e2e: 'demo&key' });
+    assert.equal(result.prompts.length, 1);
+    assert.ok(result.prompts[0].some(arg => arg.includes(new URL(hub).host)));
+    assert.deepEqual(result.patch, { hub, room: 'aiomne-join-v1', token: pcToken });
     assert.ok(result.requests.every(req => req.url.startsWith('http://127.0.0.1:8791/') && req.options.redirect === 'error'));
-    assert.doesNotMatch(JSON.stringify([result.output, result.prompts]), /private|demo/);
+    assert.ok(!JSON.stringify([result.output, result.prompts]).includes(pcToken));
   }
 });
 
-test('connection helper requires confirmation before clearing a saved E2E key', async () => {
-  const raw = 'aiomne://example.org?room=main&token=private';
-  const cancelled = await connect(raw);
-  assert.equal(cancelled.prompts.length, 1);
-  assert.match(JSON.stringify(cancelled.prompts), /disables end-to-end encryption/);
-  assert.equal(cancelled.patch, undefined);
-  const allowed = await connect(raw, true);
-  assert.equal(allowed.patch.e2e, '');
-  for (const bad of [raw + '&e2e=short', raw + '&token=duplicate', raw + '#fragment', raw.replace('example.org', 'user@example.org')]) {
-    const result = await connect(bad, true);
+test('connection helper rejects legacy credentials, unsafe hosts, mixed parameters and old Agents', async () => {
+  const raw = 'aiomne://example.org' + pcQuery;
+  const old = await connect(raw, false);
+  assert.equal(old.code, 1);
+  assert.equal(old.patch, undefined);
+  assert.match(old.output[0], /Update/);
+  for (const bad of ['aiomne://example.org?room=main&token=private', raw + '&e2e=secret', raw + '&token=duplicate',
+    raw + '#fragment', 'ws://example.org' + pcQuery, raw.replace('example.org', 'user@example.org')]) {
+    const result = await connect(bad);
     assert.equal(result.code, 1);
     assert.equal(result.requests.length, 0);
+    assert.ok(!JSON.stringify(result.output).includes(pcToken));
     assert.doesNotMatch(JSON.stringify(result.output), /private/);
   }
+});
+
+test('computer records allow revocation only, and invited Macs cannot invite other devices', () => {
+  const ui = startMenu(installedArgs);
+  const pair = ui.actions['showPairing:'];
+  ui.config = { token: 'a'.repeat(64), port: 8791 };
+  ui.status = { ok: true, connected: true, hub: 'wss://example.org', room: 'main', caps: pcCaps };
+  ui.refresh();
+  ui.devices = () => ({ ok: true, devices: [
+    { id: pcId, name: '[AIOmne-PC] Studio', mode: 'plan', pairedAt: Date.now(), online: true },
+  ] });
+  const select = popup => {
+    assert.match(popup.items[1], /电脑.*Studio/);
+    assert.doesNotMatch(popup.items[1], /只读|AIOmne-PC/);
+    popup.selectItemAtIndex(1);
+    return 1;
+  };
+  ui.pairSteps = [select, 0];
+  pair();
+  assert.equal(ui.deviceRequests.at(-1).action, 'list');
+  ui.pairSteps = [select, 1];
+  pair();
+  assert.deepEqual(ui.deviceRequests.at(-1), { action: 'revoke', id: pcId });
+  ui.status.caps = { ...pcCaps, 'agent.joined': 1 };
+  ui.refresh();
+  assert.equal(ui.copyItem.enabled, false);
+  assert.equal(ui.items.find(entry => entry?.action === 'showPairing:').enabled, false);
+  const count = ui.requests.length;
+  pair();
+  ui.copy();
+  assert.equal(ui.requests.length, count);
 });
 
 test('menu survives a missing Agent, recovers, and opens only the public origin', () => {

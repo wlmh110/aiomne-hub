@@ -64,10 +64,10 @@ npm run start:server -- --host 127.0.0.1 --static ../aiomne-webui/apps/web/dist
 
 ## 每台设备上的 Agent
 
-无需提前填写服务器信息。运行 `npm run start:agent`，再打开桌面端，在「设置连接」中粘贴连接码。Mac 也可按 [菜单栏说明](../packaging/macos/README.md) 启动。首次启动仅提供有本地令牌保护的回环接口，配对后自动连接，重启会沿用设置。
+无需提前填写服务器信息。运行 `npm run start:agent`，再打开桌面端，在「设置连接」中手动配置管理电脑，或粘贴一次性电脑邀请。Mac 也可按 [菜单栏说明](../packaging/macos/README.md) 启动。首次启动仅提供有本地令牌保护的回环接口，配对后自动连接，重启会沿用设置。
 
 如需手动指定服务器，Agent 主动连接 Hub，设备无需开放入站端口。先设置与 Hub 一致的
-`AIOMNE_TOKEN`。给同一房间内所有可信 Agent 设置相同的 `AIOMNE_E2E`，也可在第一台电脑的「设备配对」中启用加密。
+`AIOMNE_TOKEN`。同一房间内的管理电脑共用 `AIOMNE_E2E`，受邀电脑使用独立凭据。可在第一台电脑的「设备配对」中启用加密。
 浏览器用独立密钥配对，不需要输入房间主凭据。首次升级请阅读[配对说明](SHARING.md)和[安全检查清单](SECURITY-REVIEW.md)。
 在 Hub 所在机器上，可这样手动运行只读 Agent。
 

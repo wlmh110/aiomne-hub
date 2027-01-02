@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
-import { buildConnectionCode } from '../src/connection-code.js';
+import { createComputerInvite, JOIN_ROOM } from '../src/connection-code.js';
+import { initE2e } from '../src/e2e.js';
 import { startupAccess } from '../src/config.js';
 
 const secret = () => randomBytes(24).toString('base64url');
@@ -28,30 +29,34 @@ test('startup overrides keep credentials and elevated modes scoped to their save
   }
 });
 
-test('desktop connection codes preserve paths, ports, Unicode and reserved characters', () => {
-  const config = { room: '房间 #1', token: secret() + '+&?%', e2e: secret() + '=& ' + '#' };
+test('desktop invitations carry only an endpoint and a one-use ticket', async () => {
+  const room = '房间 #1', e2e = secret();
+  await initE2e(e2e);
   for (const [source, target] of [
     ['wss://[::1]:9000/tools/a%20b/', 'aiomne://[::1]:9000/tools/a%20b'],
     ['https://example.org/', 'aiomne://example.org'],
     ['ws://localhost:1234', 'ws://localhost:1234'],
     ['http://localhost:1234/sub/', 'ws://localhost:1234/sub'],
   ]) {
-    const code = buildConnectionCode({ ...config, hub: source });
+    const { code, request } = await createComputerInvite(source!, room);
     assert.equal(code.split('?')[0], target);
-    assert.deepEqual(Object.fromEntries(new URL(code).searchParams), config);
+    const fields = Object.fromEntries(new URL(code).searchParams);
+    assert.equal(fields.room, JOIN_ROOM);
+    assert.match(fields.token, /^join1\.[\w-]{22}\.[\w-]{43}$/);
+    assert.deepEqual(Object.keys(fields), ['room', 'token']);
+    assert.equal(fields.token.split('.')[1], request.id);
+    assert.ok(!JSON.stringify(request).includes(fields.token.split('.')[2]));
+    for (const value of [room, e2e]) assert.ok(!JSON.stringify({ code, request }).includes(value));
   }
-  const unsealed = buildConnectionCode({ ...config, hub: 'ws://localhost', e2e: undefined });
-  assert.equal(new URL(unsealed).searchParams.has('e2e'), false);
+  await initE2e();
+  await assert.rejects(createComputerInvite('wss://example.org', room));
 });
 
-test('invalid settings produce a generic error without credentials', () => {
+test('invalid settings produce a generic error without credentials', async () => {
   const token = secret();
   for (const hub of ['file:///tmp', 'http://', 'https://example.org?token=' + token, 'wss://example.org#x',
-    'wss://name:' + token + '@example.org', 'https://[bad-address']) {
-    assert.throws(() => buildConnectionCode({ hub, room: 'main', token }), { message: 'Invalid connection settings' });
-  }
-  for (const masked of ['', '********']) {
-    assert.throws(() => buildConnectionCode({ hub: 'wss://example.org', room: 'main', token: masked }));
+    'wss://name:' + token + '@example.org', 'https://[bad-address', 'ws://example.org']) {
+    await assert.rejects(createComputerInvite(hub, 'main'), (e: Error) => !e.message.includes(token));
   }
 });
 
@@ -71,6 +76,14 @@ test('native export requires local auth and a hello_ok for the active socket', {
     return { ws, hello };
   };
   const accept = async ({ ws, hello }: Awaited<ReturnType<typeof nextHello>>) => {
+    ws.on('message', data => {
+      const frame = JSON.parse(String(data));
+      if (frame.type !== 'device.manage') return;
+      assert.equal(frame.action, 'agent.create');
+      assert.ok(![token, e2e, next].some(value => String(data).includes(value)));
+      ws.send(JSON.stringify({ type: 'device.result', requestId: frame.requestId, ok: true,
+        expiresAt: Date.now() + 600000, devices: [], agents: [{ id: frame.id, missing: [] }] }));
+    });
     ws.send(JSON.stringify({ type: 'hello_ok', self: hello.agent.id, protocolVersion: 2, peers: [] }));
     ws.send(JSON.stringify({ type: 'ping', at: 1 }));
     await once(ws, 'message'); // Pong means the agent has processed the preceding hello_ok.
@@ -188,7 +201,9 @@ test('native export requires local auth and a hello_ok for the active socket', {
   const response = await request('POST');
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.equal(response.headers.has('access-control-allow-origin'), false);
-  assert.deepEqual(await response.json(), { ok: true, code: buildConnectionCode({ hub, room: 'initial', token, e2e }) });
+  const firstCode = (await response.json()).code;
+  assert.match(firstCode, /\?room=aiomne-join-v1&token=join1\.[\w-]{22}\.[\w-]{43}$/);
+  assert.ok(![token, e2e, 'initial'].some(value => firstCode.includes(value)));
   await t.test('changing servers requires explicit credentials and setup never overwrites an existing key', async () => {
     const bootstrap = { action: 'enableEncryption', hub, room: 'initial' };
     assert.equal((await request('POST', '/devices', {}, bootstrap)).status, 409);
@@ -197,7 +212,8 @@ test('native export requires local auth and a hello_ok for the active socket', {
       { hub: 'wss://example.org', token: next },
       { hub: hub + '?token=ignored', token }, { hub: 'wss://name:ignored@example.org', token },
     ]) assert.equal((await request('POST', '/config', {}, change)).status, 400);
-    assert.equal((await (await request('POST')).json()).code, buildConnectionCode({ hub, room: 'initial', token, e2e }));
+    const secondCode = (await (await request('POST')).json()).code;
+    assert.ok(secondCode && secondCode !== firstCode);
   });
   for (const path of ['/status', '/config']) {
     const data = await (await request('GET', path)).text();
@@ -270,7 +286,7 @@ test('native export requires local auth and a hello_ok for the active socket', {
       assert.equal(server.clients.size, 1);
     });
     await changeMode('plan');
-    assert.equal((await (await request('POST')).json()).code, buildConnectionCode({ hub, room: 'initial', token, e2e }));
+    assert.match((await (await request('POST')).json()).code, /token=join1\./);
   });
   const secondHello = nextHello();
   const update = await request('POST', '/config', {}, { room: 'changed', token: next, e2e: '' });
@@ -279,8 +295,7 @@ test('native export requires local auth and a hello_ok for the active socket', {
   assert.equal(second.hello.room, 'changed');
   assert.equal((await request('POST')).status, 409);
   await accept(second);
-  assert.deepEqual(await (await request('POST')).json(),
-    { ok: true, code: buildConnectionCode({ hub, room: 'changed', token: next }) });
+  assert.equal((await request('POST')).status, 422); // no E2E, no export fallback
   await t.test('first pairing enables encryption locally and returns no key to the pairing screen', async () => {
     const setup = { action: 'enableEncryption', hub, room: 'changed' };
     assert.equal((await request('POST', '/devices', {}, { ...setup, room: 'stale' })).status, 409);

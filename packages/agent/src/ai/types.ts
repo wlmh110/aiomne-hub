@@ -127,7 +127,7 @@ export interface AiProviderAdapter {
    * `capabilities.send` is true; `emit` publishes live provider output to
    * `ai.session` watchers. Resolves once the provider run has started.
    */
-  send?(args: AiSendArgs, emit: AiLiveEmit): Promise<AiSendData>;
+  send?(args: AiSendArgs, emit: AiLiveEmit, allowIdleHandoff?: boolean): Promise<AiSendData>;
 
   /**
    * Enqueue a message for the next run or dispatch on an idle Codex thread.
@@ -135,6 +135,7 @@ export interface AiProviderAdapter {
    * live queue events to `ai.session` watchers.
    */
   queue?(args: AiQueueArgs, emit: AiLiveEmit): Promise<AiQueueData>;
+  resumeCodexQueue?(id: string, queueId: string, queueVersion: string, emit: AiLiveEmit): Promise<{ id: string; turnId: string }>;
   /** Change a specific waiting submission without removing and re-enqueuing it. */
   updateQueue?(args: AiUpdateQueueArgs): Promise<AiUpdateQueueData>;
 

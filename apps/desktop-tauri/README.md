@@ -62,12 +62,13 @@ remains the minimal toolchain-check wrapper around `tauri build`.
 ## Tray + window behaviour (Electron parity)
 
 To access WebUI, use [Device pairing](../desktop/README.md#pair-a-browser).
-After connecting, use **Settings → Current server → Copy current code** to
-configure another trusted desktop client. The Windows
-app requests the code through the authenticated local API and writes it directly
+After enabling end-to-end encryption on the administrator computer, use
+**Settings → Current server → Copy one-time invitation** to configure another
+trusted desktop client. The Windows app requests the invitation through the authenticated local API and writes it directly
 to the clipboard. It requests exclusion from Windows clipboard history and cloud
-sync. Other clipboard managers may still retain it. The code contains reusable
-credentials. See the [client instructions](../desktop/README.md#copy-the-current-connection-code).
+sync. Other clipboard managers may still retain it. Each invitation works once
+within ten minutes and contains neither the administrator token nor the room key.
+See [Invite another computer](../desktop/README.md#invite-another-computer).
 
 The window and tray follow the Windows display language. Use **Settings → Language**
 to select English, 简体中文 or 繁體中文, or restore the system setting. The preference

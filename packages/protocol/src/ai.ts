@@ -52,6 +52,8 @@ export interface AiProviderCapabilities {
   queueAttachments?: boolean;
   /** The agent preserves explicit model and effort choices until this message starts. */
   queueModelSwitch?: boolean;
+  /** Explicitly continue a paused Codex queue, preserving the native head. */
+  resumeCodexQueue?: boolean;
   /** Can steer a running turn. */
   steer: boolean;
   /**
@@ -357,6 +359,10 @@ export interface AiSessionSummary {
   approvalNotice?: boolean;
   /** True only while the local Codex desktop approval channel is connected. */
   desktopApprovalsConnected?: boolean;
+  /** Live writer observation, independent of turn status. Omit when not known. */
+  codexWriter?: 'agent' | 'desktop' | 'releasing';
+  /** An explicit paired send may ask the linked desktop to yield this idle thread. */
+  canReleaseDesktop?: boolean;
   /** Completed/started turn count as reported by the provider. */
   turns: number;
   /** Total classified events in the transcript. */
@@ -644,6 +650,8 @@ export interface AiSendData {
   nativeQueued?: boolean;
   /** Only agent-held messages can be withdrawn or moved. */
   pendingId?: string;
+  /** Desktop has acknowledged an unsubscribe request. No new turn has started yet. */
+  handoffPending?: boolean;
 }
 
 /**

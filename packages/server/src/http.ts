@@ -79,17 +79,9 @@ export function createHttpHandler(hub: Hub, cfg: HttpConfig): HttpHandler {
       // The room E2E key never belongs in a request to the Hub.
       if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined)
         return json(res, 403, { ok: false, error: 'native client only' });
-      const token = bearer(req);
       const room = url.searchParams.get('room') || cfg.room;
-      const origin = requestOrigin(req);
-      return json(res, 200, {
-        ok: true,
-        url: `${origin.scheme}://${origin.authority}${origin.prefix}`,
-        wsUrl: `${origin.wsScheme}://${origin.authority}${origin.prefix}/ws`,
-        room,
-        token,
-        code: buildConnectionCode(origin.authority, room, token, origin.prefix),
-      });
+      const { scheme, authority, prefix } = requestOrigin(req);
+      return json(res, 200, connectionInfo(authority, room, scheme, prefix));
     }
 
     if (pathname === '/api/v1/agents') {
@@ -141,25 +133,16 @@ function bearer(req: http.IncomingMessage): string {
   return header.startsWith('Bearer ') ? header.slice(7) : '';
 }
 
-/**
- * Build the single copy-paste code:
- *   aiomne://host[:port]?room=<room>&token=<token>
- * The scheme-less aiomne:// form is transport-agnostic; clients map it to
- * ws:// for local hosts and wss:// otherwise (see the web UI's parser).
- */
-export function buildConnectionCode(
-  authority: string,
-  room: string,
-  token: string,
-  prefix = '',
-): string {
-  return `aiomne://${cleanAuthority(authority)}${normalizePrefix(prefix)}?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`;
+/** Metadata only. A local owner Agent issues encrypted one-use invitations. */
+export function connectionInfo(authority: string, room: string, scheme: 'http' | 'https' = 'http', prefix = '') {
+  const host = cleanAuthority(authority) + normalizePrefix(prefix);
+  const wsScheme = scheme === 'https' ? 'wss' : 'ws';
+  return { ok: true, url: `${scheme}://${host}`, wsUrl: `${wsScheme}://${host}/ws`, room };
 }
 
 /** Resolve the public http(s)/ws(s) origin of a request (proxy-aware). */
 function requestOrigin(req: http.IncomingMessage): {
   scheme: 'http' | 'https';
-  wsScheme: 'ws' | 'wss';
   authority: string;
   prefix: string;
 } {
@@ -168,9 +151,9 @@ function requestOrigin(req: http.IncomingMessage): {
   // "/aiomne" when an outer proxy strips that prefix.
   const forwardedProto = firstHeader(req.headers['x-forwarded-proto']).toLowerCase();
   const scheme = forwardedProto === 'https' ? 'https' : 'http';
-  const authority = cleanAuthority(firstHeader(req.headers['x-forwarded-host']) || firstHeader(req.headers.host));
-  const prefix = normalizePrefix(firstHeader(req.headers['x-forwarded-prefix']));
-  return { scheme, wsScheme: scheme === 'https' ? 'wss' : 'ws', authority, prefix };
+  const authority = firstHeader(req.headers['x-forwarded-host']) || firstHeader(req.headers.host);
+  const prefix = firstHeader(req.headers['x-forwarded-prefix']);
+  return { scheme, authority, prefix };
 }
 
 /** '' or '/something' (no trailing slash). */

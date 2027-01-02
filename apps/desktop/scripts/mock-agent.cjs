@@ -2,14 +2,14 @@
 /**
  * Development-only mock of the agent's loopback control API
  * (docs/PROTOCOL.md §6). Useful for exercising the desktop client while the
- * real @aiomne/agent is not running.
+ * real @aiomne/agent (built by another workstream) is not running.
  *
  * It is NOT part of the desktop app runtime and is never loaded by Electron.
  *
- *   node apps/desktop/scripts/mock-agent.cjs --port 18791 --home "$env:TEMP\aiomne-mock"
+ *   node apps/desktop/scripts/mock-agent.cjs --port 18791 --home F:\tmp\fk-desktop-test
  *
  * Then launch the desktop client with that home so it reads the token file:
- *   $env:USERPROFILE="$env:TEMP\aiomne-mock"; npx electron apps/desktop
+ *   $env:USERPROFILE='F:\tmp\fk-desktop-test'; npx electron apps/desktop
  */
 
 'use strict';

@@ -212,9 +212,24 @@ Providers: `codex` (`~/.codex`), `claude` (`~/.claude/projects`), `dsh`
 (`~/.dsh`). Titles follow the desktop apps: codex uses `thread_name`, claude and
 dsh use the first real user message.
 
+### Continuing a paused Codex queue
+
+Read `resumeCodexQueue` from the Codex provider capabilities. An encrypted,
+paired device with write access can request `ai.resumeCodexQueue` with exactly
+`{id, queueId, queueVersion}`. Use the session ID and the first entry in
+the native queue group from a fresh, complete `ai.session` result. Offer
+this action only when the last turn was interrupted and no turn is active.
+Do not send a message body, an attachment or a model override in this call.
+
+The Agent rechecks the queue and writer, then requests `thread/queue/start`
+by the original submission ID. A confirmed response contains `{id, turnId}`.
+On a stale queue, competing owner or uncertain result, refresh the session
+and require a new user action. Never replay the input. See the
+[Codex integration guide](AI-INTEGRATION.md#continuing-a-thread-open-in-codex).
+
 ## 5. HTTP API
 
-`/api/health`, `/api/v1/health` and `/openapi.json` are public. `/api/peers` and the remaining `/api/v1/*` endpoints require `Authorization: Bearer <token>`. Never put `token` or `e2e` in a query string. `GET /api/v1/connection` is for trusted native administrators and returns a reusable desktop code without a room E2E key.
+`/api/health`, `/api/v1/health` and `/openapi.json` are public. `/api/peers` and the remaining `/api/v1/*` endpoints require `Authorization: Bearer <token>`. Never put `token` or `e2e` in an HTTP query string. `GET /api/v1/connection` and the administrative CLI return only setup metadata (`ok`, `url`, `wsUrl`, `room`).
 
 | method | path | body |
 |---|---|---|
@@ -244,7 +259,7 @@ Saving valid settings starts the connection. Only a Hub acknowledgement sets
 | GET | `/status` | `{ ok, pid, version, id, name, mode, hub, room, configured, connected, peers, caps }` |
 | GET | `/config` | `{ ok, config: { id, hub, token: "********", hasToken, room, name, tags, mode } }` |
 | POST | `/devices` | native desktop only. Actions `list`, `create`, `update`, `revoke`, or `enableEncryption` on a connected, unencrypted machine with matching Hub and room |
-| POST | `/connection-code` | `{}` → `{ ok: true, code }` for the authenticated Hub connection, native clients only |
+| POST | `/connection-code` | `{}` → `{ ok: true, code }` single-use invitation for another computer, owner client only |
 | POST | `/config` | saves locally and connects when configured → `{ ok, config, reconnecting }` |
 | POST | `/mode` | `{ mode: "plan"\|"edit"\|"bypass" }` → `{ ok, mode }` |
 | GET | `/metrics` | `{ ok, metrics: MetricsSample }` |
@@ -252,17 +267,32 @@ Saving valid settings starts the connection. Only a Hub acknowledgement sets
 The desktop requests a code only on an explicit copy action. The local endpoint
 requires the per-machine token, rejects requests with Origin or Sec-Fetch-Site headers, and sends
 `Cache-Control: no-store`. It returns 409 before the Hub accepts the connection
-or while it reconnects. The code contains reusable credentials including the
-end-to-end key when enabled. Never log it, include it in status or transmit it
-through a remote Hub operation. TLS uses the `aiomne://` scheme. Plain WebSocket
-connections retain `ws://`. Both preserve the room, port and proxy path.
+or while it reconnects. A connected owner with E2E can request a 10-minute
+computer invitation. Installed shells carry it as
+`aiomne://host/path?room=aiomne-join-v1&token=join1.<id>.<invite>`.
+These are a fixed marker and one-use ticket. The desktop sends the fields
+to the local configuration API only. Never send that URL to an HTTP endpoint.
+Unencrypted WebSocket invitations are restricted to loopback.
+
+The owner uses `device.manage` with `agent.create` to store a proof and two
+encrypted copies of a fresh per-computer grant key. The recipient generates
+a P-256 key pair and sends `agent.claim` with the proof and public key.
+The Hub consumes the invitation durably before returning `agent.ready`.
+Reconnections use `agent.hello`, `agent.challenge`, and `agent.auth`,
+signing `aiomne.agent.v1/<id>/<nonce>`. The Hub binds the computer to the
+invited room and to `joined-<id>`. It cannot manage devices or sign in as a UI.
+
+On `agent.sync` the owner rewraps missing browser grants with the computer's
+key via `agent.grant`. The Hub checks the original grant IV and removes stale
+wrappers on permission changes. A missing wrapper closes that route.
+`agent.revoke` removes the computer, its routes and associated guest access.
 
 Errors are `{ ok: false, code, error }`. Mode changes are **local-only** by
 design: a remote UI can read `mode` from `AgentInfo` but cannot raise it.
 
 ## 7. End-to-end encryption
 
-Trusted native clients in one room use a shared E2E key. Paired browsers work with an independent key and guests with a per-share key. The Hub sees routing, timing and authorization metadata. Only use trusted WebUI origins and keep native secrets off the website.
+Owner computers in one room use the room E2E key. Invited computers each use a separate grant key. Each browser has an independent key and guests use a per-share key. The Hub sees routing, timing and authorization metadata. Only use trusted WebUI origins and keep native secrets off the website.
 
 - Key: `PBKDF2-SHA256(secret, salt="fleetkit.e2e.v1", 200000)` → AES-256-GCM.
 - Encrypted fields: `cmd.args`, `result.data`, `sub.args`, `event.data`.

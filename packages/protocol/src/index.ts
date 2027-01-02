@@ -444,6 +444,10 @@ export interface OpMap {
   'ai.send': { args: AiSendArgs; data: AiSendData };
   /** Enqueue a user message for a session's current/next run (write op). */
   'ai.queue': { args: AiQueueArgs; data: AiQueueData };
+  'ai.resumeCodexQueue': {
+    args: { id: string; queueId: string; queueVersion: string };
+    data: { id: string; turnId: string };
+  };
   'ai.updateQueue': { args: AiUpdateQueueArgs; data: AiUpdateQueueData };
   'ai.cancelQueued': { args: AiCancelQueuedArgs; data: AiCancelQueuedData };
   /** Steer the active turn of a session without ending it (write op). */
@@ -517,6 +521,7 @@ export const WRITE_OPS = [
   // Queueing a message mutates the provider's pending-input state; interrupting
   // kills a running provider process. Both are control writes (plan mode denies).
   'ai.queue',
+  'ai.resumeCodexQueue',
   'ai.updateQueue',
   'ai.cancelQueued',
   'ai.interrupt',

@@ -23,7 +23,8 @@ import {
 import { isSealed, seal } from '@aiomne/protocol/crypto';
 import { AgentError, toFleetError } from './errors.js';
 import { DEFAULT_HUB, isAgentMode, isHubAddress, loadStoredConfig, resolveIdentity, sameHubAddress, saveStoredConfig, startupAccess } from './config.js';
-import { buildConnectionCode } from './connection-code.js';
+import type { JoinedIdentity } from './config.js';
+import { claimComputer, isComputerInvite, signComputerChallenge } from './connection-code.js';
 import { DeviceSession, openDeviceRequest, type DeviceResult } from './devices.js';
 import { LogBus } from './logbus.js';
 import { MetricsSampler } from './metrics.js';
@@ -72,6 +73,7 @@ interface Config {
   mode: AgentMode;
   /** Optional E2E secret: when set, payloads are sealed and the hub sees ciphertext. */
   e2e?: string;
+  joined?: JoinedIdentity;
 }
 
 function die(msg: string): never {
@@ -149,6 +151,15 @@ function parseArgs(argv: string[]): Config {
     }
   }
   Object.assign(cfg, startupAccess(stored, cfg.hub, overrides));
+  // Never inherit a signing identity across a room/server change or use
+  // it together with deployment credentials supplied on the command line.
+  if (stored.joined && stored.hub && sameHubAddress(stored.hub, cfg.hub) &&
+      stored.room === cfg.room && !overrides.token && !overrides.e2e) {
+    cfg.joined = stored.joined;
+    cfg.token = '';
+    cfg.e2e = undefined;
+  }
+  if (isComputerInvite(cfg.room, cfg.token)) cfg.token = '';
   if (!cfg.token.trim() || isMaskedToken(cfg.token.trim())) cfg.token = '';
   if (!cfg.token && !cfg.hub.trim()) cfg.hub = DEFAULT_HUB;
   if (!isAgentMode(cfg.mode)) die('mode must be plan|edit|bypass');
@@ -157,6 +168,9 @@ function parseArgs(argv: string[]): Config {
 }
 
 const cfg = parseArgs(process.argv.slice(2));
+const machineId = () => cfg.joined ? 'joined-' + cfg.joined.id : cfg.id;
+const configured = () => !!(cfg.token || cfg.joined);
+const encryptionSecret = () => cfg.joined?.grantKey ?? cfg.e2e;
 
 /* -------------------------------------------------------------- agent state */
 
@@ -177,6 +191,8 @@ console.log(
 
 /** v2 capability map: capability -> version. UIs gate their panels on this. */
 const caps: Capabilities = {
+  'agent.invite': 1,
+  ...(cfg.joined ? { 'agent.joined': 1 } : {}),
   'sys.info': 1,
   'mode.editRestricted': 1,
   exec: 1,
@@ -205,7 +221,7 @@ const caps: Capabilities = {
 };
 
 const info: AgentInfo = {
-  id: cfg.id,
+  id: machineId(),
   name: cfg.name,
   os: process.platform,
   arch: process.arch,
@@ -247,6 +263,7 @@ function sendToHub(frame: ServerFrame, deviceKey?: CryptoKey, active?: () => boo
 const subscriptions = new SubscriptionManager(sendToHub, { metrics, logs, ptys, watchers, ai: aiRegistry });
 const sessionShares = new SessionShares(aiRegistry);
 let updatingEncryption = false;
+let claiming = false;
 
 /** In-flight cmds by protocol id, so hub `cancel` frames can abort them. */
 const inflight = new Map<string, AbortController>();
@@ -286,7 +303,7 @@ async function connect(): Promise<void> {
   const attempt = ++connectionAttempt;
   // First launch still serves authenticated local settings. A mode change or
   // partial save must not trigger a credential-free hello or a retry loop.
-  if (!cfg.token) {
+  if (!configured()) {
     console.log('[agent] waiting for connection settings from the local desktop');
     return;
   }
@@ -338,6 +355,10 @@ async function connect(): Promise<void> {
     if (e2eEnabled()) info.deviceChannel = randomBytes(16).toString('base64url');
     else delete info.deviceChannel;
     // The TCP/WebSocket handshake does not authenticate the room or token.
+    if (cfg.joined) {
+      sock.send(JSON.stringify({ type: 'agent.hello', id: cfg.joined.id }));
+      return;
+    }
     const hello: ClientFrame = { type: 'hello', role: 'agent', room: cfg.room, token: cfg.token, agent: info };
     sock.send(JSON.stringify(hello));
   });
@@ -346,11 +367,15 @@ async function connect(): Promise<void> {
     void onMessage(sock, raw);
   });
 
-  sock.on('close', () => {
+  sock.on('close', (code) => {
     clearInterval(ping);
     if (sock !== ws) return;
     ws = null;
     closeConnectionState();
+    if (cfg.joined && code === 4003) {
+      console.warn('[agent] computer authorization refused — a new invitation is required');
+      return;
+    }
     console.log(`[agent] disconnected — retrying in ${backoff}ms`);
     scheduleConnect(backoff);
     backoff = Math.min(backoff * 2, 15_000);
@@ -381,7 +406,7 @@ function reconnectNow(reason: string): void {
     }
   }
   backoff = 500;
-  if (cfg.token) console.log(`[agent] reconnecting (${reason})`);
+  if (configured()) console.log(`[agent] reconnecting (${reason})`);
   connect();
 }
 
@@ -389,15 +414,26 @@ async function onMessage(sock: WebSocket, raw: WebSocket.RawData): Promise<void>
   if (sock !== ws) return;
   // ServerFrame covers the hub→agent side (incl. sub/unsub/cancel in v2); ping
   // is client-oriented but accepted defensively.
-  let frame: ServerFrame | PingFrame | DeviceResult;
+  let frame: ServerFrame | PingFrame | DeviceResult | { type: 'agent.challenge'; nonce: string } | { type: 'agent.sync' };
   try {
     frame = JSON.parse(String(raw)) as typeof frame;
   } catch {
     return;
   }
   switch (frame.type) {
+    case 'agent.challenge':
+      if (!cfg.joined || connected) return sock.close(4003);
+      try {
+        const signature = signComputerChallenge(cfg.joined, frame.nonce);
+        sock.send(JSON.stringify({ type: 'agent.auth', agent: info, signature }));
+      } catch { sock.close(4003); }
+      return;
+    case 'agent.sync':
+      if (!cfg.joined) void devices?.syncComputers();
+      return;
     case 'hello_ok':
       if (connected) return;
+      if (cfg.joined && frame.self !== info.id) return sock.close(4003);
       backoff = 500;
       connected = true;
       if (e2eEnabled()) {
@@ -425,8 +461,9 @@ async function onMessage(sock: WebSocket, raw: WebSocket.RawData): Promise<void>
       pendingSubs.set(frame.id, pending);
       const current = () => sock === ws && hubReady() && pendingSubs.get(frame.id) === pending;
       try {
+        if (cfg.joined && !frame.device) throw new AgentError('MODE_DENIED', 'Paired device required');
         const access = frame.device === undefined ? undefined : await deviceSession().authorize(frame.device, mode);
-        const args = access ? await openDeviceRequest(frame, access.key, cfg.id) : await decodePayload(frame.args);
+        const args = access ? await openDeviceRequest(frame, access.key, info.id) : await decodePayload(frame.args);
         if (current()) subscriptions.handleSub({ ...frame, args }, access?.key,
           access && isSealed(frame.args) ? frame.args.enc.iv : undefined, access?.mode ?? mode);
       } catch {
@@ -474,10 +511,10 @@ async function executeShareCmd(sock: WebSocket, cmd: CmdFrame, op: ShareOp): Pro
     initialMode === mode && sock === ws && sock.readyState === WebSocket.OPEN;
   inflight.set(cmd.id, controller);
   try {
-    if (cmd.to !== cfg.id) throw new AgentError('MODE_DENIED', '分享的目标不可用。');
+    if (cmd.to !== info.id || (cfg.joined && !cmd.device)) throw new AgentError('MODE_DENIED', '分享的目标不可用。');
     const access = cmd.device === undefined ? undefined : await deviceSession().authorize(cmd.device, initialMode);
     const data = await sessionShares.execute(op, cmd.args, {
-      agentId: cfg.id, mode: access?.mode ?? initialMode, ownerKey: access?.key, isCurrent,
+      agentId: info.id, mode: access?.mode ?? initialMode, ownerKey: access?.key, isCurrent,
     });
     if (isCurrent()) {
       sock.send(JSON.stringify({ type: 'result', id: cmd.id, ok: true, data } satisfies ResultFrame));
@@ -507,8 +544,9 @@ async function executeCmd(sock: WebSocket, cmd: CmdFrame): Promise<void> {
   const current = () => sock === ws && hubReady() && inflight.get(cmd.id) === controller;
   let reply: { key: CryptoKey; requestIv: string } | undefined;
   try {
+    if (cfg.joined && !cmd.device) throw new AgentError('MODE_DENIED', 'Paired device required');
     const access = cmd.device === undefined ? undefined : await deviceSession().authorize(cmd.device, mode);
-    const args = access ? await openDeviceRequest(cmd, access.key, cfg.id, deviceSession()) :
+    const args = access ? await openDeviceRequest(cmd, access.key, info.id, deviceSession()) :
       await decodePayload(cmd.args).catch(e => { throw new AgentError('BAD_REQUEST', e.message); });
     if (access && isSealed(cmd.args)) reply = { key: access.key, requestIv: cmd.args.enc.iv };
     if (!current() || controller.signal.aborted) return;
@@ -569,16 +607,16 @@ function hubReady(): boolean {
 
 function currentConfig(): LocalConfig {
   return {
-    id: cfg.id,
+    id: info.id,
     hub: cfg.hub,
-    token: cfg.token ? MASKED_TOKEN : '',
-    hasToken: Boolean(cfg.token),
+    token: configured() ? MASKED_TOKEN : '',
+    hasToken: configured(),
     room: cfg.room,
     name: cfg.name,
     tags: [...cfg.tags],
     mode,
     e2e: cfg.e2e ?? '',
-    hasE2e: Boolean(cfg.e2e),
+    hasE2e: !!encryptionSecret(),
   };
 }
 
@@ -586,12 +624,12 @@ const localRuntime: LocalApiRuntime = {
   status: (): LocalStatus => ({
     version: VERSION,
     updates: updates.status(),
-    id: cfg.id,
+    id: info.id,
     name: cfg.name,
     mode,
     hub: cfg.hub,
     room: cfg.room,
-    configured: Boolean(cfg.token),
+    configured: configured(),
     connected: hubReady(),
     peers,
     caps,
@@ -599,32 +637,57 @@ const localRuntime: LocalApiRuntime = {
 
   config: currentConfig,
   update: (request) => updates.request(request),
-  devices: (request) => deviceSession().manage(request),
-  connectionCode: () => hubReady() ? buildConnectionCode(cfg) : null,
+  devices: (request) => {
+    if (cfg.joined) throw new AgentError('MODE_DENIED', '请在主电脑上管理设备。');
+    return deviceSession().manage(request);
+  },
+  connectionCode: () => hubReady() && !cfg.joined ? deviceSession().inviteComputer() : null,
 
   applyConfig: async (patch): Promise<LocalConfig> => {
     // Derive the new key first. Only publish the updated configuration and
     // invalidate the previous socket together, with no await between them.
-    if (updatingEncryption) throw new AgentError('BUSY', 'Connection settings are changing', true);
+    if (updatingEncryption || claiming) throw new AgentError('BUSY', 'Connection settings are changing', true);
+    const invite = isComputerInvite(patch.room, patch.token);
     const keepToken = !patch.token || isMaskedToken(patch.token);
     const switching = patch.hub && !sameHubAddress(patch.hub, cfg.hub);
-    if (switching && cfg.token && keepToken)
+    if (!invite && switching && configured() && keepToken)
       throw new AgentError('BAD_REQUEST', '切换服务器时，请提供新服务器的令牌或桌面连接码。');
-    if (switching && cfg.e2e && patch.e2e === undefined)
+    if (!invite && switching && encryptionSecret() && patch.e2e === undefined)
       throw new AgentError('BAD_REQUEST', '切换服务器时，请明确配置新服务器的端到端密钥或使用桌面连接码。');
-    const next = { ...cfg, mode, ...patch, token: keepToken ? cfg.token : patch.token! };
-    if (switching && !patch.mode) next.mode = 'plan';
+    const next: Config = { ...cfg, mode, ...patch, token: keepToken ? cfg.token : patch.token!, joined: cfg.joined };
+    if (invite) {
+      if (!patch.hub || !patch.room || !patch.token || patch.e2e) throw new AgentError('BAD_REQUEST', '请使用完整的电脑邀请。');
+      // The old connection stays usable during redemption. Only install
+      // credentials after authenticating the encrypted response.
+      claiming = true;
+      try {
+        const bound = await claimComputer(patch.hub, patch.room, patch.token, next.name);
+        Object.assign(next, bound, { mode: 'plan', token: '', e2e: undefined });
+      } finally { claiming = false; }
+    } else if (cfg.joined) {
+      if (keepToken) {
+        if (next.room !== cfg.room || patch.e2e) throw new AgentError('BAD_REQUEST', '请用新邀请切换电脑所属的房间。');
+      } else {
+        if (!patch.hub || !patch.room || patch.e2e === undefined) throw new AgentError('BAD_REQUEST', '请提供完整的新服务器配置。');
+        next.joined = undefined;
+        next.mode = 'plan';
+      }
+    } else if (switching && !patch.mode) next.mode = 'plan';
     if (!next.e2e) next.e2e = undefined;
     updatingEncryption = true;
     try {
-      const install = patch.e2e !== undefined ? await prepareE2e(next.e2e) : undefined;
+      const secret = next.joined?.grantKey ?? next.e2e;
+      const install = secret !== encryptionSecret() ? await prepareE2e(secret) : undefined;
       if (!saveStoredConfig(next)) throw new AgentError('INTERNAL', 'Could not persist connection settings');
       install?.();
       Object.assign(cfg, next);
+      info.id = machineId();
+      if (cfg.joined) caps['agent.joined'] = 1;
+      else delete caps['agent.joined'];
       info.name = cfg.name;
       info.tags = [...cfg.tags];
       info.mode = mode = cfg.mode;
-      if (cfg.e2e) caps.e2e = 1;
+      if (secret) caps.e2e = 1;
       else delete caps.e2e;
     } finally {
       updatingEncryption = false;
@@ -634,7 +697,7 @@ const localRuntime: LocalApiRuntime = {
   },
 
   setMode: async (next): Promise<void> => {
-    if (updatingEncryption) throw new AgentError('BUSY', 'Connection settings are changing', true);
+    if (updatingEncryption || claiming) throw new AgentError('BUSY', 'Connection settings are changing', true);
     if (!isAgentMode(next)) throw new AgentError('BAD_REQUEST', 'mode must be plan|edit|bypass');
     if (mode === next) return;
     if (!saveStoredConfig({ mode: next })) throw new AgentError('INTERNAL', 'Could not persist permission settings');
@@ -702,10 +765,10 @@ async function bootstrap(ready: () => void): Promise<void> {
       }
     }, 1000).unref();
   }
-  if (cfg.e2e) {
+  if (encryptionSecret()) {
     updatingEncryption = true;
     try {
-      await initE2e(cfg.e2e);
+      await initE2e(encryptionSecret());
     } finally {
       updatingEncryption = false;
     }

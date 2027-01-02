@@ -65,6 +65,9 @@ export interface AgentStatus {
   /** True only when the running agent enforces the narrower Edit permissions. */
   editRestricted: boolean;
   encrypted: boolean;
+  /** Native desktop invitation support and whether this computer joined by invitation. */
+  canInvite: boolean;
+  joined: boolean;
   connected: boolean;
   version?: string;
   /** Absent on agents that predate local client updates. */
@@ -82,12 +85,11 @@ export interface AgentConfig {
   tags: string[];
   mode: AgentMode;
   /**
-   * Saved end-to-end encryption secret in plaintext ('' when E2E is disabled).
-   * Desktop agents in the same room share this secret. Paired browsers have
-   * separate keys. Older agent builds may not return this field.
+   * Administrators can edit the room key. Invited computers never expose
+   * a key to the renderer, even when end-to-end encryption is enabled.
    */
   e2e: string;
-  /** Whether the agent has an E2E secret stored (`e2e` non-empty). */
+  /** Whether the agent has end-to-end encryption enabled. */
   hasE2e: boolean;
 }
 

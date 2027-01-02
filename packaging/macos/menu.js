@@ -10,7 +10,7 @@ var plist = home + '/Library/LaunchAgents/dev.aiomne.menubar.plist';
 var nativeApp, statusItem, menu, actions, timer, agentParent;
 var statusLine, modeLine, openItem, refreshItem, quitItem, webAddress, current;
 var copyItem, copyWarning, copyTimer, ringImage;
-var nodePath, connectScript, sourceRoot, connectItem, connectTask, startupPending;
+var nodePath, sourceRoot, connectItem, connecting = false, startupPending;
 var serverItem, serverMenu, serverHost, switchItem, hasServer = false;
 var languageItem, languageMenu, languageWarning, languageChoices = [];
 var overviewItem, overview, overviewOnly, lastCheck;
@@ -49,9 +49,19 @@ var translations = {
     connected: '已连接服务器', connecting: '正在连接服务器…', waiting: '等待本机客户端启动',
     setup: '尚未配置服务器', connect: '粘贴连接码…', starting: '正在启动本机客户端…',
     manage: '管理服务器', change: '切换服务器…',
-    helperFailed: '连接工具不可用，请检查 Node.js 和下载包中的 Connect.command。',
+    accept: '接受邀请', paste: '请粘贴管理电脑生成的一次性邀请。旧连接码已停用。新电脑默认只读。',
+    joinFailed: '未能兑换邀请。请检查服务器版本和网络。若邀请已使用或过期，请重新生成。',
+    joined: '本机通过邀请加入。请在管理电脑上管理设备。',
+    trustPc: '请确认邀请来自你信任的管理电脑。接受后将替换现有连接。即使本机只读，已配对的浏览器也能查看本机文件和会话。',
+    manual: '手动配置', token: '服务器管理员令牌', key: '房间密钥（首次配置可留空）',
+    manualHint: '仅用于管理电脑。请填写可信服务器的安全地址、房间、管理员令牌和房间密钥。首次连接后可在「设备配对」中生成密钥。',
+    manualConfirm: '请核对服务器地址。管理员令牌将发送到此服务器，现有连接将被替换。',
+    manualFailed: '设置未能保存，请核对连接信息和本机客户端版本。',
+    pc: '电脑', removePc: '撤销会断开这台电脑的连接，或使待用邀请立即失效。',
+    copy: '复制一次性电脑邀请', privateCode: '新版客户端 10 分钟内可用一次，新电脑默认只读',
+    copied: '已复制一次性邀请', copyFailed: '无法复制邀请，请检查服务器版本和连接后重试。',
+    upgrade: '请先更新并重新启动本机客户端，再使用电脑邀请。', ok: '知道了',
     offline: '后台连接程序未就绪', unknown: '未知权限',
-    copy: '复制当前连接码', privateCode: '含长期凭据，仅供可信桌面客户端配置服务器',
     pairing: '设备配对', pairNext: '继续', pairNew: '配对新浏览器', pairName: '设备名称（选填）',
     pairNotice: '邀请仅限 10 分钟内使用一次，配对后长期有效。权限取设备授权和电脑本机设置中的较低者。只读也能查看会话和文件。给他人看单条会话，请在 WebUI 中分享。',
     pairPending: '待配对，有效至', pairOnline: '在线', pairOffline: '离线',
@@ -61,11 +71,9 @@ var translations = {
     pairCopy: '复制配对链接', pairCopied: '已复制配对链接。', pairHide: '隐藏',
     pairRevoke: '撤销', pairConfirm: '撤销设备后，该浏览器将断开连接，它创建的会话分享也会失效。撤销待用邀请后，链接立即失效。',
     pairRevoked: '已撤销授权。', pairSaved: '设备权限已更新。', pairEncryption: '请先开启端到端加密再配对。',
-    pairEnable: '开启加密', pairSetup: '在本机生成端到端加密密钥并重连？若其他电脑已有密钥，请取消并使用那台电脑的桌面连接码。',
+    pairEnable: '开启加密', pairSetup: '在本机生成端到端加密密钥并重连？若已有管理电脑，请取消并使用那台电脑的一次性邀请。',
     pairEnabled: '已开启端到端加密。重新连接后，请再次打开设备配对。',
     pairFailed: '未能确认操作结果，请检查服务器和 WebUI 地址后重试。', pairUpgrade: '请更新本机后台程序和服务器后重试。',
-    copied: '已复制连接码', copyFailed: '无法复制当前连接码，请检查本机连接后重试。',
-    upgrade: '请先更新并重新启动本机后台程序，再复制连接码。', ok: '知道了',
     modes: { plan: '只读', edit: '编辑', bypass: '完全访问' },
     open: '打开 WebUI', refresh: '刷新连接状态', quit: '退出菜单栏（保留后台连接）'
   },
@@ -96,9 +104,19 @@ var translations = {
     connected: '已連線至伺服器', connecting: '正在連線至伺服器…', waiting: '等待本機用戶端啟動',
     setup: '尚未設定伺服器', connect: '貼上連線碼…', starting: '正在啟動本機用戶端…',
     manage: '管理伺服器', change: '切換伺服器…',
-    helperFailed: '連線工具無法使用，請檢查 Node.js 及下載包中的 Connect.command。',
+    accept: '接受邀請', paste: '請貼上管理電腦產生的一次性邀請。舊連線碼已停用。新電腦預設唯讀。',
+    joinFailed: '未能兌換邀請。請檢查伺服器版本和網路。若邀請已使用或過期，請重新產生。',
+    joined: '本機透過邀請加入。請在管理電腦上管理裝置。',
+    trustPc: '請確認邀請來自你信任的管理電腦。接受後會取代現有連線。即使本機唯讀，已配對的瀏覽器也能查看本機檔案及對話。',
+    manual: '手動設定', token: '伺服器管理員權杖', key: '房間金鑰（首次設定可留空）',
+    manualHint: '僅供管理電腦使用。請輸入可信任伺服器的安全網址、房間、管理員權杖及房間金鑰。首次連線後可在「裝置配對」產生金鑰。',
+    manualConfirm: '請核對伺服器網址。管理員權杖將送到此伺服器，現有連線會被取代。',
+    manualFailed: '設定未能儲存，請核對連線資訊及本機用戶端版本。',
+    pc: '電腦', removePc: '撤銷會中斷這台電腦的連線，或使待用邀請立即失效。',
+    copy: '複製一次性電腦邀請', privateCode: '新版用戶端 10 分鐘內可用一次，新電腦預設唯讀',
+    copied: '已複製一次性邀請', copyFailed: '無法複製邀請，請檢查伺服器版本和連線後再試一次。',
+    upgrade: '請先更新並重新啟動本機用戶端，再使用電腦邀請。', ok: '知道了',
     offline: '背景連線程式尚未就緒', unknown: '未知權限',
-    copy: '複製目前的連線碼', privateCode: '含長期憑證，僅供信任的桌面用戶端設定伺服器',
     pairing: '裝置配對', pairNext: '繼續', pairNew: '配對新瀏覽器', pairName: '裝置名稱（選填）',
     pairNotice: '邀請僅限 10 分鐘內使用一次，配對後長期有效。權限以裝置授權和電腦本機設定中較低的權限為準。唯讀也能查看對話和檔案。若要分享單一對話，請在 WebUI 操作。',
     pairPending: '待配對，有效至', pairOnline: '在線', pairOffline: '離線',
@@ -108,11 +126,9 @@ var translations = {
     pairCopy: '複製配對連結', pairCopied: '已複製配對連結。', pairHide: '隱藏',
     pairRevoke: '撤銷', pairConfirm: '撤銷裝置後，該瀏覽器會中斷連線，透過它建立的對話分享也會失效。撤銷待用邀請後，連結立即失效。',
     pairRevoked: '已撤銷授權。', pairSaved: '已更新裝置權限。', pairEncryption: '請先開啟端對端加密再配對。',
-    pairEnable: '開啟加密', pairSetup: '在本機產生端對端加密金鑰並重新連線？若其他電腦已有金鑰，請取消並使用該電腦的桌面連線碼。',
+    pairEnable: '開啟加密', pairSetup: '在本機產生端對端加密金鑰並重新連線？若已有管理電腦，請取消並使用該電腦的一次性邀請。',
     pairEnabled: '已開啟端對端加密。重新連線後，請再次開啟裝置配對。',
     pairFailed: '無法確認操作結果，請檢查伺服器和 WebUI 網址後再試。', pairUpgrade: '請先更新本機背景程式及伺服器。',
-    copied: '已複製連線碼', copyFailed: '無法複製連線碼，請檢查本機連線再試一次。',
-    upgrade: '請先更新並重新啟動本機背景程式，再複製連線碼。', ok: '知道了',
     modes: { plan: '唯讀', edit: '編輯', bypass: '完整存取' },
     open: '開啟 WebUI', refresh: '重新整理連線狀態', quit: '結束選單列程式（保留背景連線）'
   },
@@ -143,9 +159,19 @@ var translations = {
     connected: 'Connected to server', connecting: 'Connecting to server…', waiting: 'Waiting for the local client',
     setup: 'Server not configured', connect: 'Paste connection code…', starting: 'Starting local client…',
     manage: 'Manage server', change: 'Switch server…',
-    helperFailed: 'Check Node.js and the Connect.command helper in your download.',
+    accept: 'Accept invitation', paste: 'Paste a one-time invitation from the administrator computer. Old codes are disabled. This Mac starts in read-only mode.',
+    joinFailed: 'Could not redeem the invitation. Check the server version and connection. If used or expired, create another invitation.',
+    joined: 'Use the administrator computer to manage devices.',
+    trustPc: 'Only accept invitations from your own trusted administrator. This replaces any current connection. Paired browsers can view files and conversations on this Mac even in read-only mode.',
+    manual: 'Manual setup', token: 'Server administrator token', key: 'Room key (optional for first setup)',
+    manualHint: 'For administrator computers only. Enter the secure server URL, room, administrator token and room key. On first setup you can generate the key under Device pairing after connecting.',
+    manualConfirm: 'Check the address carefully. Your administrator token will be sent to this server and any current connection will be replaced.',
+    manualFailed: 'Could not save the settings. Check the connection details and local client version.',
+    pc: 'Computer', removePc: 'Revoking disconnects the computer or immediately invalidates a pending invitation.',
+    copy: 'Copy one-time computer invitation', privateCode: 'Updated clients only. Use once in 10 minutes. Read-only by default.',
+    copied: 'One-time invitation copied', copyFailed: 'Could not copy the invitation. Check the server version and connection.',
+    upgrade: 'Update and restart the local client to use computer invitations.', ok: 'OK',
     offline: 'Local agent unavailable', unknown: 'Unknown permissions',
-    copy: 'Copy current connection code', privateCode: 'Long-term credentials for trusted desktop clients only',
     pairing: 'Device pairing', pairNext: 'Continue', pairNew: 'Pair a new browser', pairName: 'Device name (optional)',
     pairNotice: 'Use the invitation once within 10 minutes. Your browser stays paired. Each computer enforces the lower of its local and device permissions. Even read-only access includes conversations and files. Use WebUI to share just one chat.',
     pairPending: 'Pending until', pairOnline: 'Online', pairOffline: 'Offline',
@@ -155,11 +181,9 @@ var translations = {
     pairCopy: 'Copy pairing link', pairCopied: 'Pairing link copied.', pairHide: 'Hide',
     pairRevoke: 'Revoke', pairConfirm: 'Revoking a device also ends its conversation shares. Revoking a pending invitation invalidates its link immediately.',
     pairRevoked: 'Access revoked.', pairSaved: 'Device permissions updated.', pairEncryption: 'Enable end-to-end encryption before pairing.',
-    pairEnable: 'Enable encryption', pairSetup: 'Generate a room key on this Mac and reconnect? If another computer has a key, cancel and use its desktop connection code.',
+    pairEnable: 'Enable encryption', pairSetup: 'Generate a room key on this Mac and reconnect? If you have an administrator computer, cancel and use its one-time invitation.',
     pairEnabled: 'Encryption enabled. Open device pairing again after reconnecting.',
     pairFailed: 'Unable to confirm. Check the server and WebUI address and try again.', pairUpgrade: 'Update the local agent and server and try again.',
-    copied: 'Connection code copied', copyFailed: 'Could not copy the code. Check the local connection and try again.',
-    upgrade: 'Update and restart the local agent to copy a connection code.', ok: 'OK',
     modes: { plan: 'Read only', edit: 'Edit', bypass: 'Full access' },
     open: 'Open WebUI', refresh: 'Refresh connection status', quit: 'Quit menu bar app (keep agent running)'
   }
@@ -234,9 +258,11 @@ function chooseLanguage(sender) {
 }
 
 function localRequest(operation, value) {
-  if (['status', 'connection-code', 'mode', 'updates', 'devices'].indexOf(operation) < 0) return null;
+  if (['status', 'connection-code', 'mode', 'updates', 'devices', 'config'].indexOf(operation) < 0) return null;
   var body = {};
-  if (operation === 'mode') {
+  if (operation === 'config') {
+    body = value;
+  } else if (operation === 'mode') {
     if (modes.indexOf(value) < 0) return null;
     body.mode = value;
   } else if (operation === 'updates') {
@@ -254,10 +280,19 @@ function localRequest(operation, value) {
   var config = JSON.parse(ObjC.unwrap(text));
   if (typeof config.token !== 'string' || !/^[a-zA-Z0-9_-]{16,256}$/.test(config.token) ||
       !Number.isInteger(config.port) || config.port < 1 || config.port > 65535) return null;
-  var args = ['-q', '--silent', '--noproxy', '*', '--max-redirs', '0', '--max-time', operation === 'devices' ? '12' : '2',
-    '--header', '@-', '--write-out', '\n%{http_code}'];
+  var args = ['-q', '--silent', '--noproxy', '*', '--max-redirs', '0', '--max-time',
+    operation === 'config' ? '20' : operation === 'devices' || operation === 'connection-code' ? '12' : '2',
+    '--write-out', '\n%{http_code}'];
+  var stdin = 'x-aiomne-token: ' + config.token + '\n';
+  if (operation === 'config') {
+    // Both the invitation and the local authorization header stay out of argv.
+    // Both invitation redemption and manual setup use the private pipe.
+    stdin = 'header = ' + JSON.stringify(stdin.trim()) + '\ndata = ' + JSON.stringify(JSON.stringify(body)) + '\n';
+    args.push('--config', '-');
+  } else args.push('--header', '@-');
   if (operation !== 'status') {
-    args.push('--header', 'Content-Type: application/json', '--data', JSON.stringify(body));
+    args.push('--header', 'Content-Type: application/json');
+    if (operation !== 'config') args.push('--data', JSON.stringify(body));
   }
   args.push('http://127.0.0.1:' + config.port + '/' + operation);
   var task = $.NSTask.alloc.init;
@@ -269,7 +304,7 @@ function localRequest(operation, value) {
   task.standardError = $.NSFileHandle.fileHandleWithNullDevice;
   task.launch;
   var writer = input.fileHandleForWriting;
-  try { writer.writeData($('x-aiomne-token: ' + config.token + '\n').dataUsingEncoding($.NSUTF8StringEncoding)); }
+  try { writer.writeData($(stdin).dataUsingEncoding($.NSUTF8StringEncoding)); }
   finally { writer.closeFile; }
   var data = output.fileHandleForReading.readDataToEndOfFile;
   task.waitUntilExit;
@@ -310,36 +345,94 @@ function startSourceAgent() {
   } catch (_) { /* Keep the menu available for an externally started Agent. */ }
 }
 
-function connectToServer() {
-  if (!current || (connectTask && connectTask.isRunning)) return;
+function computerInvitation(value) {
+  if (typeof value !== 'string' || value.length > 4096 || /\s/.test(value)) return null;
+  var parts = /^(aiomne|wss?):\/\/(\[[\da-fA-F:]+\]|[A-Za-z0-9.-]+)(:\d{1,5})?(\/[^\s?#\\]*)?\?room=aiomne-join-v1&token=(join1\.[\w-]{22}\.[\w-]{43})$/.exec(value);
+  if (!parts || (parts[1] === 'ws' && ['127.0.0.1', 'localhost', '[::1]'].indexOf(parts[2]) < 0)) return null;
+  var hub = (parts[1] === 'ws' ? 'ws' : 'wss') + '://' + parts[2] + (parts[3] || '') + (parts[4] || '').replace(/\/+$/, '');
+  return { hub: hub, room: 'aiomne-join-v1', token: parts[5] };
+}
+
+function joinedComputer(status) {
+  return !!status && ((status.caps && status.caps['agent.joined'] === 1) || /^joined-[\w-]{22}$/.test(status.id || ''));
+}
+
+function canInvite(status) {
+  return !!(status && status.connected && status.caps && status.caps['agent.invite'] === 1 &&
+    status.caps.e2e === 1 && !joinedComputer(status));
+}
+
+function manualSettings(before) {
+  var view = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, 380, 156));
+  var fields = ['wss://…', strings.room, strings.token, strings.key].map(function (label, i) {
+    var type = i < 2 ? $.NSTextField : $.NSSecureTextField;
+    var field = type.alloc.initWithFrame($.NSMakeRect(0, 122 - i * 40, 380, 28));
+    field.placeholderString = label;
+    view.addSubview(field);
+    return field;
+  });
+  fields[1].stringValue = 'main';
   try {
-    var files = $.NSFileManager.defaultManager;
-    if (!nodePath || !connectScript || !files.isExecutableFileAtPath(nodePath) ||
-        !files.fileExistsAtPath(connectScript) ||
-        !files.fileExistsAtPath(connectScript.replace(/Connect\.command$/, 'connect.mjs'))) throw Error();
-    connectTask = quietTask('/bin/sh', [connectScript, '--menu', nodePath]);
-    connectTask.launch;
+    if (pairingDialog(strings.manual, strings.manualHint, [strings.cancel, strings.pairNext], view) !== 1) return null;
+    var values = fields.map(function (field) { return ObjC.unwrap(field.stringValue).trim(); });
+    var hub = values[0].replace(/^http/, 'ws').replace(/\/+$/, '');
+    var parts = /^(wss?):\/\/(\[[\da-fA-F:]+\]|[A-Za-z0-9.-]+)(:\d{1,5})?(?:\/[^\s?#\\]*)?$/.exec(hub);
+    var room = values[1], token = values[2], key = values[3];
+    if (!parts || (parts[1] === 'ws' && ['localhost', '[::1]', '127.0.0.1'].indexOf(parts[2]) < 0) ||
+        !room || room === 'aiomne-join-v1' || room.length > 256 || !token || /^join1\.|^\*+$/.test(token) ||
+        token.length > 4096 || key.length > 512 || ((key || before.configured !== false) && key.length < 8) ||
+        values.some(function (value) { return /[\x00-\x1f\x7f]/.test(value); })) throw Error();
+    return { hub: hub, room: room, token: token, e2e: key, mode: 'plan' };
+  } finally {
+    fields.forEach(function (field) { field.stringValue = ''; });
+  }
+}
+
+// Signed menu updates do not replace an installed Connect.command helper.
+// Redeem here so older helpers never interpret an invitation as a room token.
+function connectToServer() {
+  if (!current || connecting) return;
+  if (!current.caps || current.caps['agent.invite'] !== 1) return pairingMessage(strings.upgrade);
+  var before = current;
+  connecting = true;
+  var field, manual = false;
+  try {
     renderStatus();
+    field = $.NSSecureTextField.alloc.initWithFrame($.NSMakeRect(0, 0, 380, 28));
+    field.placeholderString = 'aiomne://…';
+    var choice = pairingDialog(strings.connect, strings.paste, [strings.cancel, strings.pairNext, strings.manual], field);
+    if (choice !== 1 && choice !== 2) return;
+    manual = choice === 2;
+    var code = ObjC.unwrap(field.stringValue).trim();
+    field.stringValue = '';
+    var settings = manual ? manualSettings(before) : computerInvitation(code);
+    if (!settings) return manual ? undefined : pairingMessage(strings.paste);
+    var endpoint = webURL(settings.hub);
+    if (!endpoint || pairingDialog(endpoint, manual ? strings.manualConfirm : strings.trustPc,
+        [strings.cancel, manual ? strings.manual : strings.accept]) !== 1) return;
+    var latest = localRequest('status');
+    if (!latest || !latest.caps || latest.caps['agent.invite'] !== 1 ||
+        ['id', 'pid', 'hub', 'room'].some(function (k) { return before[k] !== latest[k]; })) throw Error();
+    var result = localRequest('config', settings);
+    if (!result || !result.config || (manual ? !result.config.hasToken :
+        result.config.id !== 'joined-' + settings.token.split('.')[1])) throw Error();
   } catch (_) {
-    connectTask = null;
-    var alert = $.NSAlert.alloc.init;
-    alert.messageText = name;
-    alert.informativeText = strings.helperFailed;
-    alert.addButtonWithTitle(strings.ok);
-    alert.runModal;
+    pairingMessage(manual ? strings.manualFailed : strings.joinFailed);
+  } finally {
+    if (field) field.stringValue = '';
+    connecting = false;
+    refresh();
   }
 }
 
 function copyConnectionCode() {
-  if (!current || current.connected !== true) return;
+  if (!canInvite(current)) return;
   if (copyTimer) { copyTimer.invalidate; clearCopy(); }
   var failure = strings.copyFailed;
   try {
     var reply = localRequest('connection-code');
     if (reply && reply.unsupported) failure = strings.upgrade;
-    if (!reply || !reply.ok || typeof reply.code !== 'string' ||
-        !/^(?:aiomne|wss?):\/\/[^\s/?#@\\]+(?:\/[^\s?#\\]*)?\?[^\s#]+$/.test(reply.code) ||
-        !/[?&]room=[^&]+/.test(reply.code) || !/[?&]token=[^&]+/.test(reply.code)) throw Error();
+    if (!reply || !reply.ok || !computerInvitation(reply.code)) throw Error();
     var board = $.NSPasteboard.generalPasteboard;
     board.clearContents;
     if (!board.setStringForType(reply.code, $.NSPasteboardTypeString)) throw Error();
@@ -401,13 +494,18 @@ function pairingPopup(labels, index) {
 
 function deviceLabel(device) {
   var label = String(device.name || 'WebUI').replace(/[\r\n\t]/g, ' ').slice(0, 80);
+  if (computerRecord(device)) label = strings.pc + ' · ' + label.slice('[AIOmne-PC] '.length);
   return label + ' · ' + device.id.slice(0, 6);
+}
+
+function computerRecord(device) {
+  return !!device && String(device.name || '').indexOf('[AIOmne-PC] ') === 0;
 }
 
 function pairingRequest(before, request) {
   // A server change in a second desktop window invalidates a pending prompt.
   var latest = localRequest('status');
-  if (!latest || !latest.connected || !latest.caps || (latest.caps.e2e === 1) === (request.action === 'enableEncryption') ||
+  if (!latest || !latest.connected || joinedComputer(latest) || !latest.caps || (latest.caps.e2e === 1) === (request.action === 'enableEncryption') ||
       ['id', 'pid', 'hub', 'room'].some(function (k) { return before[k] !== latest[k]; })) throw Error();
   var result = localRequest('devices', request);
   if (result && result.unsupported) throw Error('upgrade');
@@ -451,6 +549,11 @@ function showPairingCode(reply) {
 }
 
 function editPairing(before, device) {
+  if (computerRecord(device)) {
+    if (pairingDialog(deviceLabel(device), strings.removePc, [strings.cancel, strings.pairRevoke]) !== 1) return;
+    pairingRequest(before, { action: 'revoke', id: device.id });
+    return pairingMessage(strings.pairRevoked);
+  }
   var popup = pairingPopup(modes.map(function (mode) { return strings.modes[mode]; }), device ? modes.indexOf(device.mode) : 0);
   var title = device ? deviceLabel(device) : strings.pairNew;
   var view = popup;
@@ -492,7 +595,7 @@ function editPairing(before, device) {
 }
 
 function showPairing() {
-  if (pairingOpen || !current || !current.connected) return;
+  if (pairingOpen || !current || !current.connected || joinedComputer(current)) return;
   if (!current.caps) return pairingMessage(strings.pairEncryption);
   var before = current;
   pairingOpen = true;
@@ -507,7 +610,7 @@ function showPairing() {
     var options = devices.map(function (device) {
       var state = device.pairedAt ? (device.online ? strings.pairOnline : strings.pairOffline)
         : strings.pairPending + ' ' + new Date(device.expiresAt).toLocaleString();
-      return deviceLabel(device) + ' · ' + strings.modes[device.mode] + ' · ' + state;
+      return deviceLabel(device) + (computerRecord(device) ? '' : ' · ' + strings.modes[device.mode]) + ' · ' + state;
     });
     var select = pairingPopup([strings.pairNew].concat(options), 0);
     if (pairingDialog(strings.pairing, serverLabel() + ' · ' + String(before.room || '') + '\n\n' + strings.pairNotice,
@@ -535,8 +638,7 @@ function createModeMenu(context) {
 }
 
 function canChangeMode() {
-  return !!current && modes.indexOf(current.mode) >= 0 && !changingMode &&
-    (!connectTask || !connectTask.isRunning);
+  return !!current && modes.indexOf(current.mode) >= 0 && !changingMode && !connecting;
 }
 
 function restrictsEdit(status) {
@@ -776,7 +878,8 @@ function renderOverview(status, canConnect) {
   ui.detail.stringValue = knownMode ? modeDescription(mode) : current ? strings.unknown : strings.offline;
   ui.reload.title = strings.reload;
   ui.pairing.title = strings.pairing;
-  ui.pairing.enabled = !!current && current.connected === true && !pairingOpen;
+  ui.pairing.enabled = !!current && current.connected === true && !pairingOpen && !joinedComputer(current);
+  ui.pairing.toolTip = joinedComputer(current) ? strings.joined : '';
   ui.connect.title = hasServer ? strings.change : strings.connect;
   ui.connect.enabled = canConnect;
   ui.open.title = strings.open;
@@ -817,7 +920,7 @@ function refresh() {
 function renderStatus() {
   var status = !current ? (sourceRoot ? strings.starting : strings.waiting)
     : current.connected ? strings.connected : current.configured === false ? strings.setup : strings.connecting;
-  var canConnect = !!current && (!connectTask || !connectTask.isRunning);
+  var canConnect = !!current && !connecting;
   renderUpdates();
   if (overview) renderOverview(status, canConnect);
   if (overviewOnly) return;
@@ -825,7 +928,7 @@ function renderStatus() {
   permissionsItem.enabled = canChangeMode();
   renderModes(trayModes);
   openItem.enabled = Boolean(webAddress);
-  pairingItem.enabled = !!current && current.connected === true && !pairingOpen;
+  pairingItem.enabled = !!current && current.connected === true && !pairingOpen && !joinedComputer(current);
   statusLine.title = status;
   modeLine.title = current ? String(current.name || name).slice(0, 48) + ' · ' + (strings.modes[current.mode] || strings.unknown) : strings.offline;
   connectItem.hidden = hasServer;
@@ -835,7 +938,10 @@ function renderStatus() {
   serverHost.title = serverLabel();
   serverHost.hidden = !webAddress;
   switchItem.enabled = hasServer && canConnect;
-  copyItem.enabled = !!current && current.connected === true;
+  copyItem.enabled = canInvite(current);
+  copyWarning.title = joinedComputer(current) ? strings.joined
+    : current && (!current.caps || current.caps['agent.invite'] !== 1) ? strings.upgrade
+    : current && current.caps.e2e !== 1 ? strings.pairEncryption : strings.privateCode;
   copyItem.title = copyTimer ? strings.copied : strings.copy;
   statusItem.button.toolTip = name + ' · ' + (copyTimer ? strings.copied : ObjC.unwrap(statusLine.title));
 }
@@ -934,10 +1040,8 @@ function runBundledMenu(argv) {
     agentParent = Number(argv[1]);
     if (!agentParent || $.getppid() !== agentParent) return;
     nodePath = argv[2];
-    connectScript = argv[3];
   } else if (overviewOnly || argv[0] === '--installed') {
     nodePath = argv[1];
-    connectScript = argv[2];
     if (!overviewOnly) sourceRoot = argv[3];
   }
   nativeApp = $.NSApplication.sharedApplication;

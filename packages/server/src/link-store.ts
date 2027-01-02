@@ -30,8 +30,8 @@ export interface Link {
   attachmentsRevision?: number;
 }
 
-export interface Device extends DeviceGrant {
-  kind: 'device.v2';
+interface Pairing {
+  id: string;
   roomKey: string;
   room: string;
   name: string;
@@ -44,6 +44,20 @@ export interface Device extends DeviceGrant {
   pairedAt?: number;
   publicKey?: string;
 }
+
+export interface Device extends Pairing, DeviceGrant {
+  kind: 'device.v2';
+}
+
+export interface JoinedAgent extends Pairing {
+  kind: 'agent.v1';
+  /** Only the room's original Agents can unwrap this machine's grant key. */
+  ownerBox: Sealed;
+  /** Indexed by browser device, bound to the current owner grant revision. */
+  grants: Record<string, { iv: string; grant: Sealed }>;
+}
+
+export const joinedId = (id: string) => 'joined-' + id;
 
 export function envelope(value: unknown, max = 16384): Sealed {
   const { v, iv, ct } = (value as Sealed | null)?.enc ?? {};
@@ -80,15 +94,16 @@ function deviceKey(spki: unknown) {
   return key;
 }
 
-export function verifyDevice(device: Device, nonce: string, signature: unknown): boolean {
+export function verifyDevice(device: Device | JoinedAgent, nonce: string, signature: unknown): boolean {
   if (!device.pairedAt || typeof signature !== 'string' || !/^[\w-]{86}$/.test(signature)) return false;
   try {
-    return verify('sha256', Buffer.from('aiomne.device.v1/' + device.id + '/' + nonce),
+    const domain = device.kind === 'agent.v1' ? 'aiomne.agent.v1/' : 'aiomne.device.v1/';
+    return verify('sha256', Buffer.from(domain + device.id + '/' + nonce),
       { key: deviceKey(device.publicKey), dsaEncoding: 'ieee-p1363' }, Buffer.from(signature, 'base64url'));
   } catch { return false; }
 }
 
-type Row = Link | Device;
+type Row = Link | Device | JoinedAgent;
 
 // Single-writer Hub. A device and its shares change in the same snapshot.
 // Never release a box, or acknowledge a change, before its durable commit.
@@ -99,7 +114,8 @@ export class LinkStore {
     try {
       for (const item of JSON.parse(readFileSync(file, 'utf8')) as Row[]) {
         // Do not redeem legacy pair boxes containing room-wide credentials.
-        if ((item.kind === 'share' || item.kind === 'device.v2') && this.retain(item)) this.rows.set(item.id, item);
+        if ((item.kind === 'share' || item.kind === 'device.v2' || item.kind === 'agent.v1') && this.retain(item))
+          this.rows.set(item.id, item);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -107,19 +123,34 @@ export class LinkStore {
   }
 
   private retain(row: Row) {
-    if (row.kind === 'device.v2') return !!row.pairedAt || (row.expiresAt ?? 0) > Date.now();
+    if (row.kind !== 'share') return !!row.pairedAt || (row.expiresAt ?? 0) > Date.now();
     return (row.revokedAt ?? row.expiresAt) > Date.now() - DAY;
   }
 
-  private commit(row?: Row, revokeDevice?: string) {
+  private commit(row?: Row, revoke?: Device | JoinedAgent) {
     const next = new Map<string, Row>();
     for (const [id, previous] of this.rows) {
-      if (!this.retain(previous) || id === revokeDevice) continue;
-      if (previous.kind === 'share' && previous.deviceId && previous.deviceId === revokeDevice)
+      if (!this.retain(previous) || id === revoke?.id) continue;
+      if (previous.kind === 'share' && revoke && previous.roomKey === revoke.roomKey &&
+          (revoke.kind === 'device.v2' ? previous.deviceId === revoke.id : previous.agentId === joinedId(revoke.id)))
         next.set(id, invalidate(previous, previous.revokedAt ?? Date.now()));
       else next.set(id, previous.kind === 'share' && linkState(previous) !== 'online' ? invalidate(previous) : previous);
     }
     if (row) next.set(row.id, row);
+    // Remove obsolete grants in the very same snapshot as a browser permission
+    // change, expiry or revocation. Never mutate the live rows before commit.
+    for (const [id, agent] of next) {
+      if (agent.kind !== 'agent.v1') continue;
+      let cleaned: JoinedAgent['grants'] | undefined;
+      for (const deviceId of Object.keys(agent.grants)) {
+        const device = next.get(deviceId);
+        if (device?.kind === 'device.v2' && device.roomKey === agent.roomKey &&
+            agent.grants[deviceId]?.iv === device.grant.enc.iv) continue;
+        cleaned ??= { ...agent.grants };
+        delete cleaned[deviceId];
+      }
+      if (cleaned) next.set(id, { ...agent, grants: cleaned });
+    }
     if (this.file) {
       try {
         mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
@@ -141,20 +172,78 @@ export class LinkStore {
     return row && row.kind === 'device.v2' && this.retain(row) ? row : undefined;
   }
 
+  agent(id: unknown): JoinedAgent | undefined {
+    const row = typeof id === 'string' && this.rows.get(id);
+    return row && row.kind === 'agent.v1' && this.retain(row) ? row : undefined;
+  }
+
+  needsAgentSync(roomKey: string): boolean {
+    const devices = [...this.rows.values()].filter((row): row is Device =>
+      row.kind === 'device.v2' && row.roomKey === roomKey && this.retain(row));
+    for (const row of this.rows.values()) {
+      if (row.kind === 'agent.v1' && row.roomKey === roomKey && this.retain(row) &&
+          devices.some(d => row.grants[d.id]?.iv !== d.grant.enc.iv)) return true;
+    }
+    return false;
+  }
+
+  /** No fallback to the owner grant when a machine-specific wrapper is missing. */
+  agentGrant(id: string, device: Device): Sealed | undefined {
+    const agent = this.agent(id);
+    if (!agent?.pairedAt || agent.roomKey !== device.roomKey || this.device(device.id) !== device) return;
+    const wrapped = agent.grants[device.id];
+    if (wrapped?.iv === device.grant.enc.iv) return wrapped.grant;
+  }
+
+  private manageAgent(roomKey: string, room: string, fields: Fields): number | undefined {
+    const { action, id, proof, grants } = fields;
+    if (typeof id !== 'string' || !idPattern.test(id)) throw new Error('无效的电脑编号');
+    if (action === 'agent.create') {
+      if (this.rows.has(id) || typeof proof !== 'string' || !secretPattern.test(proof) ||
+          fields.expiresAt !== undefined || fields.duration !== undefined) throw new Error('无效的电脑邀请');
+      const count = [...this.rows.values()].filter(r => r.kind === 'agent.v1' && this.retain(r) && r.roomKey === roomKey).length;
+      if (count >= 256) throw new Error('电脑过多，请先移除不使用的电脑。');
+      const createdAt = Date.now(), expiresAt = createdAt + 600_000;
+      this.commit({ kind: 'agent.v1', id, name: '', room, roomKey, createdAt, expiresAt, proofHash: hash(proof),
+        box: envelope(fields.box, 4096), ownerBox: envelope(fields.ownerBox, 4096), grants: {} });
+      return expiresAt;
+    }
+    const old = this.agent(id);
+    if (!old || old.roomKey !== roomKey) throw new Error('找不到该电脑或邀请已失效');
+    if (action === 'agent.revoke') {
+      this.commit(undefined, old);
+      return;
+    }
+    if (action !== 'agent.grant' || !Array.isArray(grants) || !grants.length || grants.length > 256)
+      throw new Error('无效的电脑授权');
+    const updated = { ...old.grants };
+    for (const item of grants) {
+      const device = this.device(item?.id);
+      if (!device || device.roomKey !== roomKey || item.iv !== device.grant.enc.iv)
+        throw new Error('设备权限已变更，请重新同步。');
+      updated[device.id] = { iv: item.iv, grant: envelope(item.grant, 4096) };
+    }
+    this.commit({ ...old, grants: updated });
+  }
+
   // Agent-only operations. Route and lifetime come from the authenticated
   // socket and Hub clock. User-supplied room, device keys and deadlines never win.
-  manageDevice(roomKey: string, room: string, fields: Fields, online: (id: string) => boolean) {
+  manageDevice(roomKey: string, room: string, fields: Fields, online: (id: string) => boolean,
+    agentOnline: (id: string) => boolean = () => false) {
     const { action, id, proof, mode, name } = fields;
     let expiresAt: number | undefined;
-    if (action !== 'list') {
+    if (typeof action === 'string' && action.startsWith('agent.')) {
+      expiresAt = this.manageAgent(roomKey, room, fields);
+    } else if (action !== 'list') {
       if (typeof id !== 'string' || !idPattern.test(id)) throw new Error('无效的设备编号');
       const old = this.device(id);
       if (action !== 'create' && (!old || old.roomKey !== roomKey)) throw new Error('找不到该设备或邀请已失效');
-      if (action === 'revoke') this.commit(undefined, id);
+      if (action === 'revoke' && old) this.commit(undefined, old);
       else {
         if (mode !== 'plan' && mode !== 'edit' && mode !== 'bypass') throw new Error('无效的设备权限');
         const grant = envelope(fields.grant, 4096);
         if (action === 'update' && old) {
+          if (grant.enc.iv === old.grant.enc.iv) throw new Error('请重新生成设备授权。');
           this.commit({ ...old, mode, grant });
         } else if (action === 'create') {
           if (this.rows.has(id) || typeof proof !== 'string' || !secretPattern.test(proof) ||
@@ -175,7 +264,27 @@ export class LinkStore {
       const { id, name, grant, mode, createdAt, expiresAt, pairedAt } = row;
       devices.push({ id, name, grant, mode, createdAt, expiresAt, pairedAt, online: !!pairedAt && online(id) });
     }
-    return { devices: devices.reverse(), expiresAt };
+    const agents = [];
+    for (const row of this.rows.values()) {
+      if (row.kind !== 'agent.v1' || row.roomKey !== roomKey || !this.retain(row)) continue;
+      const { id, name, ownerBox, createdAt, expiresAt, pairedAt } = row;
+      const missing = devices.filter(d => row.grants[d.id]?.iv !== d.grant.enc.iv).map(d => d.id);
+      agents.push({ id, name, ownerBox, createdAt, expiresAt, pairedAt, online: !!pairedAt && agentOnline(id), missing });
+    }
+    return { devices: devices.reverse(), agents: agents.reverse(), expiresAt };
+  }
+
+  bindAgent(agent: JoinedAgent, args: Fields) {
+    const { id, box, expiresAt } = agent;
+    const { publicKey, name } = args;
+    if (this.agent(id) !== agent || agent.pairedAt || !box || !expiresAt || expiresAt <= Date.now() ||
+        args.ticket !== undefined || !valid(args.proof, agent.proofHash) || typeof publicKey !== 'string' ||
+        typeof name !== 'string') throw new Error();
+    deviceKey(publicKey);
+    const machineName = [...name.replace(/[\p{Cc}\p{Cf}]/gu, '').trim()].slice(0, 80).join('');
+    this.commit({ ...agent, name: machineName, pairedAt: Date.now(), publicKey,
+      expiresAt: undefined, box: undefined, proofHash: undefined });
+    return { type: 'agent.ready', id, box };
   }
 
   bindDevice(device: Device, args: Fields) {

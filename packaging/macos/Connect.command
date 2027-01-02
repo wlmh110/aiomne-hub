@@ -20,9 +20,9 @@ if [ ! -x "$node_path" ]; then
     '找不到 Node.js，請在啟動 AIOmne 背景程式的終端機執行此指令稿。'
   exit 1
 fi
-prompt=$(message 'Paste your AIOmne connection code. The local agent will save the settings and reconnect.' \
-  '请粘贴自己的 AIOmne 连接码。确认后，本机后台程序将保存设置并重新连接。' \
-  '請貼上自己的 AIOmne 連線碼。確認後，本機背景程式將儲存設定並重新連線。')
+prompt=$(message 'Paste a one-time computer invitation from an updated AIOmne client. Valid once for 10 minutes. This Mac starts in read-only mode.' \
+  '请粘贴新版 AIOmne 生成的一次性电脑邀请，10 分钟内可使用一次。本机默认只读。' \
+  '請貼上新版 AIOmne 產生的一次性電腦邀請，10 分鐘內可使用一次。本機預設唯讀。')
 title=$(message 'Connect to AIOmne' '连接 AIOmne' '連線至 AIOmne')
 cancel=$(message 'Cancel' '取消' '取消')
 connect=$(message 'Connect' '连接' '連線')
